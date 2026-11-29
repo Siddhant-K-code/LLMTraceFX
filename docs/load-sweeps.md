@@ -619,8 +619,9 @@ What a difference means:
 - Prompt: the client counts text only, without the chat template or special
   tokens, so the server count is expected to be higher. The difference is
   that overhead.
-- Output: requests that streamed reasoning are counted as `not_comparable`,
-  because the server count includes reasoning and the client's does not.
+- Output: requests that streamed reasoning, or whose usage reported
+  reasoning tokens, are counted as `not_comparable`, because the server
+  count includes reasoning and the client's does not.
   On llama.cpp a stop token the server counted but did not stream shows up
   as a difference of one.
 

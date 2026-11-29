@@ -49,8 +49,9 @@ _PROMPT_NOTE = (
     "and measures that overhead"
 )
 _OUTPUT_NOTE = (
-    "requests that streamed reasoning are not comparable: the server count "
-    "includes reasoning tokens and the client counted the answer text only"
+    "requests that streamed reasoning or reported reasoning tokens are not "
+    "comparable: the server count includes reasoning tokens and the client "
+    "counted the answer text only"
 )
 
 COST_RESOLVED = "resolved"
@@ -126,7 +127,11 @@ def token_reconciliation(
     """
     succeeded = [row for row in rows if _succeeded(row)]
     prompt = [(row.client_prompt_tokens, row.prompt_tokens) for row in succeeded]
-    comparable = [row for row in succeeded if not row.reasoning_delta_count]
+    comparable = [
+        row
+        for row in succeeded
+        if not row.reasoning_delta_count and not row.reasoning_tokens
+    ]
     output = [(row.client_output_tokens, row.output_tokens) for row in comparable]
     return {
         "basis": RECONCILIATION_BASIS,

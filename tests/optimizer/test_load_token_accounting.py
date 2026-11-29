@@ -100,18 +100,27 @@ def test_reconciliation_keeps_both_counts_and_never_fills_one_from_the_other() -
             client_output_tokens=3,
             reasoning_delta_count=5,
         ),
-        _row(5, success=False, output_tokens=1, client_output_tokens=9),
+        # Hidden reasoning: reported in usage but never streamed.
+        _row(
+            5,
+            prompt_tokens=9,
+            output_tokens=60,
+            client_prompt_tokens=1,
+            client_output_tokens=10,
+            reasoning_tokens=50,
+        ),
+        _row(6, success=False, output_tokens=1, client_output_tokens=9),
     ]
     result = token_reconciliation(rows, PROVENANCE)
 
     output = result["output"]
     assert output["client_provenance"] == "tokenizer_exact"
     assert output["server_provenance"] == "provider_reported"
-    assert output["requests"] == 5
+    assert output["requests"] == 6
     assert output["both_counted"] == 2
     assert output["client_only"] == 2
     assert output["server_only"] == 0
-    assert output["not_comparable"] == 1
+    assert output["not_comparable"] == 2
     assert output["client_total"] == 9
     assert output["server_total"] == 11
     assert output["server_minus_client_total"] == 2
@@ -124,9 +133,9 @@ def test_reconciliation_keeps_both_counts_and_never_fills_one_from_the_other() -
     }
 
     prompt = result["prompt"]
-    assert prompt["both_counted"] == 4
+    assert prompt["both_counted"] == 5
     assert prompt["neither"] == 1
-    assert prompt["server_minus_client_total"] == 37
+    assert prompt["server_minus_client_total"] == 45
     assert "chat template" in prompt["note"]
 
 
