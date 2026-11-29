@@ -155,8 +155,10 @@ uv tool install llmtracefx
 
 This installs the `llmtracefx-*` commands from
 [PyPI](https://pypi.org/project/llmtracefx/) into their own environment and puts
-them on your `PATH`. Extras use the usual syntax, for example
-`uv tool install "llmtracefx[mlx]"` on macOS arm64.
+them on your `PATH`. The base install has no third-party runtime dependencies.
+Extras use the usual syntax, for example `uv tool install "llmtracefx[mlx]"` on
+macOS arm64. `yaml` adds YAML configs and policies (JSON needs nothing), and
+`legacy` adds the dependencies of the earlier analyzer, API, and dashboard.
 
 - Run one command without installing:
   `uvx --from llmtracefx llmtracefx-optimizer --help`.
@@ -1830,8 +1832,9 @@ Under `llmtracefx-optimizer`, the per-backend collectors are `collect-mlx`,
 Use `uv run llmtracefx-optimizer --help`,
 `uv run llmtracefx-cache-audit --help`, and
 `uv run llmtracefx-deploy --help` as the source of truth for current flags.
-The legacy scripts are listed for package inventory only. Do not assume they
-implement a side-effect-free `--help` path.
+The legacy scripts are listed for package inventory only. They need the
+`legacy` extra and exit with status 2 and an install hint without it. Do not
+assume they implement a side-effect-free `--help` path.
 
 For how LLMTraceFX compares with other benchmarking and observability tools,
 and the planned next features, see
@@ -1903,8 +1906,9 @@ and the planned next features, see
 - Modal planning reduces accidental spend but does not impose a provider-side
   account budget or guarantee a final bill.
 - The legacy analyzer, local API, and dashboard remain in the package for
-  compatibility. Their synthetic GPU scoring and optional explanation path are
-  not the recommended optimizer workflow.
+  compatibility, behind the optional `legacy` extra. Their synthetic GPU
+  scoring and optional explanation path are not the recommended optimizer
+  workflow.
 - The legacy `deploy-modal`, `serve-modal`, and `test-modal` Make targets operate
   on the earlier analyzer and can create billable Modal resources. They are not
   part of the budget-guarded GLM harness.
@@ -1912,13 +1916,14 @@ and the planned next features, see
 ## Development
 
 ```bash
-uv sync --locked --extra dev --extra test
+uv sync --locked --extra dev --extra test --extra legacy
 uv run pytest
 make lint-changed
 ```
 
 The project supports Python 3.11 through 3.13. The `mlx` extra is installed
-only on macOS arm64, and the `modal` extra is optional.
+only on macOS arm64, and the `modal` extra is optional. Without the `legacy`
+extra, pytest skips the four legacy test modules and says so in its header.
 
 ## Releasing
 

@@ -78,7 +78,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --locked --extra dev --extra test --extra build
+        run: uv sync --locked --extra dev --extra test --extra build --extra legacy
 
       # macOS is the only place the MLX extra can install, because its dependency
       # markers require Darwin on arm64. Installing it here is what makes the
@@ -86,7 +86,7 @@ jobs:
       # monkeypatched stand-in, and the real import path is never executed.
       - name: Install MLX runtime (macOS only)
         if: runner.os == 'macOS'
-        run: uv sync --locked --extra dev --extra test --extra build --extra mlx
+        run: uv sync --locked --extra dev --extra test --extra build --extra legacy --extra mlx
 
       - name: Install trusted test Python (macOS only)
         if: runner.os == 'macOS'
@@ -286,6 +286,21 @@ jobs:
           # Prove the bootstrap in the minimal no-deps environment first.
           # Runtime dependencies are installed only for broader smoke checks.
           uv pip install --python "$python" "$wheel"
+          # The base install has no runtime dependencies. The current CLI runs
+          # without them, and a legacy command refuses with an install hint.
+          "$python" -c "
+          import importlib.util
+          heavy = ('aiohttp', 'fastapi', 'numpy', 'pandas', 'plotly', 'streamlit')
+          present = [name for name in heavy if importlib.util.find_spec(name)]
+          assert not present, f'base install pulled in {present}'
+          "
+          "$GITHUB_WORKSPACE/.wheel-check/bin/llmtracefx-optimizer" --help > /dev/null
+          set +e
+          "$GITHUB_WORKSPACE/.wheel-check/bin/llmtracefx" > legacy-refusal.txt 2>&1
+          legacy_status="$?"
+          set -e
+          test "$legacy_status" -eq 2
+          grep -q 'llmtracefx\[legacy\]' legacy-refusal.txt
           "$GITHUB_WORKSPACE/.wheel-check/bin/llmtracefx-m5-lab" --help
           "$GITHUB_WORKSPACE/.wheel-check/bin/llmtracefx-m5-lab" autopsy --help
           "$GITHUB_WORKSPACE/.wheel-check/bin/llmtracefx-m5-frontier" --help

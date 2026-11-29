@@ -29,7 +29,17 @@ classifiers = [
     "Topic :: System :: Monitoring",
 ]
 
-dependencies = [
+# The current toolkit (optimizer, cache audit, evidence, deploy planning,
+# vLLM KV truth) imports only the standard library at module scope, so the
+# base install has no runtime dependencies. Everything else is an extra.
+dependencies = []
+
+[project.optional-dependencies]
+# The earlier token trace analyzer (`llmtracefx`), its local API
+# (`llmtracefx-serve`), and its Streamlit dashboard (`llmtracefx-dashboard`).
+# Those entry points exit with an install hint when this extra is missing.
+# Install it with `uv tool install "llmtracefx[legacy]"`.
+legacy = [
     "fastapi>=0.104.1",
     "uvicorn[standard]>=0.24.0",
     "aiohttp>=3.9.0",
@@ -40,7 +50,13 @@ dependencies = [
     "streamlit>=1.34.0",
 ]
 
-[project.optional-dependencies]
+# PyYAML for `.yaml`/`.yml` runner configs, tune and compare policies, and
+# pricing manifests. JSON works without it, and each loader refuses YAML with
+# an install hint when it is missing.
+yaml = [
+    "pyyaml>=6.0",
+]
+
 build = [
     "setuptools==84.2.1",
     "wheel==0.48.0",
@@ -118,6 +134,7 @@ test = [
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
     "httpx>=0.24.0",
+    "pyyaml>=6.0",
 ]
 
 mlx = [
@@ -139,9 +156,9 @@ Repository = "https://github.com/Siddhant-K-code/LLMTraceFX"
 Issues = "https://github.com/Siddhant-K-code/LLMTraceFX/issues"
 
 [project.scripts]
-llmtracefx = "llmtracefx.main:main"
-llmtracefx-serve = "llmtracefx.api.serve:main"
-llmtracefx-dashboard = "llmtracefx.realtime_dashboard:main"
+llmtracefx = "llmtracefx.legacy_entrypoints:analyzer"
+llmtracefx-serve = "llmtracefx.legacy_entrypoints:serve"
+llmtracefx-dashboard = "llmtracefx.legacy_entrypoints:dashboard"
 llmtracefx-optimizer = "llmtracefx.optimizer.cli:main"
 llmtracefx-deploy = "llmtracefx.deploy.cli:main"
 llmtracefx-cloudrift = "llmtracefx.deploy.cloudrift_cli:main"

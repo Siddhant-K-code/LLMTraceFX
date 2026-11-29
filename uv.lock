@@ -1301,16 +1301,6 @@ wheels = [
 name = "llmtracefx"
 version = "1.41.0"
 source = { editable = "." }
-dependencies = [
-    { name = "aiohttp" },
-    { name = "fastapi" },
-    { name = "numpy" },
-    { name = "pandas" },
-    { name = "plotly" },
-    { name = "python-multipart" },
-    { name = "streamlit" },
-    { name = "uvicorn", extra = ["standard"] },
-]
 
 [package.optional-dependencies]
 build = [
@@ -1333,6 +1323,16 @@ docs = [
     { name = "mkdocs-material" },
     { name = "mkdocstrings", extra = ["python"] },
 ]
+legacy = [
+    { name = "aiohttp" },
+    { name = "fastapi" },
+    { name = "numpy" },
+    { name = "pandas" },
+    { name = "plotly" },
+    { name = "python-multipart" },
+    { name = "streamlit" },
+    { name = "uvicorn", extra = ["standard"] },
+]
 mlx = [
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "mlx-lm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
@@ -1353,17 +1353,21 @@ test = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
+    { name = "pyyaml" },
 ]
 tokenizer = [
     { name = "huggingface-hub" },
     { name = "tokenizers" },
 ]
+yaml = [
+    { name = "pyyaml" },
+]
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9.0" },
+    { name = "aiohttp", marker = "extra == 'legacy'", specifier = ">=3.9.0" },
     { name = "black", marker = "extra == 'dev'", specifier = ">=23.0.0" },
-    { name = "fastapi", specifier = ">=0.104.1" },
+    { name = "fastapi", marker = "extra == 'legacy'", specifier = ">=0.104.1" },
     { name = "flake8", marker = "extra == 'dev'", specifier = ">=6.0.0" },
     { name = "httpx", marker = "extra == 'test'", specifier = ">=0.24.0" },
     { name = "huggingface-hub", marker = "extra == 'tokenizer'", specifier = ">=0.23.0" },
@@ -1377,27 +1381,29 @@ requires-dist = [
     { name = "modal", marker = "extra == 'modal'", specifier = ">=1.0.5" },
     { name = "modal", marker = "extra == 'modal-l4-execute'", specifier = "==1.6.4" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.5.0" },
-    { name = "numpy", specifier = ">=2.2.6" },
+    { name = "numpy", marker = "extra == 'legacy'", specifier = ">=2.2.6" },
     { name = "nvidia-ml-py", marker = "extra == 'nvml'", specifier = ">=12.535.108" },
     { name = "packaging", marker = "extra == 'build'", specifier = "==26.3" },
-    { name = "pandas", specifier = ">=2.2.2" },
-    { name = "plotly", specifier = ">=7.0.0" },
+    { name = "pandas", marker = "extra == 'legacy'", specifier = ">=2.2.2" },
+    { name = "plotly", marker = "extra == 'legacy'", specifier = ">=7.0.0" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3.3.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.21.0" },
     { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=0.21.0" },
     { name = "pytest-cov", marker = "extra == 'test'", specifier = ">=4.0.0" },
-    { name = "python-multipart", specifier = ">=0.0.6" },
+    { name = "python-multipart", marker = "extra == 'legacy'", specifier = ">=0.0.6" },
+    { name = "pyyaml", marker = "extra == 'test'", specifier = ">=6.0" },
+    { name = "pyyaml", marker = "extra == 'yaml'", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.12.0" },
     { name = "setuptools", marker = "extra == 'build'", specifier = "==84.2.1" },
-    { name = "streamlit", specifier = ">=1.34.0" },
+    { name = "streamlit", marker = "extra == 'legacy'", specifier = ">=1.34.0" },
     { name = "tokenizers", marker = "extra == 'tokenizer'", specifier = ">=0.19.0" },
     { name = "transformers", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = "==5.23.0" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.24.0" },
+    { name = "uvicorn", extras = ["standard"], marker = "extra == 'legacy'", specifier = ">=0.24.0" },
     { name = "wheel", marker = "extra == 'build'", specifier = "==0.48.0" },
 ]
-provides-extras = ["build", "modal", "modal-l4-execute", "nvml", "tokenizer", "dev", "test", "mlx", "docs"]
+provides-extras = ["legacy", "yaml", "build", "modal", "modal-l4-execute", "nvml", "tokenizer", "dev", "test", "mlx", "docs"]
 
 [[package]]
 name = "markdown"
