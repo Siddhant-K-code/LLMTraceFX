@@ -39,7 +39,6 @@ from pathlib import Path
 from typing import Any
 
 from llmtracefx.evidence.core import canonical_json
-
 from llmtracefx.optimizer.schema import SchemaValidationError
 
 from .schema import CacheEventRecord, EvidenceBasis
