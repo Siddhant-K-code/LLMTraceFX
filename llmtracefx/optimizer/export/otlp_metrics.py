@@ -8,7 +8,9 @@ and attributes follow the GenAI semantic conventions in
 ``open-telemetry/semantic-conventions-genai`` (see :data:`SEMCONV_REFERENCE`).
 The conventions define no energy or power metric, so GPU energy and
 average power from a ``gpu_energy_evidence.json`` sidecar use the
-``llmtracefx.gpu.*`` names instead.
+``llmtracefx.gpu.*`` names instead. The same energy is also written per GPU
+as the hardware conventions' ``hw.energy`` counter (see
+:data:`HW_SEMCONV_REFERENCE`), one delta point per evidence window.
 
 Only measured values are recorded. A run that lacks the evidence for a
 metric contributes nothing to it, and the reason is reported in
@@ -34,7 +36,7 @@ from typing import Any
 from ..gpu_energy.record_power import (
     GPU_ENERGY_EVIDENCE_FILE,
     GpuEnergyEvidenceError,
-    apply_sidecar,
+    apply_sidecar_with_evidence,
     shared_window_refusals,
 )
 from ..schema import ExperimentRecord, Measurement, MetricProvenance
@@ -46,6 +48,7 @@ from .trace_model import (
     AttributeValue,
     ExportError,
     TraceModel,
+    _epoch_ns,
     _first_output_offset_ms,
     _integer,
     _ms_to_ns,
@@ -58,6 +61,11 @@ from .trace_model import (
 )
 
 SEMCONV_REFERENCE = "open-telemetry/semantic-conventions-genai@76e0c19"
+# model/hardware/common-metrics.yaml and common.yaml at this commit: hw.energy
+# is a double counter in J; hw.id and hw.type are required, hw.name is
+# recommended. All are at development stability.
+HW_SEMCONV_REFERENCE = "open-telemetry/semantic-conventions@fb30ca1"
+AGGREGATION_TEMPORALITY_DELTA = 1
 AGGREGATION_TEMPORALITY_CUMULATIVE = 2
 API_EVIDENCE_FILE = "api_evidence.json"
 SERVER_METRICS_EVIDENCE_FILE = "server_metrics_evidence.json"
@@ -230,10 +238,10 @@ SERVER_REQUEST_DURATION = MetricSpec(
     _SECONDS_BOUNDS,
     error_type=True,
 )
-# The GenAI conventions define no energy or power metric, and the hardware
-# conventions' hw.energy and hw.power describe one component over its
-# lifetime, not a window around one run. So these use the llmtracefx
-# namespace rather than borrow a name with a different meaning.
+# The GenAI conventions define no energy or power metric. The hardware
+# conventions' hw.energy is per component, not per run, so it is written
+# separately as delta points (see _HwEnergyPoint); hw.power is instantaneous,
+# so the window average keeps the llmtracefx name.
 GPU_ENERGY = MetricSpec(
     "llmtracefx.gpu.energy",
     "J",
@@ -261,6 +269,8 @@ METRICS = (
     GPU_ENERGY,
     GPU_AVERAGE_POWER,
 )
+HW_ENERGY = "hw.energy"
+HW_ENERGY_DESCRIPTION = "Energy consumed by the component."
 
 # Server highlights whose runtime definition was checked against the
 # convention (vLLM 1ae1b648, SGLang b6d4389a). vLLM and SGLang measure TTFT
@@ -292,6 +302,9 @@ class MetricsRun:
     record: ExperimentRecord
     api_evidence: Mapping[str, Any] | None = None
     server_evidence: Mapping[str, Any] | None = None
+    gpu_energy_evidence: Mapping[str, Any] | None = None
+    """The checked ``gpu_energy_evidence.json`` that filled ``record.power``,
+    needed for the per GPU ``hw.energy`` points."""
 
 
 @dataclass(frozen=True)
@@ -320,9 +333,27 @@ class _Point:
 _AttributeKey = tuple[tuple[str, AttributeValue], ...]
 
 
+@dataclass(frozen=True)
+class _HwEnergyPoint:
+    """Energy of one GPU over one evidence window.
+
+    ``hw.energy`` is a counter for the component, so each window is a delta
+    point from window start to window end rather than an observation in a
+    run histogram.
+    """
+
+    hw_id: str
+    attributes: _AttributeKey
+    start_ns: int
+    end_ns: int
+    value: float
+    exemplar: _Exemplar
+
+
 class _Collector:
     def __init__(self) -> None:
         self.resources: dict[_AttributeKey, dict[str, dict[_AttributeKey, _Point]]] = {}
+        self.hw_energy: dict[_AttributeKey, list[_HwEnergyPoint]] = {}
         self.count = 0
 
     def observe(
@@ -343,6 +374,35 @@ class _Collector:
             point.exemplars.append(exemplar)
         self.count += 1
 
+    def drop_overlapping_hw_energy(self, notes: list[str]) -> None:
+        """Delta points of one GPU must not overlap, or energy is counted twice."""
+        by_gpu: dict[str, list[_HwEnergyPoint]] = {}
+        for points in self.hw_energy.values():
+            for point in points:
+                by_gpu.setdefault(point.hw_id, []).append(point)
+        dropped: dict[int, set[str]] = {}
+        for points in by_gpu.values():
+            points.sort(key=lambda p: (p.start_ns, p.end_ns, p.exemplar.run_id))
+            open_points: list[_HwEnergyPoint] = []
+            for point in points:
+                open_points = [p for p in open_points if p.end_ns > point.start_ns]
+                for earlier in open_points:
+                    dropped.setdefault(id(earlier), set()).add(point.exemplar.run_id)
+                    dropped.setdefault(id(point), set()).add(earlier.exemplar.run_id)
+                open_points.append(point)
+        if not dropped:
+            return
+        for resource, points in self.hw_energy.items():
+            for point in points:
+                others = dropped.get(id(point))
+                if others is not None:
+                    notes.append(
+                        f"{point.exemplar.run_id}: {HW_ENERGY} omitted for GPU "
+                        f"{point.hw_id}: its window overlaps the window of "
+                        f"{', '.join(sorted(others))} on the same GPU"
+                    )
+            self.hw_energy[resource] = [p for p in points if id(p) not in dropped]
+
 
 def _bucket_counts(bounds: tuple[float, ...], values: list[float]) -> list[str]:
     """Bucket ``i`` holds ``bounds[i-1] < v <= bounds[i]``; the last is open."""
@@ -350,6 +410,16 @@ def _bucket_counts(bounds: tuple[float, ...], values: list[float]) -> list[str]:
     for value in values:
         counts[bisect.bisect_left(bounds, value)] += 1
     return [str(count) for count in counts]
+
+
+def _exemplar_payload(item: _Exemplar) -> dict[str, Any]:
+    return {
+        "filteredAttributes": _attributes({"llmtracefx.run_id": item.run_id}),
+        "timeUnixNano": str(item.time_ns),
+        "asDouble": item.value,
+        "spanId": span_id(item.run_id, "root"),
+        "traceId": trace_id(item.run_id),
+    }
 
 
 def _data_point(
@@ -366,18 +436,38 @@ def _data_point(
     }
     if point.exemplars:
         payload["exemplars"] = [
-            {
-                "filteredAttributes": _attributes({"llmtracefx.run_id": item.run_id}),
-                "timeUnixNano": str(item.time_ns),
-                "asDouble": item.value,
-                "spanId": span_id(item.run_id, "root"),
-                "traceId": trace_id(item.run_id),
-            }
+            _exemplar_payload(item)
             for item in sorted(point.exemplars, key=lambda e: (e.time_ns, e.run_id))
         ]
     payload["min"] = min(point.values)
     payload["max"] = max(point.values)
     return payload
+
+
+def _render_hw_energy(points: list[_HwEnergyPoint]) -> dict[str, Any]:
+    ordered = sorted(
+        points,
+        key=lambda p: (_sort_key(p.attributes), p.start_ns, p.exemplar.run_id),
+    )
+    return {
+        "name": HW_ENERGY,
+        "description": HW_ENERGY_DESCRIPTION,
+        "unit": "J",
+        "sum": {
+            "dataPoints": [
+                {
+                    "attributes": _attributes(dict(point.attributes)),
+                    "startTimeUnixNano": str(point.start_ns),
+                    "timeUnixNano": str(point.end_ns),
+                    "asDouble": point.value,
+                    "exemplars": [_exemplar_payload(point.exemplar)],
+                }
+                for point in ordered
+            ],
+            "aggregationTemporality": AGGREGATION_TEMPORALITY_DELTA,
+            "isMonotonic": True,
+        },
+    }
 
 
 def _sort_key(attributes: _AttributeKey) -> str:
@@ -411,6 +501,9 @@ def _render(collector: _Collector, start_ns: int, end_ns: int) -> dict[str, Any]
                     },
                 }
             )
+        hw_points = collector.hw_energy.get(resource)
+        if hw_points:
+            rendered.append(_render_hw_energy(hw_points))
         resource_metrics.append(
             {
                 "resource": {"attributes": _attributes(dict(resource))},
@@ -502,7 +595,7 @@ class _RunMapper:
             self._chunks(record, run.api_evidence)
         if run.server_evidence is not None:
             self._server(record, run.server_evidence)
-        self._power(record)
+        self._power(record, run.gpu_energy_evidence)
         return self.collector.count > before
 
     def note(self, record: ExperimentRecord, message: str) -> None:
@@ -609,7 +702,9 @@ class _RunMapper:
                 "api_evidence.timeline.events",
             )
 
-    def _power(self, record: ExperimentRecord) -> None:
+    def _power(
+        self, record: ExperimentRecord, evidence: Mapping[str, Any] | None
+    ) -> None:
         power = record.power
         source = power.source
         if source is None:
@@ -643,6 +738,85 @@ class _RunMapper:
                 measurement.provenance.value,
                 f"{GPU_ENERGY_EVIDENCE_FILE}:{method}",
                 extra=extra,
+            )
+            if spec is GPU_ENERGY:
+                self._hw_energy(record, evidence)
+
+    def _hw_energy(
+        self, record: ExperimentRecord, evidence: Mapping[str, Any] | None
+    ) -> None:
+        """One ``hw.energy`` delta point per GPU over the evidence window."""
+        source = record.power.source
+        if source is None:
+            return
+        if evidence is None:
+            self.note(
+                record, f"{HW_ENERGY} omitted: the per GPU evidence is not loaded"
+            )
+            return
+        devices = evidence.get("devices")
+        if (
+            evidence.get("started_at") != source.window_started_at
+            or evidence.get("ended_at") != source.window_ended_at
+            or not isinstance(devices, list)
+            or len(devices) != source.device_count
+        ):
+            self.note(
+                record, f"{HW_ENERGY} omitted: the evidence does not match record.power"
+            )
+            return
+        try:
+            start_ns = _epoch_ns(str(source.window_started_at))
+            end_ns = _epoch_ns(str(source.window_ended_at))
+        except ExportError as exc:
+            self.note(record, f"{HW_ENERGY} omitted: {exc}")
+            return
+        for position, device in enumerate(devices):
+            if not isinstance(device, Mapping):
+                self.note(
+                    record, f"{HW_ENERGY} omitted: devices[{position}] is malformed"
+                )
+                continue
+            label = f"GPU {device.get('index', position)}"
+            hw_id = device.get("uuid_sha256")
+            if not isinstance(hw_id, str) or not hw_id:
+                self.note(
+                    record,
+                    f"{HW_ENERGY} omitted for {label}: no UUID, so no stable hw.id",
+                )
+                continue
+            energy = device.get("energy")
+            value = (
+                _number(energy.get("value")) if isinstance(energy, Mapping) else None
+            )
+            if (
+                not isinstance(energy, Mapping)
+                or value is None
+                or value < 0
+                or not math.isfinite(value)
+                or energy.get("unit") != "J"
+            ):
+                self.note(record, f"{HW_ENERGY} omitted for {label}: no energy in J")
+                continue
+            attributes: dict[str, AttributeValue] = {
+                "hw.id": hw_id,
+                "hw.type": "gpu",
+                PROVENANCE_ATTRIBUTE: str(energy.get("provenance")),
+                SOURCE_ATTRIBUTE: f"{GPU_ENERGY_EVIDENCE_FILE}:{energy.get('method')}",
+                GPU_ATTRIBUTION_ATTRIBUTE: source.attribution_status or "unknown",
+            }
+            name = device.get("name")
+            if isinstance(name, str) and name:
+                attributes["hw.name"] = name
+            self.collector.hw_energy.setdefault(self.resource, []).append(
+                _HwEnergyPoint(
+                    hw_id,
+                    tuple(sorted(attributes.items())),
+                    start_ns,
+                    end_ns,
+                    value,
+                    _Exemplar(self.end_ns, value, self.run_id),
+                )
             )
 
     def _server(self, record: ExperimentRecord, evidence: Mapping[str, Any]) -> None:
@@ -752,6 +926,7 @@ def build_otlp_metrics(
             exported.append(record.run_id)
     if not windows:
         return MetricsExport({"resourceMetrics": []}, 0, (), tuple(notes))
+    collector.drop_overlapping_hw_energy(notes)
     start_ns = min(start for start, _ in windows)
     end_ns = max(end for _, end in windows)
     return MetricsExport(
@@ -794,7 +969,9 @@ def load_metrics_runs(paths: Sequence[str | Path]) -> list[MetricsRun]:
             continue
         seen.add(resolved)
         try:
-            record = apply_sidecar(ExperimentRecord.read_json(file), file)
+            record, gpu_energy_evidence = apply_sidecar_with_evidence(
+                ExperimentRecord.read_json(file), file
+            )
         except GpuEnergyEvidenceError as exc:
             raise ExportError(str(exc)) from exc
         api_path = file.parent / API_EVIDENCE_FILE
@@ -808,6 +985,7 @@ def load_metrics_runs(paths: Sequence[str | Path]) -> list[MetricsRun]:
                     if server_path.is_file()
                     else None
                 ),
+                gpu_energy_evidence,
             )
         )
     return runs

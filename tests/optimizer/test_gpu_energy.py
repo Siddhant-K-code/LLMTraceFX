@@ -21,6 +21,7 @@ from _fake_nvml import (
 from test_schema import make_record
 
 from llmtracefx.optimizer import cli as optimizer_cli
+from llmtracefx.optimizer.export.trace_model import _epoch_ns
 from llmtracefx.optimizer.gpu_energy import cli as gpu_cli
 from llmtracefx.optimizer.gpu_energy.capability import (
     check_capability,
@@ -1265,6 +1266,33 @@ def test_otlp_metrics_export_reads_the_sidecar_and_notes_refusals(
     )
     assert point["count"] == "1"
 
+    hw = metrics["hw.energy"]
+    assert hw["unit"] == "J"
+    assert hw["sum"]["aggregationTemporality"] == 1
+    assert hw["sum"]["isMonotonic"] is True
+    [hw_point] = hw["sum"]["dataPoints"]
+    hw_attrs = {
+        item["key"]: next(iter(item["value"].values()))
+        for item in hw_point["attributes"]
+    }
+    assert hw_attrs["hw.id"] == uuid_sha256(FakeDevice().uuid)
+    assert hw_attrs["hw.type"] == "gpu"
+    assert hw_attrs["hw.name"] == "NVIDIA L4"
+    assert hw_attrs["llmtracefx.provenance"] == "measured_native"
+    assert hw_point["asDouble"] == point["sum"]
+    evidence = json.loads(sidecar.read_text())
+    assert hw_point["startTimeUnixNano"] == str(_epoch_ns(evidence["started_at"]))
+    assert hw_point["timeUnixNano"] == str(_epoch_ns(evidence["ended_at"]))
+    [exemplar] = hw_point["exemplars"]
+    assert exemplar["traceId"] == point["exemplars"][0]["traceId"]
+    observations = sum(
+        int(data_point["count"])
+        for metric in metrics.values()
+        if "histogram" in metric
+        for data_point in metric["histogram"]["dataPoints"]
+    )
+    assert f"with {observations} observations" in out
+
     contaminated = _around(
         record,
         devices=[FakeDevice(pids=lambda _t: (CHILD_PID, 777))],
@@ -1280,6 +1308,85 @@ def test_otlp_metrics_export_reads_the_sidecar_and_notes_refusals(
     code, out, err = run_cli(argv)
     assert code == 1
     assert GPU_ENERGY_EVIDENCE_FILE in err
+
+
+def _hw_energy_points(output: Path) -> list[dict[str, Any]]:
+    metrics = json.loads(output.read_text())["resourceMetrics"][0]["scopeMetrics"][0][
+        "metrics"
+    ]
+    [hw] = [metric for metric in metrics if metric["name"] == "hw.energy"]
+    points: list[dict[str, Any]] = hw["sum"]["dataPoints"]
+    return points
+
+
+def test_otlp_metrics_writes_hw_energy_per_gpu(tmp_path: Path) -> None:
+    from test_export import api_run, run_cli
+
+    record, _ = api_run(tmp_path / "runs")
+    sidecar = tmp_path / "runs" / "artifacts" / GPU_ENERGY_EVIDENCE_FILE
+    devices = [
+        FakeDevice(power_w=40.0, pids=_child_listed),
+        FakeDevice(name="NVIDIA H100", uuid="GPU-2", power_w=60.0),
+    ]
+    evidence = _around(record, devices=devices)
+    sidecar.write_text(json.dumps(evidence), encoding="utf-8")
+    output = tmp_path / "metrics.jsonl"
+    argv = ["export", "otlp-metrics", str(tmp_path / "runs"), "--output", str(output)]
+
+    code, out, err = run_cli(argv)
+    assert code == 0, err
+    by_id = {
+        next(
+            item["value"]["stringValue"]
+            for item in point["attributes"]
+            if item["key"] == "hw.id"
+        ): point["asDouble"]
+        for point in _hw_energy_points(output)
+    }
+    assert by_id == {
+        uuid_sha256(devices[0].uuid): evidence["devices"][0]["energy"]["value"],
+        uuid_sha256("GPU-2"): evidence["devices"][1]["energy"]["value"],
+    }
+    assert "llmtracefx.gpu.energy" in output.read_text()
+
+    evidence["devices"][1]["uuid_sha256"] = None
+    sidecar.write_text(json.dumps(evidence), encoding="utf-8")
+    code, out, err = run_cli(argv)
+    assert code == 0, err
+    assert "hw.energy omitted for GPU 1: no UUID" in out
+    [point] = _hw_energy_points(output)
+    assert point["asDouble"] == evidence["devices"][0]["energy"]["value"]
+
+
+def test_hw_energy_drops_overlapping_windows_on_one_gpu() -> None:
+    from llmtracefx.optimizer.export.otlp_metrics import (
+        _Collector,
+        _Exemplar,
+        _HwEnergyPoint,
+    )
+
+    def point(hw_id: str, run_id: str, start: int, end: int) -> _HwEnergyPoint:
+        return _HwEnergyPoint(
+            hw_id, (("hw.id", hw_id),), start, end, 1.0, _Exemplar(end, 1.0, run_id)
+        )
+
+    collector = _Collector()
+    collector.hw_energy[()] = [
+        point("gpu-a", "a", 0, 10),
+        point("gpu-a", "b", 10, 20),
+        point("gpu-a", "c", 15, 30),
+        point("gpu-b", "c", 15, 30),
+    ]
+    notes: list[str] = []
+    collector.drop_overlapping_hw_energy(notes)
+    kept = [(p.hw_id, p.exemplar.run_id) for p in collector.hw_energy[()]]
+    assert kept == [("gpu-a", "a"), ("gpu-b", "c")]
+    assert notes == [
+        "b: hw.energy omitted for GPU gpu-a: its window overlaps the window of c "
+        "on the same GPU",
+        "c: hw.energy omitted for GPU gpu-a: its window overlaps the window of b "
+        "on the same GPU",
+    ]
 
 
 def test_record_power_source_must_agree_with_its_values(tmp_path: Path) -> None:

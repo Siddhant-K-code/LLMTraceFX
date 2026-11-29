@@ -929,8 +929,8 @@ ignores and `--format burstgpt-sessions` groups by.
 - The hardware conventions define `hw.energy` (J, counter) and `hw.power`
   (W, gauge) with `hw.type=gpu`, at development stability
   ([`common-metrics.yaml`](https://github.com/open-telemetry/semantic-conventions/blob/fb30ca17193b551473b1f43c315482918ab6987c/model/hardware/common-metrics.yaml#L4-L55)).
-  `llmtracefx.gpu.energy` could be written as `hw.energy` too.
-  `hw.power` is instantaneous, so the average stays custom.
+  `export otlp-metrics` now writes `hw.energy` too (see "Built from this
+  refresh"). `hw.power` is instantaneous, so the average stays custom.
 - vLLM's own traces use one `llm_request` span with custom
   `gen_ai.latency.*` attributes and the older `gen_ai.usage.prompt_tokens`
   name
@@ -1125,6 +1125,19 @@ ignores and `--format burstgpt-sessions` groups by.
   marks it `unresolved` with reasons when usage or a pricing entry is
   missing. inference-perf's price per million output tokens comes from
   accelerator time; that is not built.
+- `hw.energy` (follow up 8): `export otlp-metrics` writes the per GPU energy
+  from `gpu_energy_evidence.json` as the hardware metric `hw.energy`, in
+  addition to `llmtracefx.gpu.energy`. Each point is a delta monotonic sum in
+  J for one GPU over one evidence window, with `hw.type=gpu`, `hw.id` set to
+  the SHA-256 of the GPU UUID, and `hw.name`
+  ([`common-metrics.yaml`](https://github.com/open-telemetry/semantic-conventions/blob/fb30ca17193b551473b1f43c315482918ab6987c/model/hardware/common-metrics.yaml#L4-L16),
+  [`common.yaml`](https://github.com/open-telemetry/semantic-conventions/blob/fb30ca17193b551473b1f43c315482918ab6987c/model/hardware/common.yaml#L4-L12)).
+  A GPU with no UUID, and windows that overlap on the same GPU, are left out
+  with a note. Checked with Collector contrib 0.165.0: `otlp_json_file`
+  parsed it, and with the `delta_to_cumulative` processor the `prometheus`
+  exporter added two windows with a gap between them into one
+  `hw_energy_joules_total`. Without the processor it kept only the latest
+  window.
 
 ## Follow ups not built here
 
@@ -1155,8 +1168,8 @@ Ranked by value to the evidence model against cost:
     SGLang, llama.cpp and the GenAI conventions to the commits above, and
     document `otlp_json_file` with `start_at: beginning`. See "Built from
     this refresh".
-8. **`hw.energy` alongside `llmtracefx.gpu.energy` (S).** Backends that know
-    the hardware conventions could chart LLMTraceFX energy with no mapping.
+8. **`hw.energy` alongside `llmtracefx.gpu.energy` (S).** **Built**, see
+    "Built from this refresh".
 9. **Record the dcgm-exporter collect interval (S).**
     **Built**, see "Built from this refresh".
 10. **Importers for SGLang bench, GuideLLM, `trtllm-bench` and `llama-bench`
