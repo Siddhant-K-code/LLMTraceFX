@@ -1195,12 +1195,12 @@ a monotonic sum in J with `hw.type` set to `gpu`, `hw.id`, and `hw.name`. There
 is one point per GPU per evidence window. `hw.id` is the SHA-256 of the GPU
 UUID, so it stays the same across runs and hosts, and a GPU with no UUID is
 left out. The points use delta temporality, since the windows of different
-runs leave gaps that a cumulative total would hide. With Collector contrib
-0.165.0 the `prometheus` exporter adds the deltas up into
-`hw_energy_joules_total`. Exporters that only take cumulative sums, such as
-`prometheusremotewrite`, need the `delta_to_cumulative` processor first. The
-observation count does not include these points, since they repeat the
-`llmtracefx.gpu.energy` values.
+runs leave gaps that a cumulative total would hide. To get a running total in
+Prometheus, put the Collector `delta_to_cumulative` processor before the
+`prometheus` exporter. Without it, the exporter in Collector contrib 0.165.0
+only adds a window that starts exactly where the previous one ended, and
+otherwise keeps just the latest window. The observation count does not
+include these points, since they repeat the `llmtracefx.gpu.energy` values.
 
 ### Ollama native API
 

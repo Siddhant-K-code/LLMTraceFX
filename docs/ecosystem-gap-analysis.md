@@ -1055,8 +1055,10 @@ ignores and `--format burstgpt-sessions` groups by.
   [`common.yaml`](https://github.com/open-telemetry/semantic-conventions/blob/fb30ca17193b551473b1f43c315482918ab6987c/model/hardware/common.yaml#L4-L12)).
   A GPU with no UUID, and windows that overlap on the same GPU, are left out
   with a note. Checked with Collector contrib 0.165.0: `otlp_json_file`
-  parsed it, and the `prometheus` exporter wrote `hw_energy_joules_total`
-  per GPU with and without the `delta_to_cumulative` processor.
+  parsed it, and with the `delta_to_cumulative` processor the `prometheus`
+  exporter added two windows with a gap between them into one
+  `hw_energy_joules_total`. Without the processor it kept only the latest
+  window.
 
 ## Follow ups not built here
 
