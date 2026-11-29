@@ -47,7 +47,7 @@ _SOURCE = f"https://github.com/vllm-project/vllm/blob/{VLLM_KV_EVENTS_COMMIT}"
 VLLM_KV_EVENT_SOURCES = (
     f"{_SOURCE}/vllm/config/kv_events.py#L10-L54",
     f"{_SOURCE}/vllm/distributed/kv_events.py#L31-L149",
-    f"{_SOURCE}/vllm/distributed/kv_events.py#L313-L532",
+    f"{_SOURCE}/vllm/distributed/kv_events.py#L313-L567",
     f"{_SOURCE}/vllm/v1/core/kv_cache_utils.py#L55-L83",
     f"{_SOURCE}/vllm/v1/core/block_pool.py#L346-L397",
     f"{_SOURCE}/examples/features/kv_events/kv_events_subscriber.py",
