@@ -1,0 +1,122 @@
+{
+    "engine": {
+        "model": "meta-llama/Llama-3.1-8B-Instruct",
+        "model_path": "None",
+        "revision": null,
+        "version": "1.2.0rc6",
+        "backend": "Pytorch",
+        "dtype": "bfloat16",
+        "kv_cache_dtype": null,
+        "quantization": null
+    },
+    "machine": {
+        "name": "NVIDIA H100 80GB HBM3",
+        "memory.total": 79.18,
+        "clocks.mem": 2.619
+    },
+    "world_info": {
+        "tp_size": 1,
+        "pp_size": 1,
+        "ep_size": 1,
+        "world_size": 1,
+        "max_batch_size": 2048,
+        "max_num_tokens": 8192,
+        "scheduling_policy": "GUARANTEED_NO_EVICT",
+        "kv_cache_percentage": 0.9,
+        "issue_rate": 1250000.0
+    },
+    "request_info": {
+        "num_requests": 100,
+        "avg_num_concurrent_requests": 7.91,
+        "avg_input_length": 131.37,
+        "avg_output_length": 128.0
+    },
+    "performance": {
+        "total_latency_ms": 12100.5,
+        "avg_request_latency_ms": 957.4,
+        "request_throughput_req_s": 8.264121,
+        "system_output_throughput_tok_s": 1057.807501,
+        "batch_full_output_throughput_tok_s": null,
+        "system_total_throughput_tok_s": 2143.45275,
+        "output_throughput_per_user_tok_s": 133.7,
+        "output_throughput_per_gpu_tok_s": 1057.807501,
+        "request_latency_percentiles_ms": {
+            "p50": 951.2,
+            "p90": 1003.8,
+            "p95": 1019.6,
+            "p99": 1048.1,
+            "minimum": 902.3,
+            "maximum": 1048.1,
+            "average": 957.4
+        }
+    },
+    "streaming_metrics": {
+        "token_output_speed_tok_s": 140.6,
+        "avg_ttft_ms": 46.1,
+        "avg_tpot_ms": 7.17,
+        "tpot_percentiles": {
+            "p50": 7.12,
+            "p90": 7.41,
+            "p95": 7.52,
+            "p99": 7.81,
+            "minimum": 6.95,
+            "maximum": 7.81,
+            "average": 7.17
+        },
+        "ttft_percentiles": {
+            "p50": 44.0,
+            "p90": 52.3,
+            "p95": 55.9,
+            "p99": 61.2,
+            "minimum": 38.4,
+            "maximum": 61.2,
+            "average": 46.1
+        },
+        "gen_tps_percentiles": {
+            "p50": 140.4,
+            "p90": 142.9,
+            "p95": 143.6,
+            "p99": 143.9,
+            "minimum": 128.0,
+            "maximum": 143.9,
+            "average": 140.6
+        }
+    },
+    "dataset": {
+        "isl_stats": {
+            "p50": 131,
+            "p90": 140,
+            "p95": 142,
+            "p99": 144,
+            "minimum": 120,
+            "maximum": 144,
+            "average": 131.37
+        },
+        "osl_stats": {
+            "p50": 128,
+            "p90": 128,
+            "p95": 128,
+            "p99": 128,
+            "minimum": 128,
+            "maximum": 128,
+            "average": 128.0
+        },
+        "seq_len_stats": {
+            "p50": 259,
+            "p90": 268,
+            "p95": 270,
+            "p99": 272,
+            "minimum": 248,
+            "maximum": 272,
+            "average": 259.37
+        },
+        "num_requests": 100,
+        "dataset_path": null,
+        "max_isl": 144,
+        "max_osl": 128,
+        "max_sequence_length": 272,
+        "avg_isl": 131,
+        "avg_osl": 128,
+        "avg_sequence_length": 259
+    }
+}

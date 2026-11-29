@@ -16,6 +16,7 @@ from llmtracefx.optimizer.importers import (
     IMPORTED_REPORTED,
     SERVER_REPORTED,
     SGLANG_BENCH_TOOL,
+    TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
     BenchmarkImportError,
     ImportedArtifactError,
@@ -132,6 +133,7 @@ def test_aiperf_v1_7_layout_and_no_secrets():
         ("aiperf_v1_7.json", AIPERF_TOOL),
         ("guidellm_v2.json", GUIDELLM_TOOL),
         ("sglang_bench.jsonl", SGLANG_BENCH_TOOL),
+        ("trtllm_bench.json", TRTLLM_BENCH_TOOL),
     ],
 )
 def test_artifact_round_trips(tmp_path, fixture, tool):
@@ -239,6 +241,13 @@ def sglang(edit=None, line: int = 0) -> str:
     if edit is not None:
         edit(data)
     return json.dumps(data) + "\n"
+
+
+def trtllm(edit=None) -> dict:
+    data = load("trtllm_bench.json")
+    if edit is not None:
+        edit(data)
+    return data
 
 
 def two_phase_profiling():
@@ -376,6 +385,65 @@ def two_phase_profiling():
         (SGLANG_BENCH_TOOL, load("guidellm_v2.json"), "use `import guidellm`"),
         (VLLM_BENCH_TOOL, sglang(), "use `import sglang-bench`"),
         (GUIDELLM_TOOL, sglang(), "use `import sglang-bench`"),
+        (TRTLLM_BENCH_TOOL, {}, "not a trtllm-bench --report_json file"),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(lambda d: d["engine"].update(model="")),
+            "engine.model must be",
+        ),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(lambda d: d["engine"].update(version=["1"])),
+            "engine.version must be",
+        ),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(lambda d: d["request_info"].update(num_requests=0)),
+            "request_info.num_requests must be an integer",
+        ),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(lambda d: d["request_info"].update(num_requests=101)),
+            "more than dataset.num_requests",
+        ),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(lambda d: d["request_info"].update(avg_input_length=131.375)),
+            "not a whole number of tokens",
+        ),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(lambda d: d["performance"].update(total_latency_ms=0)),
+            "total_latency_ms must be positive",
+        ),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(
+                lambda d: d["performance"].update(system_output_throughput_tok_s=-1)
+            ),
+            "system_output_throughput_tok_s must be a finite number",
+        ),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(
+                lambda d: d["performance"]["request_latency_percentiles_ms"].pop("p99")
+            ),
+            "request_latency_percentiles_ms is missing p99",
+        ),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(
+                lambda d: d["streaming_metrics"]["ttft_percentiles"].update(minimum=99)
+            ),
+            "minimum <= p50 <= maximum",
+        ),
+        (
+            TRTLLM_BENCH_TOOL,
+            trtllm(lambda d: d.update(streaming_metrics=None)),
+            "streaming_metrics must be an object",
+        ),
+        (TRTLLM_BENCH_TOOL, load("vllm_default.json"), "use `import vllm-bench`"),
+        (VLLM_BENCH_TOOL, trtllm(), "use `import trtllm-bench`"),
     ],
 )
 def test_refuses_bad_inputs(tmp_path, tool, source, message):
@@ -1171,6 +1239,138 @@ def test_cli_import_sglang_bench(tmp_path, capsys):
         cli.main(["import", "sglang-bench", source])
     assert exc.value.code == 2
     assert "--benchmark INDEX" in capsys.readouterr().err
+
+
+def test_trtllm_maps_a_streamed_report():
+    imported = import_benchmark_file(
+        FIXTURES / "trtllm_bench.json", TRTLLM_BENCH_TOOL, concurrency=8
+    )
+    assert imported.source.tool == TRTLLM_BENCH_TOOL
+    assert imported.source.tool_version == "1.2.0rc6"
+    assert imported.model_id == "meta-llama/Llama-3.1-8B-Instruct"
+    assert dict(imported.endpoint) == {"backend": "Pytorch", "streaming": True}
+    assert imported.load["declared_concurrency"] == 8
+    assert imported.load["dataset.num_requests"] == 100
+    assert imported.load["dataset.isl.average"] == 131.37
+    assert imported.load_unresolved == ()
+    totals = imported.totals
+    assert totals["completed_requests"].provenance == IMPORTED_REPORTED
+    assert totals["failed_requests"].value == 0
+    assert totals["failed_requests"].provenance == DERIVED
+    assert totals["total_input_tokens"].value == 13137
+    assert totals["total_input_tokens"].provenance == DERIVED
+    assert totals["total_output_tokens"].value == 12800
+    assert (totals["duration"].value, totals["duration"].unit) == (12100.5, "ms")
+    latency = imported.metrics["request_latency_ms"]
+    assert latency.unit == "ms"
+    assert latency.provenance == IMPORTED_DERIVED
+    assert set(latency.stats) == {
+        "p50",
+        "p90",
+        "p95",
+        "p99",
+        "minimum",
+        "maximum",
+        "average",
+    }
+    assert latency.stats["p99"].source_key == (
+        "performance.request_latency_percentiles_ms.p99"
+    )
+    assert imported.metrics["ttft_ms"].stats["p99"].value == 61.2
+    assert imported.metrics["generation_throughput_per_user"].unit == "tokens/s"
+    output = imported.metrics["output_throughput"]
+    assert output.stats["value"].value == 1057.807501
+    assert output.direction == "higher_is_better"
+    # Null when max_batch_size requests were never in flight at once.
+    assert "batch_full_output_throughput" not in imported.metrics
+    assert imported.run["gpu"] == "NVIDIA H100 80GB HBM3"
+    assert imported.run["tp_size"] == "1"
+    assert imported.unmapped_keys == (
+        "dataset.dataset_path",
+        "engine.model_path",
+        "machine.clocks.mem",
+        "machine.memory.total",
+        "world_info.issue_rate",
+    )
+
+
+def test_trtllm_without_streaming_has_no_token_timings(tmp_path):
+    def no_stream(data):
+        del data["streaming_metrics"]
+        data["performance"]["batch_full_output_throughput_tok_s"] = 1100.0
+        data["energy"] = {"total_energy_j": 10.0}
+
+    imported = import_benchmark_file(
+        write(tmp_path, trtllm(no_stream)), TRTLLM_BENCH_TOOL, concurrency=8
+    )
+    assert imported.endpoint["streaming"] is False
+    assert not {"ttft_ms", "tpot_ms", "generation_throughput_per_user"} & set(
+        imported.metrics
+    )
+    assert imported.metrics["batch_full_output_throughput"].stats["value"].value == (
+        1100.0
+    )
+    assert "energy" in imported.unmapped_keys
+
+
+def test_trtllm_concurrency_is_declared_or_unresolved(tmp_path):
+    path = FIXTURES / "trtllm_bench.json"
+    undeclared = import_benchmark_file(path, TRTLLM_BENCH_TOOL)
+    assert undeclared.load_unresolved == ("concurrency",)
+    assert "declared_concurrency" not in undeclared.load
+    assert undeclared.run["concurrency_source"] is None
+    unlimited = import_benchmark_file(path, TRTLLM_BENCH_TOOL, concurrency=0)
+    assert unlimited.load["declared_concurrency"] == "unlimited"
+    with pytest.raises(BenchmarkImportError, match="below the measured average"):
+        import_benchmark_file(path, TRTLLM_BENCH_TOOL, concurrency=4)
+    with pytest.raises(BenchmarkImportError, match="only to trtllm-bench"):
+        import_benchmark_file(path, VLLM_BENCH_TOOL, concurrency=8)
+
+
+def test_trtllm_duration_cut_leaves_duration_unresolved(tmp_path):
+    def cut(data):
+        data["request_info"].update(num_requests=90, avg_input_length=131.4)
+
+    imported = import_benchmark_file(
+        write(tmp_path, trtllm(cut)), TRTLLM_BENCH_TOOL, concurrency=8
+    )
+    assert imported.load_unresolved == ("duration",)
+    assert imported.totals["total_input_tokens"].value == 11826
+
+
+def test_artifact_reader_refuses_relabelled_trtllm_totals():
+    imported = import_benchmark_file(
+        FIXTURES / "trtllm_bench.json", TRTLLM_BENCH_TOOL, concurrency=8
+    )
+    for name in ("failed_requests", "total_input_tokens"):
+        bad = imported.to_dict()
+        bad["totals"][name]["provenance"] = IMPORTED_REPORTED
+        with pytest.raises(ImportedArtifactError):
+            ImportedBenchmark.from_dict(bad)
+
+
+def test_cli_import_trtllm_bench(tmp_path, capsys):
+    out = tmp_path / "artifact.json"
+    source = str(FIXTURES / "trtllm_bench.json")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(
+            [
+                "import",
+                "trtllm-bench",
+                source,
+                "--concurrency",
+                "8",
+                "--output",
+                str(out),
+            ]
+        )
+    assert exc.value.code == 0
+    assert read_imported_benchmark(out).load["declared_concurrency"] == 8
+    assert "request_latency_ms [ms]" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["import", "trtllm-bench", source])
+    assert exc.value.code == 0
+    assert "load settings unresolved" in capsys.readouterr().err
 
 
 SERVER_TTFTS = [0.18342, 0.21197, 0.19026, 0.17951, 0.20088, 0.18873, 0.19745, 0.18419]

@@ -19,6 +19,7 @@ from llmtracefx.optimizer.importers import (
     AIPERF_TOOL,
     GUIDELLM_TOOL,
     SGLANG_BENCH_TOOL,
+    TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
     ImportedBenchmark,
     import_aiperf_records_file,
@@ -580,6 +581,52 @@ def test_sglang_imports_gate_and_refuse_unmatched_or_unknown_runs():
 
     raw = Path(__file__).parent / "fixtures" / "importers" / "sglang_bench.jsonl"
     with pytest.raises(GateInputError, match="import sglang-bench"):
+        load_gate_inputs([raw])
+
+
+def trtllm_runs(prefix: str, p99s: list[float], concurrency=8, edit=None):
+    source = Path(__file__).parent / "fixtures" / "importers" / "trtllm_bench.json"
+    template = import_benchmark_file(source, TRTLLM_BENCH_TOOL, concurrency=concurrency)
+    items = []
+    for index, p99 in enumerate(p99s):
+        data = template.to_dict()
+        data["source"]["filename"] = f"{prefix}-{index}.json"
+        data["source"]["sha256"] = f"{prefix}{index}".encode().hex().ljust(64, "0")
+        data["metrics"]["request_latency_ms"]["stats"]["p99"]["value"] = p99
+        if edit is not None:
+            edit(data)
+        items.append(ImportedBenchmark.from_dict(data))
+    return items
+
+
+def test_trtllm_imports_gate_and_refuse_unmatched_or_undeclared_runs():
+    report = evaluate_gate(
+        trtllm_runs("b", [1048.0, 1049.0, 1050.0]),
+        trtllm_runs("c", [1300.0, 1301.0, 1302.0]),
+        metric="request_latency_ms.p99",
+    )
+    assert report.verdict is GateVerdict.REGRESSION
+    assert report.source_tool == TRTLLM_BENCH_TOOL
+    assert report.unit == "ms"
+
+    mismatched = evaluate_gate(
+        trtllm_runs("b", [1048.0, 1049.0, 1050.0]),
+        trtllm_runs("c", [1048.0, 1049.0, 1050.0], concurrency=16),
+        metric="request_latency_ms.p99",
+    )
+    assert mismatched.verdict is GateVerdict.INCONCLUSIVE
+    assert "load settings" in mismatched.reason
+
+    undeclared = evaluate_gate(
+        trtllm_runs("b", [1048.0, 1049.0, 1050.0], concurrency=None),
+        trtllm_runs("c", [1048.0, 1049.0, 1050.0], concurrency=None),
+        metric="request_latency_ms.p99",
+    )
+    assert undeclared.verdict is GateVerdict.INCONCLUSIVE
+    assert undeclared.excluded
+
+    raw = Path(__file__).parent / "fixtures" / "importers" / "trtllm_bench.json"
+    with pytest.raises(GateInputError, match="import trtllm-bench"):
         load_gate_inputs([raw])
 
 
