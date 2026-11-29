@@ -1,0 +1,44 @@
+{
+  "schema_version": "1",
+  "pack_id": "support-triage",
+  "pack_version": "1",
+  "description": "Example pack: customer support traffic. Replace the prompts with redacted samples of your own.",
+  "workloads": [
+    {
+      "workload_id": "support-ticket-fields",
+      "version": "1",
+      "category": "structured_json",
+      "title": "Extract triage fields from a support ticket",
+      "base_prompt": "Read the support ticket below and respond with a single JSON object (no surrounding text, no markdown fences) with exactly these keys: \"customer_id\" (string), \"category\" (string, one of billing, shipping, account, other), \"refund_requested\" (boolean), \"order_ids\" (list of strings).\n\nTicket: Hi, this is customer C-20417. I was charged twice for orders 88213 and 88240 last week. Please refund the duplicate charge on both. Thanks, Mara\n",
+      "spec": {
+        "required_fields": ["customer_id", "category", "refund_requested", "order_ids"],
+        "field_types": {
+          "customer_id": "str",
+          "category": "str",
+          "refund_requested": "bool",
+          "order_ids": "list"
+        }
+      }
+    },
+    {
+      "workload_id": "support-sla-deadline",
+      "version": "1",
+      "category": "prose_reasoning",
+      "title": "Compute a business-hours SLA deadline",
+      "base_prompt": "A support ticket is opened at 15:20 on a Tuesday. Support hours are 09:00 to 17:00, Monday to Friday, and the clock only runs during support hours. The first response is due 3 support hours after the ticket is opened. When is the first response due? Respond with the time as HH:MM followed by the weekday, then a one sentence explanation.\n",
+      "spec": {
+        "expected_answer_pattern": "^\\s*10:20\\s+(?:on\\s+)?wednesday\\b"
+      }
+    },
+    {
+      "workload_id": "support-first-failure",
+      "version": "1",
+      "category": "prose_reasoning",
+      "title": "Name the first failing service in a log excerpt",
+      "base_prompt": "The log lines below are in time order. Which service reported an error first? Respond with the service name as a single word, then a one sentence explanation.\n\n12:00:01 gateway INFO request accepted id=7f3\n12:00:02 checkout INFO calling inventory id=7f3\n12:00:04 inventory ERROR connection pool exhausted id=7f3\n12:00:04 checkout ERROR upstream inventory failed id=7f3\n12:00:05 gateway ERROR 502 returned id=7f3\n",
+      "spec": {
+        "expected_answer_pattern": "^\\W*inventory\\b"
+      }
+    }
+  ]
+}

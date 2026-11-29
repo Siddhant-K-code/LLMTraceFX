@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 
 from llmtracefx.optimizer import cli
 from llmtracefx.optimizer.collectors.mlx import MLXMemorySnapshot
-from llmtracefx.optimizer.workloads.matrix import generate_matrix, write_matrix
+from llmtracefx.optimizer.workloads.matrix import (
+    MatrixManifest,
+    generate_matrix,
+    write_matrix,
+)
 from llmtracefx.optimizer.workloads.schema import ContextTier
 
 
@@ -523,3 +528,86 @@ def test_workloads_summarize_cli_writes_to_output_file(tmp_path, monkeypatch):
     assert summarize_args.func(summarize_args) == 0
     payload = json.loads(summary_path.read_text())
     assert payload["overall"]["total"] > 0
+
+
+EXAMPLE_PACK = str(
+    Path(__file__).resolve().parents[2]
+    / "examples"
+    / "optimizer"
+    / "workload-pack-support-triage.json"
+)
+
+
+def run_cli(*argv: str) -> int:
+    args = cli.build_parser().parse_args(list(argv))
+    return args.func(args)
+
+
+def test_workloads_validate_pack_prints_hash_and_bound_versions(capsys):
+    assert run_cli("workloads", "validate-pack", EXAMPLE_PACK) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["pack_id"] == "support-triage"
+    assert len(payload["sha256"]) == 64
+    for workload in payload["workloads"]:
+        assert workload["version"].startswith(workload["declared_version"] + "+")
+
+
+def test_workloads_invalid_pack_is_refused_with_the_reason(tmp_path, capsys):
+    pack = json.loads(Path(EXAMPLE_PACK).read_text())
+    pack["workloads"][0]["category"] = "code_completion"
+    path = tmp_path / "pack.json"
+    path.write_text(json.dumps(pack))
+
+    assert run_cli("workloads", "list", "--workload-pack", str(path)) == 1
+    assert "must never be a way to run code" in capsys.readouterr().err
+
+
+def test_workloads_generate_matrix_and_list_use_the_pack(tmp_path, capsys):
+    output_dir = tmp_path / "matrix"
+    assert (
+        run_cli(
+            "workloads",
+            "generate-matrix",
+            "--model-id",
+            "m",
+            "--model-family",
+            "qwen3_next",
+            "--output-dir",
+            str(output_dir),
+            "--context-tiers",
+            "2k",
+            "--workload-pack",
+            EXAMPLE_PACK,
+        )
+        == 0
+    )
+    manifest = MatrixManifest.read_json(output_dir / "manifest.json")
+    assert manifest.workload_pack is not None
+    assert {e.workload_id for e in manifest.entries} == {
+        w.workload_id for w in manifest.workload_pack.workloads
+    }
+
+    capsys.readouterr()
+    assert run_cli("workloads", "list", "--workload-pack", EXAMPLE_PACK) == 0
+    out = capsys.readouterr().out
+    assert "support-sla-deadline\tprose_reasoning\tv1+" in out
+    assert "structured-json-profile-extraction" not in out
+
+
+def test_workloads_evaluate_grades_a_pack_workload(tmp_path, capsys):
+    response_path = tmp_path / "response.txt"
+    response_path.write_text("10:20 Wednesday, the clock pauses overnight.")
+
+    argv = [
+        "workloads",
+        "evaluate",
+        "--workload-id",
+        "support-sla-deadline",
+        "--response-file",
+        str(response_path),
+    ]
+    assert run_cli(*argv) == 1
+    assert "not in the catalog" in capsys.readouterr().err
+
+    assert run_cli(*argv, "--workload-pack", EXAMPLE_PACK) == 0
+    assert json.loads(capsys.readouterr().out)["success"] is True

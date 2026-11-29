@@ -34,6 +34,7 @@ from ..collectors._shared import atomic_write_text
 from ..collectors.native_mtp import detect_native_mtp_capability
 from .catalog import WORKLOADS
 from .materialize import MaterializedPrompt, materialize_prompt
+from .packs import WorkloadPack, WorkloadPackError
 from .schema import ContextTier, Workload
 
 MATRIX_SCHEMA_VERSION = "1"
@@ -206,15 +207,25 @@ class MatrixManifest:
     model_family: str
     output_dir: str
     entries: tuple[MatrixEntry, ...]
+    workload_pack: WorkloadPack | None = None
+    """The user workload pack this matrix was generated from, embedded so
+    ``workloads run`` and ``run-api`` resolve the same definitions without
+    the pack file. ``None`` for a matrix of built-in catalog workloads."""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "model_id": self.model_id,
             "model_family": self.model_family,
             "output_dir": self.output_dir,
             "entries": [entry.to_dict() for entry in self.entries],
         }
+        if self.workload_pack is not None:
+            payload["workload_pack"] = {
+                "sha256": self.workload_pack.sha256,
+                "pack": self.workload_pack.to_dict(),
+            }
+        return payload
 
     def to_json(self, *, indent: int | None = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent, sort_keys=False)
@@ -247,6 +258,7 @@ class MatrixManifest:
                     data, "output_dir", context="MatrixManifest"
                 ),
                 entries=tuple(MatrixEntry.from_dict(entry) for entry in entries_raw),
+                workload_pack=_embedded_workload_pack(data.get("workload_pack")),
             )
         except KeyError as exc:
             raise MatrixSchemaError(
@@ -270,6 +282,27 @@ class MatrixManifest:
         except ArtifactReadError as exc:
             raise MatrixSchemaError(f"Invalid MatrixManifest file: {exc}") from exc
         return cls.from_json(payload)
+
+
+def _embedded_workload_pack(data: Any) -> WorkloadPack | None:
+    if data is None:
+        return None
+    if not isinstance(data, dict) or set(data) != {"sha256", "pack"}:
+        raise MatrixSchemaError(
+            "MatrixManifest.workload_pack must be an object with exactly "
+            "'sha256' and 'pack'"
+        )
+    try:
+        pack = WorkloadPack.from_dict(data["pack"])
+    except WorkloadPackError as exc:
+        raise MatrixSchemaError(f"invalid embedded workload pack: {exc}") from exc
+    if pack.sha256 != data["sha256"]:
+        raise MatrixSchemaError(
+            "embedded workload pack does not match its recorded sha256: "
+            f"recorded {data['sha256']!r}, content hashes to {pack.sha256}; "
+            "regenerate the matrix from the pack file"
+        )
+    return pack
 
 
 def _collect_mlx_argv(
@@ -341,6 +374,7 @@ def generate_matrix(
     target_model_path: str | None = None,
     mtp_sidecar_path: str | None = None,
     workloads: Sequence[Workload] = WORKLOADS,
+    workload_pack: WorkloadPack | None = None,
     context_tiers: Sequence[ContextTier] = tuple(ContextTier),
     mtp_depths: Sequence[int] = DEFAULT_MTP_DEPTHS,
     max_tokens: int = DEFAULT_MAX_TOKENS,
@@ -355,8 +389,14 @@ def generate_matrix(
     both functions. ``target_model_path``/``mtp_sidecar_path`` are
     optional placeholders substituted into the planned commands; when
     omitted, an explicit placeholder string is used so the manifest is
-    still generated but visibly incomplete.
+    still generated but visibly incomplete. When ``workload_pack`` is
+    given, its workloads are planned instead of ``workloads`` and the pack
+    is embedded in the manifest.
     """
+    if workload_pack is not None:
+        if workloads is not WORKLOADS:
+            raise ValueError("pass either workloads or workload_pack, not both")
+        workloads = workload_pack.workloads
     resolved_target_path = target_model_path or "<TARGET_MODEL_PATH>"
     resolved_sidecar_path = mtp_sidecar_path or "<MTP_SIDECAR_PATH>"
     # Persist absolute artifact paths so a manifest generated with a relative
@@ -449,6 +489,7 @@ def generate_matrix(
         model_family=model_family,
         output_dir=str(output_dir_path),
         entries=tuple(entries),
+        workload_pack=workload_pack,
     )
 
 

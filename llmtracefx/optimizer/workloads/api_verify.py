@@ -129,9 +129,9 @@ from .api_budget import (
     BudgetGate,
     conservative_input_token_upper_bound,
 )
-from .catalog import workload_by_id
 from .evaluators import evaluate_workload
 from .matrix import DECODE_MODE_NATIVE_MTP, MatrixEntry, MatrixManifest
+from .packs import WorkloadPack, resolve_workload, workload_origin, workload_source
 from .schema import Workload, WorkloadCategory, WorkloadSchemaError
 from .verify import (
     BACKEND_OPENAI_API,
@@ -339,7 +339,10 @@ def _executes_the_answer(workload: Workload) -> bool:
     ``structured_json`` would otherwise satisfy a check that trusted the
     row and then be graded by executing the answer anyway. The row's own
     category is still checked first, but only as a cheap short circuit;
-    the authority is here.
+    the authority is here. A workload resolved from a manifest's embedded
+    pack does come from that file, which is safe only because a pack can
+    never hold a ``code_completion`` workload or reuse a catalog id (see
+    ``packs``).
     """
     return workload.category.value in _EXECUTING_EVALUATOR_CATEGORIES
 
@@ -788,6 +791,7 @@ def plan_api_row(
     output_dir: Path,
     binding: APIBinding,
     environ: Mapping[str, str],
+    workload_pack: WorkloadPack | None = None,
 ) -> APIRowPlan:
     """Describe what running ``entry`` would send, without any network call."""
     run_dir = _run_dir(entry, output_dir=output_dir)
@@ -870,9 +874,12 @@ def plan_api_row(
 
     workload_version: str | None = None
     try:
-        workload = workload_by_id(entry.workload_id)
+        workload = resolve_workload(entry.workload_id, workload_pack)
     except KeyError:
-        blockers.append(f"unknown workload_id in catalog: {entry.workload_id!r}")
+        blockers.append(
+            f"unknown workload_id in {workload_source(workload_pack)}: "
+            f"{entry.workload_id!r}"
+        )
     else:
         # Same authority as the execution path: the catalog decides which
         # evaluator runs, so a manifest that mislabels a code workload
@@ -897,7 +904,9 @@ def plan_api_row(
             workload_version = None
             blockers.append(
                 f"workload '{entry.workload_id}' version drift: matrix pinned "
-                f"v{entry.workload_version}, catalog has v{workload.version}"
+                f"v{entry.workload_version}, "
+                f"{workload_origin(entry.workload_id, workload_pack)} has "
+                f"v{workload.version}"
             )
 
     if not credential_present:
@@ -981,6 +990,7 @@ def plan_selected_api_rows(
             output_dir=output_dir,
             binding=binding,
             environ=environ,
+            workload_pack=manifest.workload_pack,
         )
         for entry in select_entries(manifest, selection)
     )
@@ -1051,6 +1061,7 @@ def execute_api_row(
     environ: Mapping[str, str] | None = None,
     budget_gate: BudgetGate | None = None,
     budget_request_id: str | None = None,
+    workload_pack: WorkloadPack | None = None,
 ) -> APIRowResult:
     """Verify, (maybe) execute, and evaluate one matrix row over the API.
 
@@ -1233,21 +1244,23 @@ def execute_api_row(
             verified_hash=verified_hash,
         )
 
-    # 3. Verify the workload catalog binding.
+    # 3. Verify the workload catalog (or embedded pack) binding.
     try:
-        workload = workload_by_id(entry.workload_id)
+        workload = resolve_workload(entry.workload_id, workload_pack)
     except KeyError:
         return _finish(
             RowStatus.FAILED,
-            f"unknown workload_id in catalog: {entry.workload_id!r}",
+            f"unknown workload_id in {workload_source(workload_pack)}: "
+            f"{entry.workload_id!r}",
             verified_hash=verified_hash,
         )
     if workload.version != entry.workload_version:
         return _finish(
             RowStatus.FAILED,
             f"workload '{entry.workload_id}' version drift: matrix pinned "
-            f"v{entry.workload_version}, catalog has v{workload.version}; "
-            "regenerate the matrix",
+            f"v{entry.workload_version}, "
+            f"{workload_origin(entry.workload_id, workload_pack)} has "
+            f"v{workload.version}; regenerate the matrix",
             verified_hash=verified_hash,
         )
 
@@ -1578,6 +1591,7 @@ def run_selected_api_rows(
             environ=environ,
             budget_gate=budget_gate,
             budget_request_id=budget_request_id,
+            workload_pack=manifest.workload_pack,
         )
         for entry in select_entries(manifest, selection)
     )

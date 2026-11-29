@@ -227,7 +227,7 @@ from .workloads.api_verify import (
     render_plan_document,
     run_selected_api_rows,
 )
-from .workloads.catalog import WORKLOADS, workload_by_id
+from .workloads.catalog import WORKLOADS
 from .workloads.evaluators import evaluate_workload
 from .workloads.matrix import (
     DECODE_MODE_AUTOREGRESSIVE,
@@ -236,6 +236,13 @@ from .workloads.matrix import (
     MatrixSchemaError,
     generate_matrix,
     write_matrix,
+)
+from .workloads.packs import (
+    WorkloadPack,
+    WorkloadPackError,
+    load_workload_pack,
+    resolve_workload,
+    workload_source,
 )
 from .workloads.schema import ContextTier, WorkloadCategory, WorkloadSchemaError
 from .workloads.verify import (
@@ -1481,13 +1488,59 @@ def _cmd_doctor_speculative(args: argparse.Namespace) -> int:
     return 0 if report.verdict.value != "inconclusive" else 2
 
 
+def _optional_workload_pack(args: argparse.Namespace) -> WorkloadPack | None:
+    """Load ``--workload-pack`` when given; raises ``WorkloadPackError``."""
+    path = getattr(args, "workload_pack", None)
+    return None if path is None else load_workload_pack(path)
+
+
 def _cmd_workloads_list(args: argparse.Namespace) -> int:
-    for workload in WORKLOADS:
+    try:
+        pack = _optional_workload_pack(args)
+    except WorkloadPackError as exc:
+        print(f"Invalid workload pack: {exc}", file=sys.stderr)
+        return 1
+    for workload in WORKLOADS if pack is None else pack.workloads:
         print(f"{workload.workload_id}\t{workload.category.value}\tv{workload.version}")
     return 0
 
 
+def _cmd_workloads_validate_pack(args: argparse.Namespace) -> int:
+    try:
+        pack = load_workload_pack(args.pack)
+    except WorkloadPackError as exc:
+        print(f"Invalid workload pack: {exc}", file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "pack_id": pack.pack_id,
+                "pack_version": pack.pack_version,
+                "sha256": pack.sha256,
+                "workloads": [
+                    {
+                        "workload_id": workload.workload_id,
+                        "category": workload.category.value,
+                        "declared_version": declared.version,
+                        "version": workload.version,
+                    }
+                    for declared, workload in zip(
+                        pack.declared_workloads, pack.workloads, strict=True
+                    )
+                ],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _cmd_workloads_generate_matrix(args: argparse.Namespace) -> int:
+    try:
+        pack = _optional_workload_pack(args)
+    except WorkloadPackError as exc:
+        print(f"Invalid workload pack: {exc}", file=sys.stderr)
+        return 1
     context_tiers = (
         tuple(ContextTier(value) for value in args.context_tiers)
         if args.context_tiers
@@ -1499,6 +1552,7 @@ def _cmd_workloads_generate_matrix(args: argparse.Namespace) -> int:
         output_dir=args.output_dir,
         target_model_path=args.target_model_path,
         mtp_sidecar_path=args.mtp_sidecar_path,
+        workload_pack=pack,
         context_tiers=context_tiers,
         max_tokens=args.max_tokens,
     )
@@ -1515,9 +1569,18 @@ def _cmd_workloads_generate_matrix(args: argparse.Namespace) -> int:
 
 def _cmd_workloads_evaluate(args: argparse.Namespace) -> int:
     try:
-        workload = workload_by_id(args.workload_id)
-    except KeyError as exc:
-        print(f"Unknown workload: {exc}", file=sys.stderr)
+        pack = _optional_workload_pack(args)
+    except WorkloadPackError as exc:
+        print(f"Invalid workload pack: {exc}", file=sys.stderr)
+        return 1
+    try:
+        workload = resolve_workload(args.workload_id, pack)
+    except KeyError:
+        print(
+            f"Unknown workload: {args.workload_id!r} is not in the "
+            f"{workload_source(pack)}",
+            file=sys.stderr,
+        )
         return 1
 
     response_text = Path(args.response_file).read_text(encoding="utf-8")
@@ -4117,10 +4180,27 @@ def build_parser() -> argparse.ArgumentParser:
         dest="workloads_command", required=True
     )
 
-    list_parser = workloads_subparsers.add_parser(
-        "list", help="List the pinned workload catalog"
+    workload_pack_help = (
+        "Path to a JSON workload pack of your own workloads (see "
+        "examples/optimizer/workload-pack-support-triage.json). Its workloads are used instead of the "
+        "built-in catalog"
     )
+
+    list_parser = workloads_subparsers.add_parser(
+        "list", help="List the pinned workload catalog, or a workload pack"
+    )
+    list_parser.add_argument("--workload-pack", default=None, help=workload_pack_help)
     list_parser.set_defaults(func=_cmd_workloads_list)
+
+    validate_pack_parser = workloads_subparsers.add_parser(
+        "validate-pack",
+        help=(
+            "Validate a workload pack and print its SHA-256 and the "
+            "content-bound version of each workload"
+        ),
+    )
+    validate_pack_parser.add_argument("pack", help="Path to the workload pack JSON")
+    validate_pack_parser.set_defaults(func=_cmd_workloads_validate_pack)
 
     matrix_parser = workloads_subparsers.add_parser(
         "generate-matrix",
@@ -4158,6 +4238,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Subset of context tiers to plan for (default: all)",
     )
     matrix_parser.add_argument("--max-tokens", type=int, default=128)
+    matrix_parser.add_argument(
+        "--workload-pack",
+        default=None,
+        help=(
+            f"{workload_pack_help}. The pack is embedded in manifest.json, so "
+            "later run and run-api calls do not need the file"
+        ),
+    )
     matrix_parser.set_defaults(func=_cmd_workloads_generate_matrix)
 
     evaluate_parser = workloads_subparsers.add_parser(
@@ -4167,6 +4255,9 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate_parser.add_argument("--workload-id", required=True)
     evaluate_parser.add_argument(
         "--response-file", required=True, help="Path to the model's response text"
+    )
+    evaluate_parser.add_argument(
+        "--workload-pack", default=None, help=workload_pack_help
     )
     evaluate_parser.set_defaults(func=_cmd_workloads_evaluate)
 

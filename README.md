@@ -643,8 +643,10 @@ the goodput rules and the scheduling diagnostics. `sweep-llama-cpp`,
 ### Verification and resumability
 
 The workload catalog covers code completion, structured JSON, and prose
-reasoning across pinned context tiers. `workloads generate-matrix` writes the
-prompts, hashes, runner configs, and planned commands without loading a model.
+reasoning across pinned context tiers. A workload pack replaces it with your own
+prompts (see [Your own workloads](#your-own-workloads)). `workloads
+generate-matrix` writes the prompts, hashes, runner configs, and planned
+commands without loading a model.
 
 `workloads run` and `workloads run-api` verify that the prompt, workload
 version, run binding, and artifact hashes still match. A complete hash-matching
@@ -1686,6 +1688,48 @@ uv run llmtracefx-optimizer workloads run \
 Remove `--dry-run` to execute the selected MLX rows. Re-running the same command
 resumes complete hash-matching rows. Pass `--no-resume` only when a deliberate
 rerun is required.
+
+### Your own workloads
+
+The built-in catalog has three small workloads. To measure prompts that look
+like your traffic, write a JSON workload pack and pass it to
+`generate-matrix`. Start from
+[`examples/optimizer/workload-pack-support-triage.json`](examples/optimizer/workload-pack-support-triage.json):
+
+```bash
+uv run llmtracefx-optimizer workloads validate-pack my-pack.json
+uv run llmtracefx-optimizer workloads generate-matrix \
+  --model-id organization/model \
+  --model-family qwen3_next \
+  --target-model-path /existing/local/mlx/model \
+  --workload-pack my-pack.json \
+  --output-dir output/matrix
+```
+
+Each workload uses one of two graders, both of which only read the answer:
+
+- `structured_json`: the answer must contain a JSON object with every
+  `required_fields` key, and each key named in `field_types` must have that
+  type (`str`, `int`, `float`, `bool`, `list` or `dict`).
+- `prose_reasoning`: `expected_answer_pattern` is a case-insensitive regex
+  searched in the answer. Anchor it with `^` when the answer must come first.
+
+The rules are strict on purpose:
+
+- `code_completion` workloads are refused, because grading one runs code from
+  the pack. A pack, or a manifest that embeds one, can never run code.
+- Unknown keys, unknown type names, regexes that do not compile, duplicate ids
+  and ids that reuse a built-in catalog id are errors, not warnings.
+- A workload's effective version is its declared version plus a digest of its
+  content, for example `1+9f89871460bb`. Editing a prompt or grader without
+  bumping `version` still changes it, so resume never reuses an answer graded
+  by the old definition and `compare` never pairs the two runs.
+
+`generate-matrix` embeds the whole pack and its SHA-256 in `manifest.json`.
+`workloads run` and `workloads run-api` read the workloads from there, so they
+need no pack flag, and an embedded pack edited by hand is refused. Use
+`workloads list --workload-pack` and `workloads evaluate --workload-pack` to
+inspect a pack or grade a saved answer.
 
 For a hosted API, use `workloads run-api`. Its `--dry-run` validates selection,
 endpoint configuration, and credential handling without a request:
