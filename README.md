@@ -221,6 +221,74 @@ uv run llmtracefx-deploy budget --credit-usd 30
 Neither command imports Modal, authenticates, creates resources, or performs a
 network request.
 
+### Measure a model on a local server
+
+The commands above send nothing. To end in a measured result, point
+`workloads run-api` at an OpenAI-compatible server you already run. This path
+was tested with Ollama 0.35.1 and `mlx_lm.server` on an Apple M5 Pro laptop.
+After the model is pulled (about 400 MB), `run-api` takes a few seconds.
+
+```bash
+ollama pull qwen2.5:0.5b-instruct-q4_K_M
+
+uv run llmtracefx-optimizer workloads generate-matrix \
+  --model-id qwen2.5:0.5b-instruct-q4_K_M \
+  --model-family qwen2 \
+  --context-tiers 2k \
+  --output-dir output/quickstart/local-matrix
+
+export LLMTRACEFX_LOCAL_KEY=local-server-ignores-this-placeholder
+
+uv run llmtracefx-optimizer workloads run-api \
+  --matrix output/quickstart/local-matrix/manifest.json \
+  --output-dir output/quickstart/local-results \
+  --provider ollama \
+  --endpoint http://localhost:11434/v1/chat/completions \
+  --model-id qwen2.5:0.5b-instruct-q4_K_M \
+  --api-key-env LLMTRACEFX_LOCAL_KEY \
+  --mode autoregressive \
+  --category structured_json prose_reasoning
+
+uv run llmtracefx-optimizer workloads summarize \
+  --results output/quickstart/local-results
+```
+
+`run-api` prints each row's status and, for a completed row, whether the model
+passed the task. A 0.5B model typically gets the JSON task right and misses
+the reasoning one:
+
+```text
+[COMPLETED] structured-json-profile-extraction-2k-autoregressive (task pass: structured_json_exact_field_match=1.00)
+[COMPLETED] prose-reasoning-two-train-gap-2k-autoregressive (task fail: exact_answer_pattern_match=0.00)
+```
+
+A row can instead end `failed` (the server returned an error or the stream
+broke), `inconclusive` (the answer could not be graded) or `unsupported`.
+`summarize` prints the pass rate and correct cases per minute as JSON. Each
+row's evidence is under `output/quickstart/local-results/runs/<row>/`.
+
+- **Credential:** `run-api` always reads a key from the variable named by
+  `--api-key-env` and refuses an empty one. These servers ignore it, so any
+  placeholder works. Choose one the model will not write, because the key is
+  redacted wherever it appears in a stored response. Plain `http` is accepted
+  only for `localhost`, `127.0.0.1` and `::1`, and such a request skips any
+  configured proxy.
+- **Other servers:** for `mlx_lm.server` or `llama-server`, set `--endpoint`
+  to `http://localhost:8080/v1/chat/completions` (both default to port 8080),
+  `--model-id` to the model the server loaded, and `--provider` to a label for
+  the evidence. Only Ollama and `mlx_lm.server` were tested.
+- **Measured:** the client-observed wall clock of each row (time to first
+  token, the gaps between streamed deltas, and total time) and the task
+  verdict. The first row includes the server loading the model if it was not
+  loaded yet. For a warm measurement, rerun `run-api` with a new
+  `--output-dir`.
+- **Not measured:** energy or power, memory, a prefill and decode split, and
+  token counts. Ollama reports usage in a stream only when the request asks for
+  it, and `run-api` does not ask.
+- **Code rows:** `code_completion` rows are graded by running the answer, which
+  `run-api` refuses for any endpoint. Run them with `workloads run` against a
+  local MLX checkpoint.
+
 ## Current capabilities
 
 ### Canonical evidence

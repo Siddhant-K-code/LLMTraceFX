@@ -12,9 +12,11 @@ import contextlib
 import hashlib
 import io
 import json
+import shlex
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -1534,3 +1536,55 @@ def test_an_unsafe_manifest_run_id_is_withheld_from_the_dry_run_plan(
     row = json.loads(out)["rows"][0]
     assert row["run_id"] == "[REJECTED]"
     assert row["status"] == "blocked"
+
+
+# --- README local-server quickstart -----------------------------------------
+
+README = Path(__file__).resolve().parents[2] / "README.md"
+LOCAL_QUICKSTART_HEADING = "### Measure a model on a local server"
+
+
+def _local_quickstart_blocks() -> tuple[str, str]:
+    """The section's bash commands and its sample ``run-api`` output."""
+    section = README.read_text(encoding="utf-8").split(LOCAL_QUICKSTART_HEADING)[1]
+    section = section.split("\n## ", 1)[0]
+    commands = section.split("```bash\n", 1)[1].split("\n```", 1)[0]
+    sample = section.split("```text\n", 1)[1].split("\n```", 1)[0]
+    return commands, sample
+
+
+def test_readme_local_quickstart_runs_as_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every README command parses against the real CLI and runs to exit 0.
+
+    Only the server is faked, so a renamed flag, a changed default or a new
+    output format breaks this test instead of the documentation.
+    """
+    commands, sample = _local_quickstart_blocks()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "UrllibStreamingTransport", FakeTransport)
+
+    subcommands = []
+    for line in commands.replace("\\\n", " ").splitlines():
+        argv = shlex.split(line)
+        if not argv or argv[:2] == ["ollama", "pull"]:
+            continue
+        if argv[0] == "export":
+            name, _, value = argv[1].partition("=")
+            monkeypatch.setenv(name, value)
+            continue
+        assert argv[:3] == ["uv", "run", "llmtracefx-optimizer"], line
+        assert invoke(argv[3:]) == 0, line
+        subcommands.append(argv[3:5])
+
+    assert subcommands == [
+        ["workloads", "generate-matrix"],
+        ["workloads", "run-api"],
+        ["workloads", "summarize"],
+    ]
+    assert len(FakeTransport.requests) == 2
+    assert {urlsplit(r.url).hostname for r in FakeTransport.requests} == {"localhost"}
+    printed = capsys.readouterr().out.splitlines()
+    for expected in sample.splitlines():
+        assert expected in printed
