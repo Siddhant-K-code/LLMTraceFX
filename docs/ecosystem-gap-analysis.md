@@ -1149,6 +1149,20 @@ which `--format azure-copilot-agent` reads, and BurstGPT v2.0 added a
   marks it `unresolved` with reasons when usage or a pricing entry is
   missing. inference-perf's price per million output tokens comes from
   accelerator time; that is not built.
+- vLLM KV events and profiler artifacts for the cache auditor (follow up
+  20): `llmtracefx-cache-audit vllm-kv-record` subscribes to the ZeroMQ KV
+  event publisher, fills sequence gaps from the replay endpoint and writes
+  `BlockStored`, `BlockRemoved` and `AllBlocksCleared` as `engine_attested`
+  cache event records. `vllm-kv-decode` reads saved frames, and
+  `vllm-profile-capture` drives `/start_profile` and `/stop_profile` and
+  copies the torch or proton files with digests. Output sits next to a
+  bundle, linked by its `run_id` and manifest digest, and is checked with
+  `verify-linked-evidence`. It is never claim eligible: `BlockStored` also
+  reports prefix cache reuse
+  ([`block_pool.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/v1/core/block_pool.py#L346-L397))
+  and events carry no request ID. Protocol checked against
+  [`kv_events.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/distributed/kv_events.py#L313-L567)
+  at `1ae1b64`. pyzmq is optional and msgspec is not needed.
 - `hw.energy` (follow up 8): `export otlp-metrics` writes the per GPU energy
   from `gpu_energy_evidence.json` as the hardware metric `hw.energy`, in
   addition to `llmtracefx.gpu.energy`. Each point is a delta monotonic sum in
@@ -1279,6 +1293,7 @@ Ranked by value to the evidence model against cost:
 19. **Tool-calling, multimodal and embeddings workloads (L each).** Only if
     the scope widens beyond text generation.
 20. **vLLM KV event subscriber and profiler artifact capture (M).** Optional
-    deeper evidence for the KV cache auditor.
+    deeper evidence for the KV cache auditor. **Built**, see "Built from this
+    refresh".
 26. Getting rafska/awesome-local-llm#364 reviewed. It has been open with no
     review since it was filed (last updated 2026-11-09).

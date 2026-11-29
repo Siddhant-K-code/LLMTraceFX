@@ -1785,6 +1785,8 @@ uv run llmtracefx-cache-audit verify output/cache-audit
 
 See [the cache-audit guide](docs/cache-audit.md) for MLX-LM 0.31.3 semantics,
 the vLLM 0.28.0 refusal gate, bundle privacy modes, and verdict definitions.
+`vllm-kv-record` and `vllm-profile-capture` add optional vLLM KV event and
+profiler evidence next to a bundle (pyzmq is needed only for live events).
 
 ## Modal deployment
 

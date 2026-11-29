@@ -162,6 +162,99 @@ They cannot prove a per-request hit. Preemption/recompute, hybrid group
 internals, multimodal identity, and speculative decoding remain unavailable
 unless an approved runtime run captures the required evidence.
 
+## Optional vLLM KV events and profiler artifacts
+
+These commands record extra evidence from a running vLLM server. The output is
+linked evidence. It never changes a verdict and is always
+`claim_eligible: false`. The wire protocol and profiler routes are checked
+against vLLM
+[`1ae1b64`](https://github.com/vllm-project/vllm/tree/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a)
+(v0.34.0). The exact source lines are listed in `VLLM_KV_EVENT_SOURCES` and
+`VLLM_PROFILER_SOURCES`.
+
+### KV events
+
+Start vLLM with KV events on, and optionally a replay endpoint:
+
+```console
+vllm serve MODEL --enable-prefix-caching --kv-events-config \
+  '{"enable_kv_cache_events": true, "endpoint": "tcp://*:5557",
+    "replay_endpoint": "tcp://*:5558", "topic": "kv"}'
+```
+
+Record or decode them:
+
+```console
+pip install pyzmq
+uv run llmtracefx-cache-audit vllm-kv-record \
+  --endpoint tcp://HOST:5557 --replay-endpoint tcp://HOST:5558 \
+  --topic kv --duration 60 --keep-frames \
+  --output-dir kv-evidence --bundle cache-audit-bundle
+uv run llmtracefx-cache-audit vllm-kv-decode \
+  --frames kv-evidence/vllm-kv-frames.jsonl --topic kv --output-dir kv-decoded
+```
+
+- Transport is a ZeroMQ PUB socket. Each message has three frames: topic, an
+  8 byte big-endian sequence number, and a msgpack `KVEventBatch`. Decoding
+  uses a built-in msgpack reader, so msgspec is not needed. pyzmq is needed
+  only by `vllm-kv-record` and is imported when that command runs.
+- Event types are `BlockStored`, `BlockRemoved` and `AllBlocksCleared`.
+  Unknown types or fields are recorded and flagged. `--strict` rejects them.
+- Missing sequence numbers are requested from the replay endpoint. Losses that
+  replay does not fill are listed in `sequence_gaps`. Duplicates, and
+  duplicates whose payload differs, are counted.
+- Connect to the publisher host, not `*`. For IPv6, give a bracketed address
+  such as `tcp://[::1]:5557`; hostnames resolve to IPv4.
+- With data parallelism, rank N publishes on the tcp endpoint port plus N,
+  and its replay port is offset the same way. Record each rank separately.
+- Output: `vllm-kv-events.jsonl` (one cache event record per event, with basis
+  `engine_attested`), `vllm-kv-batches.jsonl`, `vllm-kv-summary.json` and
+  `linked-evidence.json`. Token IDs and hashes are written only with
+  `--keep-frames`, which stores the raw frames in `vllm-kv-frames.jsonl` and
+  sets `contains_token_ids: true` in the summary.
+
+Limits: `BlockStored` is emitted both when a block is stored and when a cached
+prefix is reused
+([`block_pool.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/v1/core/block_pool.py#L346-L397)),
+so it does not separate a store from a hit. Events carry no request ID. With
+the default `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1`, hashes are the low 64
+bits of the engine hash. The vLLM process itself is not attested.
+
+### Profiler artifacts
+
+Start vLLM with `--profiler-config`, for example
+`'{"profiler": "torch", "torch_profiler_dir": "/shared/vllm_profile"}'`. The
+profiler directory must be readable from the machine running the capture.
+
+```console
+uv run llmtracefx-cache-audit vllm-profile-capture \
+  --base-url http://HOST:8000 --profile-dir /shared/vllm_profile \
+  --duration 10 --prefix audit1 --output-dir profile-evidence
+```
+
+With `--base-url`, the command calls `POST /start_profile`, waits, calls
+`POST /stop_profile`, and copies the files that appear in the directory once
+the set stops changing. Without `--base-url`, it links the torch traces,
+torch summaries and proton outputs already in the directory, filtered by
+`--prefix` if given. Files are copied to `profiler/` with SHA-256 digests in
+`vllm-profile-capture.json`. Files are tied to the session by comparing the
+directory before and after the session. The engine does not attest them.
+
+### Linking and verifying
+
+`--bundle` verifies a cache-audit bundle and records its `run_id` and the
+SHA-256 of its `audit-manifest.json` in `linked-evidence.json`. The output
+directory must be outside the bundle, because bundles reject extra files.
+Check the evidence later with:
+
+```console
+uv run llmtracefx-cache-audit verify-linked-evidence kv-evidence \
+  --bundle cache-audit-bundle
+```
+
+It re-hashes every file, reports changed, missing or extra files, and with
+`--bundle` checks that the link still matches that bundle.
+
 ## Evidence bundles
 
 A bundle contains:
