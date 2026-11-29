@@ -168,7 +168,7 @@ def _optional_number(data: dict[str, Any], key: str) -> float | None:
         ) from exc
 
 
-class RowStatus(str, Enum):
+class RowStatus(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     """Explicit, machine-readable outcome for one selected matrix row."""
 
     COMPLETED = "completed"
