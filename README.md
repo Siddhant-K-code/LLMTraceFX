@@ -1881,8 +1881,9 @@ The legacy scripts are listed for package inventory only. They need the
 assume they implement a side-effect-free `--help` path.
 
 For how LLMTraceFX compares with other benchmarking and observability tools,
-and the planned next features, see
-[`docs/ecosystem-gap-analysis.md`](docs/ecosystem-gap-analysis.md).
+see [`docs/ecosystem-gap-analysis.md`](docs/ecosystem-gap-analysis.md). The
+planned next features are in its
+[roadmap](docs/ecosystem-gap-analysis.md#roadmap-2026-11-29).
 
 ## Current status and limitations
 

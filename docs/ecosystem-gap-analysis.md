@@ -1297,3 +1297,96 @@ Ranked by value to the evidence model against cost:
     refresh".
 26. Getting rafska/awesome-local-llm#364 reviewed. It has been open with no
     review since it was filed (last updated 2026-11-09).
+
+## Roadmap (2026-11-29)
+
+This section plans what to build next. It is a plan, not a measurement. The
+linked issues are demand signals, read on 2026-11-29; none of them is a claim
+about LLMTraceFX.
+
+The goal is to become the tool people use to audit hosted and local inference:
+does the endpoint behave the way it claims, and is the evidence good enough to
+say so? AIPerf's roadmap
+([ai-dynamo/aiperf#1009](https://github.com/ai-dynamo/aiperf/issues/1009))
+adds accuracy, power and trace replay, so "performance plus correctness" will
+not stay unique. Provenance labels, refusal semantics and evidence that can be
+checked later are harder to copy, and the items below lean on them.
+
+### Diagnosis
+
+Three structural problems held adoption back:
+
+1. **Heavy install.** The legacy analyzer's web and dataframe stack was a core
+   dependency, against the stdlib-only optimizer promise. **Fixed**, see below.
+2. **The Quickstart measures nothing.** It ends in a dry-run plan, so a new
+   user never sees a verdict.
+3. **The correctness check could not be extended.** Every verdict ran on the
+   three built-in workloads, so there was nothing realistic to verify against.
+   **Fixed** by workload packs, see below.
+
+### Demand that fits the evidence model
+
+| Need | Signals | Fit |
+| --- | --- | --- |
+| Hosted-provider integrity | [MoonshotAI/K2-Vendor-Verifier](https://github.com/MoonshotAI/K2-Vendor-Verifier), [MoonshotAI/Kimi-Vendor-Verifier](https://github.com/MoonshotAI/Kimi-Vendor-Verifier), [MiniMax-AI/MiniMax-Provider-Verifier](https://github.com/MiniMax-AI/MiniMax-Provider-Verifier) | Each model vendor maintains its own checker. A neutral one with pinned sampling and published evidence is missing |
+| Benchmark validity | [ai-dynamo/aiperf#1656](https://github.com/ai-dynamo/aiperf/issues/1656), [vllm-project/guidellm#216](https://github.com/vllm-project/guidellm/issues/216), [kubernetes-sigs/inference-perf#913](https://github.com/kubernetes-sigs/inference-perf/issues/913) | Harnesses report results that are wrong without failing. A shared conformance corpus would catch these |
+| Verifiable benchmark evidence in PRs | [vllm-project/vllm#61698](https://github.com/vllm-project/vllm/issues/61698) | Hash-bound result bundles are what the RFC lacks |
+| Silent local-engine failures | [ml-explore/mlx-lm#980](https://github.com/ml-explore/mlx-lm/issues/980) | Same shape as the vLLM KV truth audit: a feature is claimed but its effect is not observed |
+| Ollama metrics | [ollama/ollama#3144](https://github.com/ollama/ollama/issues/3144) | `collect-ollama` already reads the native timings |
+| Apple energy per token | [ml-explore/mlx-lm#2051](https://github.com/ml-explore/mlx-lm/issues/2051) | No `powermetrics` path yet |
+
+### Now: adoptable and extensible
+
+| # | Item | Size | Status |
+| --- | --- | --- | --- |
+| N1 | Slim install: the base package has no dependencies; the legacy scripts need the `legacy` extra and exit 2 with an install hint without it | S | **Built** |
+| N2 | Workload packs: `workloads generate-matrix --workload-pack` with content-bound versions, embedded in the manifest | M | **Built** for `structured_json` and `prose_reasoning`. More graders are follow-ups |
+| N3 | A Quickstart that runs against a local Ollama, llama.cpp or mlx-lm server and ends in a real verdict | S | Planned |
+| N4 | A docs site with a generated CLI reference, so the README can be short | S to M | Planned |
+| N5 | Batched releases on a weekly or milestone cadence | S | Planned |
+
+Workload pack grader follow-ups: a needle-at-depth check, a JSON Schema
+subset that returns `unsupported` beyond the subset, and a tool-call name and
+argument check. Each must only read the answer; graders that run code stay
+out of packs.
+
+### Next: the auditing features
+
+| # | Item | Size | Notes |
+| --- | --- | --- | --- |
+| X1 | `verify-provider` for OpenAI-compatible APIs | M to L | Tool-call trigger rate, schema validity, finish reason mix, truncation and 400 rate, and provider token counts reconciled against the local tokenizer and chat template. Pins sampling and records `system_fingerprint`, route and region. A salted private workload partition with a published commitment makes proxying the check harder. Verdicts are `equivalent_within_margin`, `degraded`, `inconclusive` (with the sample size needed) and `unsupported`. Budget guard and resume. It detects change; it never claims to prove which model served a request |
+| X2 | Paired A/B verdicts in `compare`, with a config-confound pre-check (chunked prefill, prefix caching, block size, KV dtype) | M | Speculative decoding on and off, quantization (top-1 agreement, first divergence, KL divergence when logprobs exist) and KV offload |
+| X3 | Silent-behavior auditor for Ollama, LM Studio and mlx-lm | M | Cached token counts, TTFT ratio and a context-length needle. Finding type: feature claimed, effect not observed |
+| X4 | Stream-conformance fixture corpus applied to the importers | S to M | A tripped rule makes the imported run `inconclusive` |
+| X5 | `--session-header` and `--cache-salt`, a per-turn cached-token curve and a prefix-stability lint | S | Multi-turn agent traffic |
+
+### Later
+
+| # | Item | Size |
+| --- | --- | --- |
+| L1 | Apple `powermetrics` prefill and decode energy, thermal state per run (`inconclusive` when it changes), and mlx-lm server support | S to M |
+| L2 | Hash-bound result bundle export from `import vllm-bench` and `import aiperf`, for the BYOG RFC | M |
+| L3 | Ollama Prometheus or OTLP exporter sidecar | S |
+| L4 | Scheduled drift runner on top of X1, with change-point detection and multiple-comparison correction | M |
+| L5 | Importers for the vendor verifier outputs above, labelled imported | S each |
+
+### Consolidation
+
+- Let `tune`, `compare` and `gate` accept sweep artifacts.
+- One `artifacts inspect` and `artifacts validate` command across the schemas.
+- Consistent flags (`--output-dir` against `--output`, `--run-id` against
+  `--model-id`).
+- Split the largest modules: `llmtracefx/cache_audit/real_mlx.py`,
+  `llmtracefx/optimizer/collectors/openai_api.py`,
+  `llmtracefx/optimizer/cli.py` and `llmtracefx/vllm_kv_truth/lifecycle.py`.
+- Shared percentile, provenance and SSE helpers.
+
+### Do not build
+
+- Kernel or roofline profiling.
+- A full agent evaluation harness. LLMTraceFX verifies; it is not an eval
+  framework.
+- Any claim to prove which model a hosted endpoint serves. Only attestation
+  can do that.
+- Composite energy and quality scores.
+- vLLM per-iteration log parsing.
