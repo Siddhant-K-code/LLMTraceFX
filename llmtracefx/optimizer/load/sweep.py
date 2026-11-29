@@ -98,8 +98,8 @@ ATTRIBUTION: dict[str, Any] = {
             "to rule out the client"
         ),
         (
-            "comparability with single-request records; gate, compare and export "
-            "refuse sweep artifacts"
+            "comparability with single-request records; gate, compare and the "
+            "single-request exports refuse sweep artifacts"
         ),
     ],
     "provenance_note": (

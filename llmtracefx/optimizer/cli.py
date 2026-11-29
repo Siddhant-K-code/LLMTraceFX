@@ -1000,6 +1000,47 @@ def _cmd_export_metrics(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_benchmark_report(args: argparse.Namespace) -> int:
+    from .export.benchmark_report import (
+        build_benchmark_reports,
+        read_sweep,
+        render_report,
+    )
+
+    source = Path(args.sweep)
+    try:
+        built = build_benchmark_reports(read_sweep(source), source=source)
+    except ExportError as exc:
+        print(f"Cannot export a Benchmark Report: {exc}", file=sys.stderr)
+        return 1
+    output_dir = Path(args.output_dir)
+    existing = sorted(output_dir.glob("benchmark_report_v0_2_p*.json"))
+    if existing:
+        print(
+            f"{output_dir} already holds Benchmark Reports ({existing[0].name}); "
+            "use a new --output-dir so reports from different sweeps do not mix",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        for point in built.points:
+            atomic_write_text(output_dir / point.file_name, render_report(point.report))
+    except OSError as exc:
+        print(
+            f"Could not write Benchmark Reports to {output_dir}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    for note in built.notes:
+        print(f"Note: {note}")
+    print(
+        f"{len(built.points)} Benchmark Report v0.2 files (one per sweep point) "
+        f"written to {output_dir}"
+    )
+    return 0
+
+
 def _cmd_gate(args: argparse.Namespace) -> int:
     try:
         baseline = load_gate_inputs(args.baseline)
@@ -3814,8 +3855,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Export one ExperimentRecord as OTLP/JSON spans or a Chrome/"
             "Perfetto trace, one record or a load sweep as a Perfetto "
-            "protobuf trace, or many records as OTLP/JSON GenAI histograms. "
-            "Deterministic: IDs derive from run_id."
+            "protobuf trace, many records as OTLP/JSON GenAI histograms, or "
+            "a load sweep as llm-d Benchmark Report v0.2. Deterministic: IDs "
+            "derive from the input."
         ),
     )
     export_subparsers = export_parser.add_subparsers(
@@ -3925,6 +3967,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep local model paths instead of reducing them to basenames",
     )
     export_metrics_parser.set_defaults(func=_cmd_export_metrics)
+    export_report_parser = export_subparsers.add_parser(
+        "benchmark-report",
+        help=(
+            "Write a load sweep as llm-d Benchmark Report v0.2 JSON, one file "
+            "per point, leaving out fields the sweep did not measure"
+        ),
+    )
+    export_report_parser.add_argument(
+        "sweep", help="sweep.json from sweep-api or another sweep, or its directory"
+    )
+    export_report_parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="Directory for benchmark_report_v0_2_pNN.json files",
+    )
+    export_report_parser.set_defaults(func=_cmd_export_benchmark_report)
 
     add_replay_parser(subparsers)
 

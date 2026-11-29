@@ -547,9 +547,9 @@ withheld when any request lacks a provider token count.
 
 Requests in a sweep overlap, so a sweep is its own artifact kind,
 `llmtracefx.load_sweep`, with an `attribution` block that lists what it can
-and cannot claim. It writes no `record.json`, and `gate`, `compare` and
-`export` refuse sweep artifacts rather than mix them with single-request
-records. Values keep the existing provenance labels.
+and cannot claim. It writes no `record.json`, and `gate`, `compare` and the
+single-request exports refuse sweep artifacts rather than mix them with
+single-request records. Values keep the existing provenance labels.
 
 Each point also carries scheduling diagnostics (dispatch lag, closed loop slot
 refill, arrivals held by the in-flight cap, client CPU use) and is marked
@@ -1271,6 +1271,17 @@ which `--format azure-copilot-agent` reads, and BurstGPT v2.0 added a
   so spans that share a request id are skipped. The span names neither the
   server role nor `best_of`, so a trace should come from an aggregated server.
   The span names no model, so `--model` is required.
+- Benchmark Report v0.2 export (follow up 15): `export benchmark-report`
+  writes each point of a sweep as an llm-d Benchmark Report `0.2.1` file,
+  checked against
+  [`schema.py`](https://github.com/llm-d/llm-d-benchmark/blob/0fb187fbd34d571ee97c2383375a2e3b2491aa40/benchmark-report/llmd_benchmark_report/artifacts/benchmark_report/v0_2/schema.py)
+  and validated in tests against the committed `br_v0_2_json_schema.json`
+  from that commit. TTFT, TPOT (the same (E2E - TTFT) / (tokens - 1)
+  definition) and E2E map to `ms` and `ms/token`, token and request rates to
+  `tokens/s` and `queries/s`. Inter-token latency, normalized TPOT, standard
+  deviation and `scenario.stack` are left out, not invented. Single-request
+  records are refused, since a report describes one offered load. See
+  [`load-sweeps.md`](load-sweeps.md#benchmark-report-v02-export).
 
 ## Follow ups not built here
 
@@ -1327,8 +1338,9 @@ Ranked by value to the evidence model against cost:
     and cached token counts. **Built** as `--format burstgpt-sessions`,
     `--format azure-copilot-agent` and `--format bailian`. See "Built from
     this refresh".
-15. **Benchmark Report v0.2 export (M).** llm-d uses it to compare harnesses,
-    so it is a route into that tooling.
+15. **Benchmark Report v0.2 export (M). Built.** llm-d uses it to compare
+    harnesses, so it is a route into that tooling. See "Built from this
+    refresh".
 16. **Client and server token reconciliation, and cost per token in sweeps
     (S to M). Built.** See "Built from this refresh" and
     [`docs/load-sweeps.md`](load-sweeps.md#token-reconciliation-and-cost-per-token).

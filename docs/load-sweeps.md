@@ -63,9 +63,10 @@ separates sweep evidence from single-request evidence is:
 A sweep writes no `record.json`, so its requests never reach a reader that
 expects isolated single-request evidence.
 
-### Sweeps are refused by gate, compare and export
+### Sweeps are refused by gate, compare and the single-request exports
 
-`gate`, `compare` and `export` refuse a sweep artifact by name. This covers a
+`gate`, `compare`, `export otlp`, `export perfetto` and `export otlp-metrics`
+refuse a sweep artifact by name. This covers a
 `sweep.json` or `sweep_plan.json` given directly, a sweep file under another
 name, and any directory that holds a sweep file somewhere below it. They
 refuse rather than skip, because skipping would silently leave out results
@@ -73,6 +74,9 @@ the user asked for. Mixing sweep and single-request numbers needs an explicit
 decision that none of these commands make. If you want to compare two
 sweeps, read the two `sweep.json` files side by side; each point's
 `load_context` says what was offered.
+
+`export perfetto-proto` and `export benchmark-report` are built for sweeps;
+see [Benchmark Report v0.2 export](#benchmark-report-v02-export).
 
 ## Running a sweep
 
@@ -165,7 +169,7 @@ change the exit code.
 Three more commands run the same sweep through a backend's native interface
 instead of an OpenAI-compatible API. They use the same dispatcher, load flags, goodput, scheduling
 diagnostics and `sweep.json` layout as `sweep-api`, and `gate`, `compare`
-and `export` refuse their output in the same way. Each `attribution` block
+and the single-request exports refuse their output in the same way. Each `attribution` block
 gets a `backend` entry that names the backend, the pinned upstream commit,
 what the backend reported about itself and the in-flight limit it supports.
 
@@ -403,6 +407,56 @@ commits). What matched what the backends did:
   recorded per request, and the backend block named the accelerator.
 - `gate`, `compare` and `export` refused both commands' `sweep.json`, its
   directory and a renamed copy.
+
+## Benchmark Report v0.2 export
+
+`export benchmark-report` writes a finished or partial sweep as llm-d
+Benchmark Report v0.2 JSON, the format llm-d-benchmark uses to compare
+harnesses. A report describes one load configuration, so each point becomes
+one file, `benchmark_report_v0_2_pNN.json`:
+
+```bash
+uv run llmtracefx-optimizer export benchmark-report sweep-out/ \
+  --output-dir reports/
+```
+
+The target is the v0.2 schema (`version: "0.2.1"`) in llm-d-benchmark
+v1.0.0 at commit
+[`0fb187f`](https://github.com/llm-d/llm-d-benchmark/blob/0fb187fbd34d571ee97c2383375a2e3b2491aa40/benchmark-report/llmd_benchmark_report/artifacts/benchmark_report/v0_2/schema.py).
+Tests validate every report against the committed JSON Schema from that
+commit, vendored under `tests/optimizer/fixtures/benchmark_report/`, and
+check units separately because the JSON Schema does not enforce them.
+
+| v0.2 field | Source in `sweep.json` | Units |
+|---|---|---|
+| `latency.time_to_first_token` | point `latency.ttft_ms` | `ms` |
+| `latency.time_per_output_token` | point `latency.tpot_ms`, (E2E - TTFT) / (tokens - 1), the same definition | `ms/token` |
+| `latency.request_latency` | point `latency.e2e_ms` | `ms` |
+| `throughput.output_token_rate` | `succeeded_output_tokens_per_second` | `tokens/s` |
+| `throughput.request_rate` | `succeeded_requests_per_second` | `queries/s` |
+| `throughput.input_token_rate` | succeeded prompt tokens / measured window | `tokens/s` |
+| `throughput.total_token_rate` | input rate + output rate | `tokens/s` |
+| `requests.total`, `failures`, `incomplete` | measured rows (warmup left out): all, sent but failed, not sent | |
+| `requests.input_length`, `output_length` | succeeded rows' provider token counts | `count` |
+| `scenario.load.standardized` | dispatcher name and version, `source: sampled`, `stage` = point index, `concurrency` or `rate_qps`, `input_seq_len` from prompt tokens | |
+| `scenario.load.native.config` | sweep mode, load, policy, workload and model ID | |
+| `run` | deterministic UUIDs; `eid` is shared by all points of a sweep, `time.start` is the point start | |
+
+Statistics carry `mean`, `min`, `p50`, `p90`, `p95`, `p99` and `max`.
+Fields LLMTraceFX does not measure are left out, never filled in: inter-token
+latency, normalized TPOT, standard deviation, other percentiles,
+`output_seq_len` (output length is not enforced) and `scenario.stack`.
+`input_token_rate` and `total_token_rate` are left out unless every succeeded
+request reported prompt tokens. `scenario.load` requires `input_seq_len`, so
+it is left out in that case too, and the command prints a note. It also
+prints notes for unfinished sweeps and points with failures, unsent requests
+or degraded scheduling; the report keeps the point and scheduling status in
+`run.keywords`.
+
+`sweep_plan.json` and single-request `record.json` files are refused: a plan
+sent nothing, and a record has no shared offered load for a report to
+describe. The endpoint URL is not written. An output directory that already
+holds Benchmark Reports is refused, so points from two sweeps never mix.
 
 ## Definitions
 
