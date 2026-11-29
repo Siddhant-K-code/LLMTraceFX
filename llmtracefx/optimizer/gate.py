@@ -174,6 +174,29 @@ class GateReport:
             path, json.dumps(self.to_dict(), indent=2, allow_nan=False) + "\n"
         )
 
+    def _imported_basis(self) -> str:
+        tool = self.source_tool or ""
+        if tool == AIPERF_RECORDS_TOOL:
+            return (
+                "Values were computed by LLMTraceFX from AIPerf's per-request "
+                "records; LLMTraceFX did not send the requests."
+            )
+        if tool in ENGINE_OTLP_TOOLS:
+            return (
+                "Values were computed by LLMTraceFX from the per-request timings "
+                f"`{tool}` read from the engine's own OTLP trace spans; "
+                "LLMTraceFX did not measure them."
+            )
+        if self.metric.partition(".")[0] in SERVER_METRICS.get(tool, ()):
+            return (
+                "Values were computed by LLMTraceFX from per-request timings the "
+                f"server reported to `{tool}`; LLMTraceFX did not measure them."
+            )
+        return (
+            f"Values were computed by `{tool}` and imported; LLMTraceFX did not "
+            "measure them."
+        )
+
     def to_markdown(self) -> str:
         icon = {
             GateVerdict.PASS: "✅",
@@ -218,25 +241,7 @@ class GateReport:
         if self.input_kind == IMPORTED_INPUT:
             lines += [
                 "",
-                (
-                    "Values were computed by LLMTraceFX from AIPerf's per-request "
-                    "records; LLMTraceFX did not send the requests."
-                    if self.source_tool == AIPERF_RECORDS_TOOL
-                    else "Values were computed by LLMTraceFX from the per-request "
-                    f"timings `{self.source_tool}` read from the engine's own OTLP "
-                    "trace spans; LLMTraceFX did not measure them."
-                    if self.source_tool in ENGINE_OTLP_TOOLS
-                    else (
-                        "Values were computed by LLMTraceFX from per-request "
-                        f"timings the server reported to `{self.source_tool}`; "
-                        "LLMTraceFX did not measure them."
-                        if self.metric.partition(".")[0]
-                        in SERVER_METRICS.get(self.source_tool or "", ())
-                        else f"Values were computed by `{self.source_tool}` and "
-                        "imported; LLMTraceFX did not measure them."
-                    )
-                )
-                + " Each imported file counts as one run.",
+                self._imported_basis() + " Each imported file counts as one run.",
             ]
         if self.excluded:
             lines += ["", "Excluded runs:", ""]

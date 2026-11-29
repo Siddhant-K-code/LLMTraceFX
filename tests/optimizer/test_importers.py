@@ -1662,7 +1662,9 @@ def test_artifact_reader_refuses_relabelled_server_metrics():
 VLLM_OTLP = FIXTURES / "vllm_otlp.jsonl"
 
 
-def otlp_span(attributes, *, name="llm_request", scope="vllm.tracing.otel", span_id="b1"):
+def otlp_span(
+    attributes, *, name="llm_request", scope="vllm.tracing.otel", span_id="b1"
+):
     return {
         "resourceSpans": [
             {
@@ -1762,9 +1764,7 @@ def test_vllm_otlp_unusable_token_count_withholds_the_total(tmp_path):
     source = write(
         tmp_path,
         otlp_span(
-            vllm_attributes(
-                **{"gen_ai.usage.completion_tokens": {"intValue": "five"}}
-            )
+            vllm_attributes(**{"gen_ai.usage.completion_tokens": {"intValue": "five"}})
         ),
     )
     imported = import_engine_otlp_file(source, VLLM_OTLP_TOOL, model="m")
@@ -1828,7 +1828,9 @@ def test_cli_import_vllm_otlp(tmp_path, capsys):
 
 
 def test_unresolved_is_only_for_engine_traces_and_known_names():
-    data = import_benchmark_file(FIXTURES / "vllm_default.json", VLLM_BENCH_TOOL).to_dict()
+    data = import_benchmark_file(
+        FIXTURES / "vllm_default.json", VLLM_BENCH_TOOL
+    ).to_dict()
     data["unresolved"] = {"ttft_ms": "reason"}
     with pytest.raises(ImportedArtifactError, match="unresolved"):
         ImportedBenchmark.from_dict(data)

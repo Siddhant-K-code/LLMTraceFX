@@ -197,7 +197,9 @@ def _token_count(attributes: Mapping[str, Any], key: str) -> int | str:
 
 
 def _left_out(reasons: Counter[str], total: int) -> str:
-    detail = "; ".join(f"{reason} ({count})" for reason, count in sorted(reasons.items()))
+    detail = "; ".join(
+        f"{reason} ({count})" for reason, count in sorted(reasons.items())
+    )
     return f"left out {sum(reasons.values())} of {total} request spans: {detail}"
 
 
@@ -222,7 +224,12 @@ def import_engine_otlp(
                 other_scopes[repr(scope)] += 1
             continue
         trace_id, span_id = span.get("traceId"), span.get("spanId")
-        if isinstance(trace_id, str) and trace_id and isinstance(span_id, str) and span_id:
+        if (
+            isinstance(trace_id, str)
+            and trace_id
+            and isinstance(span_id, str)
+            and span_id
+        ):
             if (trace_id, span_id) in seen:
                 raise BenchmarkImportError(
                     f"{where}: span {span_id} of trace {trace_id} appears more "
