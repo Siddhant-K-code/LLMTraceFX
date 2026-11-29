@@ -955,8 +955,8 @@ which `--format azure-copilot-agent` reads, and BurstGPT v2.0 added a
   name
   ([`tracing/utils.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/tracing/utils.py#L15-L44)).
   `import vllm-otlp` now reads them (see "Built from this refresh"), and
-  `import sglang-otlp` reads SGLang's. TensorRT-LLM also exports OTLP spans,
-  which LLMTraceFX cannot import yet.
+  `import sglang-otlp` reads SGLang's and `import trtllm-otlp` reads
+  TensorRT-LLM's.
 - Perfetto recommends its protobuf format for custom tools, with named
   counter tracks, async slices, flows and debug annotations, written with the
   pure Python `perfetto.trace_builder` (PyPI `perfetto` 0.59.1)
@@ -1222,6 +1222,25 @@ which `--format azure-copilot-agent` reads, and BurstGPT v2.0 added a
   span looks like a sample
   ([`tokenizer_manager.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/managers/tokenizer_manager.py#L2446-L2500)).
   Disaggregated prefill and decode spans are not mapped.
+- TensorRT-LLM engine traces: `import trtllm-otlp <traces> --model <id>` maps
+  each `llm_request` span (scope `trt.llm`,
+  [`llm.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/llmapi/llm.py#L543))
+  to `ttft_ms`, `e2e_ms` and `queue_time_ms`, labelled like `vllm-otlp`
+  ([`result.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/executor/result.py#L940-L1041),
+  [`perf_utils.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/metrics/perf_utils.py#L57-L125)).
+  A -1 (no value) is left out, and so is a TTFT or e2e of 0, which
+  `perf_utils.py` never writes; a queue time of 0 is kept. TensorRT-LLM
+  writes a span only for a finished request with perf metrics, so the failed
+  count stays unresolved and `gate` does not use these files; `cancelled`
+  and `timeout` spans are counted in `run`
+  ([`result.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/executor/result.py#L494-L536)).
+  `n > 1` spans carry one candidate's tokens with another's latencies and are
+  skipped, as are spans that show a disaggregated deployment: `not_finished`,
+  `length` with `max_tokens` 1 as a context server ends
+  ([`llm.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/llmapi/llm.py#L878-L884)),
+  or a nonzero KV cache transfer time. The span names neither the server
+  role nor `best_of`, so a trace should come from an aggregated server. The
+  span names no model, so `--model` is required.
 
 ## Follow ups not built here
 
@@ -1287,9 +1306,8 @@ Ranked by value to the evidence model against cost:
     "Built from this refresh".
 18. **Import engine OTLP traces from vLLM, SGLang and TensorRT-LLM (L).**
     Server span timings would be `measured_native`, but each engine uses its
-    own span layout. **vLLM and SGLang built as `import vllm-otlp` and
-    `import sglang-otlp`**, see "Built from this refresh". TensorRT-LLM is
-    next.
+    own span layout. **Built** as `import vllm-otlp`, `import sglang-otlp`
+    and `import trtllm-otlp`, see "Built from this refresh".
 19. **Tool-calling, multimodal and embeddings workloads (L each).** Only if
     the scope widens beyond text generation.
 20. **vLLM KV event subscriber and profiler artifact capture (M).** Optional

@@ -128,6 +128,7 @@ from .importers import (
     SGLANG_BENCH_TOOL,
     SGLANG_OTLP_TOOL,
     TRTLLM_BENCH_TOOL,
+    TRTLLM_OTLP_TOOL,
     VLLM_BENCH_TOOL,
     VLLM_OTLP_TOOL,
     BenchmarkImportError,
@@ -1060,6 +1061,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         "llama-bench": LLAMA_BENCH_TOOL,
         "vllm-otlp": VLLM_OTLP_TOOL,
         "sglang-otlp": SGLANG_OTLP_TOOL,
+        "trtllm-otlp": TRTLLM_OTLP_TOOL,
     }[args.import_command]
     source = Path(args.source)
     records = getattr(args, "records", None)
@@ -3622,6 +3624,11 @@ def build_parser() -> argparse.ArgumentParser:
             "an OTLP/JSON trace file (Collector file exporter) holding SGLang "
             "request root spans",
         ),
+        (
+            "trtllm-otlp",
+            "an OTLP/JSON trace file (Collector file exporter) holding "
+            "TensorRT-LLM llm_request spans",
+        ),
     ):
         import_tool_parser = import_subparsers.add_parser(
             name,
@@ -3708,6 +3715,15 @@ def build_parser() -> argparse.ArgumentParser:
                 "--model",
                 required=True,
                 help="Served model id; vLLM's llm_request span does not name it",
+            )
+        if name == "trtllm-otlp":
+            import_tool_parser.add_argument(
+                "--model",
+                required=True,
+                help=(
+                    "Served model id; TensorRT-LLM's llm_request span does not "
+                    "name it"
+                ),
             )
         if name == "sglang-otlp":
             import_tool_parser.add_argument(

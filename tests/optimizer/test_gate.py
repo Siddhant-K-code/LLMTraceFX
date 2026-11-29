@@ -22,6 +22,7 @@ from llmtracefx.optimizer.importers import (
     SGLANG_BENCH_TOOL,
     SGLANG_OTLP_TOOL,
     TRTLLM_BENCH_TOOL,
+    TRTLLM_OTLP_TOOL,
     VLLM_BENCH_TOOL,
     VLLM_OTLP_TOOL,
     ImportedBenchmark,
@@ -397,12 +398,10 @@ def test_imported_server_ttft_needs_every_completed_request(tmp_path):
 
 
 def engine_imported(prefix, edit=None, tool=VLLM_OTLP_TOOL):
-    if tool == VLLM_OTLP_TOOL:
-        source = FIXTURES.parent / "importers" / "vllm_otlp.jsonl"
-        imported = import_engine_otlp_file(source, tool, model="m")
-    else:
-        source = FIXTURES.parent / "importers" / "sglang_otlp.jsonl"
-        imported = import_engine_otlp_file(source, tool)
+    name = tool.removesuffix("-otlp")
+    source = FIXTURES.parent / "importers" / f"{name}_otlp.jsonl"
+    model = None if tool == SGLANG_OTLP_TOOL else "m"
+    imported = import_engine_otlp_file(source, tool, model=model)
     template = imported.to_dict()
     items = []
     for index in range(3):
@@ -447,14 +446,21 @@ def test_imported_engine_trace_needs_a_failed_count_and_full_coverage():
     assert any("engine trace has ttft_ms for 3 of 4" in r for r in partial.excluded)
 
 
-def test_imported_sglang_trace_is_refused_without_a_failed_count():
+@pytest.mark.parametrize(
+    ("tool", "why"),
+    [
+        (SGLANG_OTLP_TOOL, "rejects before dispatch"),
+        (TRTLLM_OTLP_TOOL, "finished with perf metrics"),
+    ],
+)
+def test_imported_engine_trace_is_refused_without_a_failed_count(tool, why):
     refused = evaluate_gate(
-        engine_imported("b", tool=SGLANG_OTLP_TOOL),
-        engine_imported("c", tool=SGLANG_OTLP_TOOL),
+        engine_imported("b", tool=tool),
+        engine_imported("c", tool=tool),
         metric="e2e_ms.p99",
     )
     assert refused.verdict is GateVerdict.INCONCLUSIVE
-    assert any("rejects before dispatch" in r for r in refused.excluded)
+    assert any(why in r for r in refused.excluded)
 
 
 def test_imported_refuses_mixing_with_records():

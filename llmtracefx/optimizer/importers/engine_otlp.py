@@ -28,6 +28,17 @@ checked against a pinned upstream commit:
     finish reason, model and token counts in ``convert_to_span_attrs`` in
     ``managers/tokenizer_manager.py`` (L3105 to L3130, L4267 to L4335).
 
+``trtllm-otlp``
+    TensorRT-LLM writes one ``llm_request`` span per finished request, with
+    instrumentation scope ``trt.llm``, and only when the request has perf
+    metrics. Checked against NVIDIA/TensorRT-LLM@e6ecd28 (1.4.0rc5):
+    ``do_tracing`` in ``tensorrt_llm/executor/result.py`` (L940 to L1041,
+    called at L544 to L546 and L644 to L655, finish reasons at L495 to
+    L536), the attribute names in ``tensorrt_llm/llmapi/tracing.py`` (L137 to
+    L160), the scope in ``tensorrt_llm/llmapi/llm.py`` (L543) and the
+    latencies in ``process_req_perf_metrics`` in
+    ``tensorrt_llm/metrics/perf_utils.py`` (L57 to L125).
+
 The engine timed every value, so the per-request values are
 ``measured_native``. A span that is not the engine's request span is
 ignored. A request whose timing is missing, not a number, negative, or a
@@ -51,6 +62,7 @@ from .artifact import (
     MEASURED_NATIVE,
     METRIC_DIRECTIONS,
     SGLANG_OTLP_TOOL,
+    TRTLLM_OTLP_TOOL,
     VLLM_OTLP_TOOL,
     BenchmarkImportError,
     ImportedBenchmark,
@@ -819,7 +831,150 @@ SGLANG_LAYOUT = EngineLayout(
     other_spans=_sglang_other_spans,
 )
 
+_TRTLLM_TTFT = "gen_ai.latency.time_to_first_token"
+_TRTLLM_E2E = "gen_ai.latency.e2e"
+_TRTLLM_QUEUE = "gen_ai.latency.time_in_queue"
+_TRTLLM_KV_TRANSFER = "gen_ai.latency.kv_cache_transfer_time"
+_TRTLLM_FINISH = "gen_ai.response.finish_reasons"
+_TRTLLM_N = "gen_ai.request.n"
+_TRTLLM_MAX_TOKENS = "gen_ai.request.max_tokens"
+_TRTLLM_COMPLETED = frozenset({"stop", "length"})
+_TRTLLM_FAILED = frozenset({"cancelled", "timeout"})
+
+
+def _trtllm_outcome(attributes: Mapping[str, Any]) -> tuple[str, str | None]:
+    n = attributes.get(_TRTLLM_N)
+    if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+        return SKIPPED, f"{_TRTLLM_N} is missing or not a count"
+    if n > 1:
+        # The span carries one candidate's token count and finish reason, and
+        # latencies from whichever candidate finished last.
+        return SKIPPED, f"{_TRTLLM_N} > 1, whose span mixes the candidates' values"
+    # result.py writes the finish reason only when the output has one: stop,
+    # length, timeout, cancelled or not_finished.
+    if _TRTLLM_FINISH not in attributes:
+        return UNKNOWN, f"{_TRTLLM_FINISH} is missing"
+    raw = attributes[_TRTLLM_FINISH]
+    try:
+        reasons = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        reasons = None
+    if (
+        not isinstance(reasons, list)
+        or len(reasons) != 1
+        or not isinstance(reasons[0], str)
+    ):
+        return UNKNOWN, f"{_TRTLLM_FINISH} is not a JSON list of one string"
+    reason = reasons[0]
+    if reason == "not_finished":
+        return SKIPPED, "not_finished, the context phase of a disaggregated request"
+    if reason == "length" and attributes.get(_TRTLLM_MAX_TOKENS) == 1:
+        # llm.py sets max_tokens to 1 for a context_only request, so the
+        # context server of a disaggregated deployment ends it with length.
+        return SKIPPED, (
+            f"length with {_TRTLLM_MAX_TOKENS} 1, as the context phase of a "
+            "disaggregated request ends"
+        )
+    transfer = attributes.get(_TRTLLM_KV_TRANSFER)
+    if isinstance(transfer, bool) or not isinstance(transfer, (int, float)):
+        return SKIPPED, (
+            f"{_TRTLLM_KV_TRANSFER} is missing or not a number, so a "
+            "disaggregated request cannot be ruled out"
+        )
+    if transfer != 0:
+        return SKIPPED, f"{_TRTLLM_KV_TRANSFER} is not 0: a disaggregated request"
+    if reason in _TRTLLM_FAILED:
+        return FAILED, None
+    if reason in _TRTLLM_COMPLETED:
+        return COMPLETED, None
+    return UNKNOWN, f"{_TRTLLM_FINISH} {reason!r} is not one TensorRT-LLM writes"
+
+
+def _trtllm_seconds(attributes: Mapping[str, Any], key: str, *, zero: bool) -> Timing:
+    # result.py writes -1 when perf_utils.py has no value, and perf_utils.py
+    # drops a latency that is not above 0, except a queue time of 0.
+    if attributes.get(key) == -1:
+        return f"{key} is -1 (TensorRT-LLM had no value)"
+    value = seconds_as_ms(attributes, key)
+    if value == 0.0 and not zero:
+        return f"{key} is 0"
+    return value
+
+
+def _trtllm_timings(attributes: Mapping[str, Any]) -> dict[str, Timing]:
+    return {
+        "ttft_ms": _trtllm_seconds(attributes, _TRTLLM_TTFT, zero=False),
+        "e2e_ms": _trtllm_seconds(attributes, _TRTLLM_E2E, zero=False),
+        "queue_time_ms": _trtllm_seconds(attributes, _TRTLLM_QUEUE, zero=True),
+    }
+
+
+def _trtllm_other_spans(name: Any, attributes: Mapping[str, Any]) -> str | None:
+    if name == "disaggregated_request":
+        return (
+            "'disaggregated_request' spans of the disaggregated server, which "
+            "are not mapped"
+        )
+    return None
+
+
+TRTLLM_LAYOUT = EngineLayout(
+    tool=TRTLLM_OTLP_TOOL,
+    engine="TensorRT-LLM",
+    pin="NVIDIA/TensorRT-LLM@e6ecd280fd1f77cad6496f81a7194afe29f8d5e8 (1.4.0rc5)",
+    scope_name="trt.llm",
+    request_span="'llm_request' spans",
+    completed_key="llm_request spans whose finish reason is stop or length",
+    is_request=lambda name, attributes: name == "llm_request",
+    read_keys=(
+        "gen_ai.request.id",
+        _TRTLLM_N,
+        _TRTLLM_MAX_TOKENS,
+        _TRTLLM_KV_TRANSFER,
+        _TRTLLM_FINISH,
+    ),
+    timings=_trtllm_timings,
+    source_keys={
+        "ttft_ms": _TRTLLM_TTFT,
+        "e2e_ms": _TRTLLM_E2E,
+        "queue_time_ms": _TRTLLM_QUEUE,
+    },
+    common_notes=(
+        "Per-request durations TensorRT-LLM wrote to its llm_request span, in "
+        "seconds, converted to ms. The executor timed them, so the "
+        "per-request values are measured_native.",
+        "Only requests that finished with stop or length are summarised; "
+        "run.failed_request_spans counts the cancelled and timed out ones.",
+        "The span does not record best_of. With best_of above n, TensorRT-LLM "
+        "samples more candidates than it returns, and the span holds the "
+        "values of the candidate that finished the request.",
+        "The span does not name the server role. Spans that show a "
+        "disaggregated deployment are skipped; import the trace of an "
+        "aggregated server.",
+        "LLMTraceFX computed these statistics; percentiles are nearest rank.",
+    ),
+    notes={
+        "ttft_ms": ("From the arrival time TensorRT-LLM recorded to the first token.",),
+        "e2e_ms": ("From the arrival time TensorRT-LLM recorded to the last token.",),
+        "queue_time_ms": (
+            "From the arrival time TensorRT-LLM recorded to the first "
+            "scheduling; 0 when it was scheduled at once.",
+        ),
+    },
+    input_tokens="gen_ai.usage.prompt_tokens",
+    output_tokens="gen_ai.usage.completion_tokens",
+    outcome=_trtllm_outcome,
+    failed_unresolved=(
+        "TensorRT-LLM writes a span only for a request that finished with "
+        "perf metrics, so a request that failed or ran without them is not in "
+        "the trace"
+    ),
+    model_unresolved="TensorRT-LLM's llm_request span does not name the model",
+    other_spans=_trtllm_other_spans,
+)
+
 ENGINE_LAYOUTS: dict[str, EngineLayout] = {
     VLLM_OTLP_TOOL: VLLM_LAYOUT,
     SGLANG_OTLP_TOOL: SGLANG_LAYOUT,
+    TRTLLM_OTLP_TOOL: TRTLLM_LAYOUT,
 }

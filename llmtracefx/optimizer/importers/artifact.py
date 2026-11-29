@@ -43,13 +43,13 @@ llama-bench repeats one test on a single sequence and writes per-repetition
 times. LLMTraceFX counts each repetition as one completed request, so every
 ``llama-bench`` total (repetitions, tokens and duration) is ``derived``.
 
-The engine OTLP tools (``vllm-otlp``, ``sglang-otlp``) read the request
-spans an inference engine wrote to its own OpenTelemetry trace. The engine
-timed each request, so the per-request values are ``measured_native``;
-LLMTraceFX computes the statistics (``derived``) and counts the request spans
-(``derived`` totals). A request whose timing is missing, malformed or ruled
-out by the engine's own layout is left out of that metric, and
-``unresolved`` states why, per metric or total.
+The engine OTLP tools (``vllm-otlp``, ``sglang-otlp``, ``trtllm-otlp``) read
+the request spans an inference engine wrote to its own OpenTelemetry trace.
+The engine timed each request, so the per-request values are
+``measured_native``; LLMTraceFX computes the statistics (``derived``) and
+counts the request spans (``derived`` totals). A request whose timing is
+missing, malformed or ruled out by the engine's own layout is left out of
+that metric, and ``unresolved`` states why, per metric or total.
 
 The optional ``speculative`` section holds the speculative decoding
 acceptance a tool read from the server's own counters (``vllm bench serve``
@@ -99,7 +99,8 @@ TRTLLM_BENCH_TOOL = "trtllm-bench"
 LLAMA_BENCH_TOOL = "llama-bench"
 VLLM_OTLP_TOOL = "vllm-otlp"
 SGLANG_OTLP_TOOL = "sglang-otlp"
-ENGINE_OTLP_TOOLS = (VLLM_OTLP_TOOL, SGLANG_OTLP_TOOL)
+TRTLLM_OTLP_TOOL = "trtllm-otlp"
+ENGINE_OTLP_TOOLS = (VLLM_OTLP_TOOL, SGLANG_OTLP_TOOL, TRTLLM_OTLP_TOOL)
 SUPPORTED_TOOLS = (
     VLLM_BENCH_TOOL,
     AIPERF_TOOL,
@@ -233,6 +234,11 @@ METRIC_DIRECTIONS: dict[str, dict[str, str]] = {
         "prefill_time_ms": LOWER_IS_BETTER,
         "decode_time_ms": LOWER_IS_BETTER,
         "inference_time_ms": LOWER_IS_BETTER,
+    },
+    TRTLLM_OTLP_TOOL: {
+        "ttft_ms": LOWER_IS_BETTER,
+        "e2e_ms": LOWER_IS_BETTER,
+        "queue_time_ms": LOWER_IS_BETTER,
     },
 }
 
