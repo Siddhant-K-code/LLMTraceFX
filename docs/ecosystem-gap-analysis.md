@@ -78,13 +78,13 @@ research pass and are less thoroughly verified.
     `sweep-api`.**
 
 Importers for `vllm bench serve --save-result` JSON, AIPerf
-`profile_export_aiperf.json` and GuideLLM `benchmarks.json` let users bring
-existing results into LLMTraceFX without rerunning. All three formats carry
-percentile fields (`p99_ttft_ms`, per metric `avg`, `p50`, `p99`, or
-`percentiles.p99`). These are statistics another tool computed, so they feed
+`profile_export_aiperf.json`, GuideLLM `benchmarks.json` and SGLang
+`bench_serving` JSONL let users bring existing results into LLMTraceFX without
+rerunning. All four formats carry percentile fields (`p99_ttft_ms`, per metric
+`avg`, `p50`, `p99`, or `percentiles.p99`). These are statistics another tool computed, so they feed
 the perf gate rather than `compare`, and they carry their own provenance
 labels. See "`import vllm-bench`, `import aiperf` and `import guidellm`"
-below.
+below, and `import sglang-bench` after it.
 
 ## What LLMTraceFX already does that others do not
 
@@ -303,6 +303,37 @@ cannot be resolved marks the run unresolved and the gate refuses it. The
 per-request `requests` lists are not read in this version: they hold prompt
 and output text, and reading them the way `import aiperf --records` reads
 AIPerf's records is a follow-up. Endpoint URLs and API keys are never copied.
+
+`llmtracefx-optimizer import sglang-bench <file> [--benchmark INDEX]` reads one
+run from the JSONL file `python -m sglang.benchmark.serving` (formerly
+`sglang.bench_serving`) appends to, checked
+against SGLang `b6d4389` (v0.5.23). Each line is one run
+([result](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1864-L1931), [append](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1954-L1975)), so a file with several
+lines is refused unless `--benchmark` picks one, and the refusal lists each
+line's request rate, concurrency and tag. `request_rate` is written as a bare
+`Infinity` for "send all at once"; that one key is read as `inf` and any other
+non-finite value is refused. The model is `served_model_name`, or
+`model_path`, from the saved `server_info`
+([`/server_info`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/entrypoints/http_server.py#L901-L930));
+a null `server_info`, which a non-SGLang server leaves, is refused, and for a
+prefill/decode router the first decode worker is used. The launch command, API
+key and other server settings are not copied. The load is the request rate,
+max concurrency, dataset name, the ShareGPT and random length settings and the
+goodput SLO targets. bench_serving writes no failed count; with
+`--output-details` the `errors` list has one entry per request sent, so
+`requests_sent` and `failed_requests` (entries minus completed, labelled
+`derived`) come from its length, and without it both are unresolved and the
+gate refuses the run. Mean, median, std and p90 to p99 of e2e latency, TTFT,
+TPOT and ITL are copied ([`calculate_metrics`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1136-L1313)). When the
+run did not stream, SGLang writes zeros for ITL and TTFT is the whole
+latency ([chat](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L506-L516)) or, for the `sglang` and OpenAI completions
+backends, slightly more, because latency is read before the chunk is parsed
+([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L756-L787)). TPOT is then 0 or slightly negative, so when
+every ITL statistic is 0 the three are left out and the streaming mode is unresolved. Multi-turn
+runs record 0 input tokens ([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1676)); the input total and
+input throughputs are then left out and the run is unresolved. Output tokens
+are the server's `completion_tokens`, or the requested length when the
+server reported none.
 
 Imported artifacts go to `gate`, not `compare`. `compare` reads sealed
 `workloads run` directories and only compares systems that ran the identical
@@ -736,14 +767,16 @@ values, not diffed.
 - llm-d's Benchmark Report v0.2.1 is the closest thing to a shared result
   format, with converters from GuideLLM, inference-perf, vLLM bench and AIPerf
   ([`schema.py`](https://github.com/llm-d/llm-d-benchmark/blob/0fb187fbd34d571ee97c2383375a2e3b2491aa40/benchmark-report/llmd_benchmark_report/artifacts/benchmark_report/v0_2/schema.py)).
-- `import` covers vLLM bench, AIPerf and GuideLLM (report versions 1 and 2).
-  SGLang's bench now lives in
+- `import` covers vLLM bench, AIPerf, GuideLLM (report versions 1 and 2) and
+  SGLang bench_serving. SGLang's bench now lives in
   `sglang/benchmark/serving.py`, fetches `/server_info` into its result and
   has a `--cache-report` option
   ([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py)).
   GuideLLM `benchmarks.json` is version 2
   ([`report.py`](https://github.com/vllm-project/guidellm/blob/c3204f37c5dbd51b5a4f3154c79894d5d2470d21/src/guidellm/benchmark/schemas/report.py#L35-L45))
-  and is now read by `import guidellm`. `trtllm-bench` and `llama-bench -o jsonl` have their own JSON reports.
+  and is now read by `import guidellm`; SGLang's JSONL is read by
+  `import sglang-bench`. `trtllm-bench` and `llama-bench -o jsonl` have their
+  own JSON reports.
 
 #### Trace replay formats
 
@@ -856,6 +889,10 @@ ignores and `--format burstgpt-sessions` groups by.
   where all three are at development stability.
 - AIPerf per-request import: `import aiperf --records profile_export.jsonl`
   computes LLMTraceFX's own percentiles, intervals and goodput (#190).
+- SGLang bench import: `import sglang-bench` reads one run from a
+  `bench_serving` JSONL file, derives failed requests from the
+  `--output-details` error list and gates on the copied statistics
+  (follow up 10).
 - vLLM bench server timings: `import vllm-bench` reads the per-request
   `server_ttfts` and `server_queue_times` lists that `--save-detailed` writes
   when the server runs with `--enable-per-request-metrics`, and summarises
@@ -961,7 +998,8 @@ Ranked by value to the evidence model against cost:
 10. **Importers for SGLang bench, GuideLLM, `trtllm-bench` and `llama-bench`
     (M each).** Each brings results users already have into `gate`.
     **GuideLLM built as `import guidellm`** (summary statistics; reading its
-    per-request lists is a follow-up).
+    per-request lists is a follow-up). **SGLang bench built as
+    `import sglang-bench`.**
 11. **Native Ollama collector (M).** Its `/api/*` responses carry load,
     prompt and eval durations and the new cached count, which the OpenAI
     route drops. **Built as `collect-ollama` and `sweep-ollama`.**

@@ -18,6 +18,7 @@ from llmtracefx.optimizer.gate import (
 from llmtracefx.optimizer.importers import (
     AIPERF_TOOL,
     GUIDELLM_TOOL,
+    SGLANG_BENCH_TOOL,
     VLLM_BENCH_TOOL,
     ImportedBenchmark,
     import_aiperf_records_file,
@@ -529,6 +530,56 @@ def test_guidellm_imports_gate_and_exclude_errored_runs():
 
     raw = Path(__file__).parent / "fixtures" / "importers" / "guidellm_v2.json"
     with pytest.raises(GateInputError, match="import guidellm"):
+        load_gate_inputs([raw])
+
+
+def sglang_runs(prefix: str, p99s: list[float], run: int = 0, edit=None):
+    source = Path(__file__).parent / "fixtures" / "importers" / "sglang_bench.jsonl"
+    template = import_benchmark_file(source, SGLANG_BENCH_TOOL, benchmark=run)
+    items = []
+    for index, p99 in enumerate(p99s):
+        data = template.to_dict()
+        data["source"]["filename"] = f"{prefix}-{index}.jsonl"
+        data["source"]["sha256"] = f"{prefix}{index}".encode().hex().ljust(64, "0")
+        data["metrics"]["ttft_ms"]["stats"]["p99"]["value"] = p99
+        if edit is not None:
+            edit(data)
+        items.append(ImportedBenchmark.from_dict(data))
+    return items
+
+
+def test_sglang_imports_gate_and_refuse_unmatched_or_unknown_runs():
+    report = evaluate_gate(
+        sglang_runs("b", [238.0, 239.0, 240.0]),
+        sglang_runs("c", [300.0, 301.0, 302.0]),
+        metric="ttft_ms.p99",
+    )
+    assert report.verdict is GateVerdict.REGRESSION
+    assert report.source_tool == SGLANG_BENCH_TOOL
+    assert report.unit == "ms"
+
+    def other_slo(data):
+        data["load"]["goodput_slo_ttft_ms"] = 500.0
+
+    mismatched = evaluate_gate(
+        sglang_runs("b", [238.0, 239.0, 240.0]),
+        sglang_runs("c", [238.0, 239.0, 240.0], edit=other_slo),
+        metric="ttft_ms.p99",
+    )
+    assert mismatched.verdict is GateVerdict.INCONCLUSIVE
+    assert "load settings" in mismatched.reason
+
+    # Run 1 was saved without --output-details: failures are unknown.
+    unknown = evaluate_gate(
+        sglang_runs("b", [238.0, 239.0, 240.0], run=1),
+        sglang_runs("c", [238.0, 239.0, 240.0], run=1),
+        metric="ttft_ms.p99",
+    )
+    assert unknown.verdict is GateVerdict.INCONCLUSIVE
+    assert unknown.excluded
+
+    raw = Path(__file__).parent / "fixtures" / "importers" / "sglang_bench.jsonl"
+    with pytest.raises(GateInputError, match="import sglang-bench"):
         load_gate_inputs([raw])
 
 
