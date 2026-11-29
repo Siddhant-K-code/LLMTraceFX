@@ -610,7 +610,9 @@ def test_malformed_sweep_is_refused() -> None:
 
 
 def test_cli_writes_a_run_trace_and_leaves_json_export_alone(tmp_path: Path) -> None:
-    record_path = write_run(tmp_path, windowed_run(), None)
+    # Its timing.total runs past ended_at; the window check uses ended_at, as
+    # apply_gpu_energy does, so the two never disagree.
+    record_path = write_run(tmp_path, run_in_window(), None)
     evidence = tmp_path / "energy.json"
     evidence.write_text(json.dumps(window_evidence()), encoding="utf-8")
     output = tmp_path / "out" / "run.pftrace"
@@ -629,9 +631,22 @@ def test_cli_writes_a_run_trace_and_leaves_json_export_alone(tmp_path: Path) -> 
     )
     assert code == 0, err
     assert "Perfetto protobuf trace with 1 slices, 1 counter tracks and 0 flows" in out
+    assert "GPU energy not used" not in out and "Not exported" not in out
     decoded = decode(output.read_bytes())
     assert decoded.track_named("GPU 0 power")
     assert not list(output.parent.glob(".*tmp*"))
+
+    (tmp_path / "late").mkdir()
+    late = write_run(tmp_path / "late", run_in_window(5), None)
+    argv = ["export", "perfetto-proto", "--record", str(late)]
+    code, out, err = run_cli(
+        [*argv, "--gpu-energy", str(evidence), "--output", str(output)]
+    )
+    assert code == 0, err
+    assert "GPU energy not used: the run" in out
+    assert "Not exported: GPU power: the run is not inside" in out
+    assert "with 1 slices, 0 counter tracks and 0 flows" in out
+    assert not decode(output.read_bytes()).track_named("GPU 0 power")
 
 
 def test_cli_exports_a_sweep_directory(tmp_path: Path) -> None:

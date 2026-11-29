@@ -522,9 +522,17 @@ def _span_slice(span: TraceSpan) -> _Slice:
 
 
 def render_perfetto_proto(
-    model: TraceModel, *, gpu_energy: Mapping[str, Any] | None = None
+    model: TraceModel,
+    *,
+    gpu_energy: Mapping[str, Any] | None = None,
+    run_window: tuple[str, str] | None = None,
 ) -> PerfettoProtoTrace:
-    """One run: its span tree, SSE instants, output and GPU power counters."""
+    """One run: its span tree, SSE instants, output and GPU power counters.
+
+    ``run_window`` is the record's ``started_at`` and ``ended_at``. When given,
+    power is drawn only if the evidence window holds it, the same rule
+    ``apply_gpu_energy`` uses; otherwise the trace root's bounds are used.
+    """
     builder = _Builder(origin_ns=model.root.start_ns)
     seed = f"run:{model.run_id}"
     root = builder.track(
@@ -601,7 +609,10 @@ def render_perfetto_proto(
                     )
                 )
     if gpu_energy is not None:
-        run = (model.root.start_ns, max(model.root.start_ns, model.root.end_ns))
+        if run_window is not None:
+            run = (_epoch_ns(run_window[0]), _epoch_ns(run_window[1]))
+        else:
+            run = (model.root.start_ns, max(model.root.start_ns, model.root.end_ns))
         _add_power(builder, root, 3, seed, gpu_energy, run, "run")
     return builder.encode()
 

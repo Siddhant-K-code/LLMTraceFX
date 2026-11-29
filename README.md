@@ -1151,7 +1151,8 @@ uv run llmtracefx-optimizer export perfetto-proto \
   arrow), a first token instant, a derived requests in flight counter, and
   the power counters on the same clock.
 
-Power is drawn only when the evidence window holds the whole run or sweep.
+Power is drawn only when the evidence window holds the whole run (its
+`started_at` to `ended_at`) or the whole sweep.
 Samples are placed by the evidence's alignment assumption, which is in each
 power track's description. Anything left out is listed as
 `Not exported: ...`. No dependency is added; the encoder is pure Python and

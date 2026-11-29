@@ -875,6 +875,11 @@ def _cmd_export(args: argparse.Namespace) -> int:
                     if args.gpu_energy is None
                     else read_gpu_energy_evidence(Path(args.gpu_energy))[0]
                 ),
+                run_window=(
+                    None
+                    if record.ended_at is None
+                    else (record.started_at, record.ended_at)
+                ),
             )
     except (SchemaValidationError, ExportError, GpuEnergyEvidenceError) as exc:
         print(f"Cannot export {args.record}: {exc}", file=sys.stderr)
