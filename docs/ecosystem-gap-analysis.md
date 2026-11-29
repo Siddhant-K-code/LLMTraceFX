@@ -935,8 +935,9 @@ ignores and `--format burstgpt-sessions` groups by.
   `gen_ai.latency.*` attributes and the older `gen_ai.usage.prompt_tokens`
   name
   ([`tracing/utils.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/tracing/utils.py#L15-L44)).
-  SGLang and TensorRT-LLM also export OTLP spans. LLMTraceFX cannot import
-  any of them.
+  `import vllm-otlp` now reads them (see "Built from this refresh").
+  SGLang and TensorRT-LLM also export OTLP spans, which LLMTraceFX cannot
+  import yet.
 - Perfetto recommends its protobuf format for custom tools, with named
   counter tracks, async slices, flows and debug annotations, written with the
   pure Python `perfetto.trace_builder` (PyPI `perfetto` 0.59.1)
@@ -1138,6 +1139,23 @@ ignores and `--format burstgpt-sessions` groups by.
   exporter added two windows with a gap between them into one
   `hw_energy_joules_total`. Without the processor it kept only the latest
   window.
+- vLLM engine traces: `import vllm-otlp <traces> --model M` reads the
+  OTLP/JSON file the Collector file exporter writes and maps each
+  `llm_request` span (scope `vllm.tracing.otel`, one per finished sequence)
+  to `ttft_ms`, `e2e_ms`, `queue_time_ms`, `prefill_time_ms`,
+  `decode_time_ms` and `inference_time_ms`, with nearest-rank statistics
+  labelled `derived` and `sample_provenance: measured_native`
+  ([`output_processor.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/v1/engine/output_processor.py#L944-L1004),
+  [`tracing/otel.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/tracing/otel.py#L180-L210)).
+  vLLM defaults every timestamp to 0
+  ([`stats.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/v1/metrics/stats.py#L271-L280)),
+  so a 0 TTFT or queue time, and the prefill, decode and inference times
+  that subtract a missing timestamp, are left out and listed in
+  `unresolved` with a count per reason
+  ([`stats.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/v1/metrics/stats.py#L596-L630)).
+  The span names no model and records no finish reason, so `--model` is
+  required and the failed count stays unresolved, which keeps these files
+  out of `gate`.
 
 ## Follow ups not built here
 
@@ -1202,7 +1220,8 @@ Ranked by value to the evidence model against cost:
     "Built from this refresh".
 18. **Import engine OTLP traces from vLLM, SGLang and TensorRT-LLM (L).**
     Server span timings would be `measured_native`, but each engine uses its
-    own span layout.
+    own span layout. **vLLM built as `import vllm-otlp`**, see "Built from
+    this refresh". SGLang and TensorRT-LLM are next.
 19. **Tool-calling, multimodal and embeddings workloads (L each).** Only if
     the scope widens beyond text generation.
 20. **vLLM KV event subscriber and profiler artifact capture (M).** Optional

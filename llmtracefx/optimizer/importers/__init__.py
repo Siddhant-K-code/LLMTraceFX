@@ -8,6 +8,8 @@ file, a ``trtllm-bench --report_json`` file or one test from a llama.cpp
 :class:`ImportedBenchmark`.
 ``import_aiperf_records_file`` reads AIPerf's per-request
 ``profile_export.jsonl`` with its summary and computes the statistics itself.
+``import_engine_otlp_file`` reads the request spans an inference engine
+wrote to its own OTLP/JSON trace and computes the statistics itself.
 The perf gate accepts the written artifact. Only the standard library is
 imported here.
 """
@@ -30,18 +32,21 @@ from .artifact import (
     AIPERF_RECORDS_TOOL,
     AIPERF_TOOL,
     DERIVED,
+    ENGINE_OTLP_TOOLS,
     GUIDELLM_TOOL,
     IMPORTED_BENCHMARK_KIND,
     IMPORTED_DERIVED,
     IMPORTED_REPORTED,
     LLAMA_BENCH_TOOL,
     MAX_IMPORTED_ARTIFACT_BYTES,
+    MEASURED_NATIVE,
     METRIC_DIRECTIONS,
     SERVER_REPORTED,
     SGLANG_BENCH_TOOL,
     SUPPORTED_TOOLS,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
+    VLLM_OTLP_TOOL,
     BenchmarkImportError,
     ImportedArtifactError,
     ImportedBenchmark,
@@ -55,6 +60,7 @@ from .artifact import (
     parse_json_document,
     read_imported_benchmark,
 )
+from .engine_otlp import ENGINE_LAYOUTS, import_engine_otlp, looks_like_otlp_traces
 from .guidellm import import_guidellm, looks_like_guidellm_report
 from .llama_bench import import_llama_bench, looks_like_llama_bench
 from .sglang_bench import import_sglang_bench, looks_like_sglang_bench
@@ -65,18 +71,21 @@ __all__ = [
     "AIPERF_RECORDS_TOOL",
     "AIPERF_TOOL",
     "DERIVED",
+    "ENGINE_OTLP_TOOLS",
     "GUIDELLM_TOOL",
     "IMPORTED_BENCHMARK_KIND",
     "IMPORTED_DERIVED",
     "IMPORTED_REPORTED",
     "LLAMA_BENCH_TOOL",
     "MAX_IMPORTED_ARTIFACT_BYTES",
+    "MEASURED_NATIVE",
     "METRIC_DIRECTIONS",
     "SERVER_REPORTED",
     "SGLANG_BENCH_TOOL",
     "SUPPORTED_TOOLS",
     "TRTLLM_BENCH_TOOL",
     "VLLM_BENCH_TOOL",
+    "VLLM_OTLP_TOOL",
     "BenchmarkImportError",
     "ImportedArtifactError",
     "ImportedBenchmark",
@@ -88,6 +97,7 @@ __all__ = [
     "ImportedValue",
     "import_aiperf_records_file",
     "import_benchmark_file",
+    "import_engine_otlp_file",
     "importer_version",
     "is_imported_benchmark",
     "read_imported_benchmark",
@@ -108,6 +118,7 @@ _COMMANDS = {
     SGLANG_BENCH_TOOL: "sglang-bench",
     TRTLLM_BENCH_TOOL: "trtllm-bench",
     LLAMA_BENCH_TOOL: "llama-bench",
+    VLLM_OTLP_TOOL: "vllm-otlp",
 }
 _SELECTABLE = (GUIDELLM_TOOL, SGLANG_BENCH_TOOL, LLAMA_BENCH_TOOL)
 # Tools whose files are read as text: JSONL, or JSON written by llama-bench.
@@ -183,6 +194,11 @@ def import_benchmark_file(
     raw, text = _read_source(path)
     if looks_like_aiperf_records(text):
         raise BenchmarkImportError(_records_hint(path))
+    if looks_like_otlp_traces(text):
+        raise BenchmarkImportError(
+            f"{path} holds OTLP trace data; import an engine's request spans "
+            f"with `import {' or '.join(_COMMANDS[t] for t in ENGINE_OTLP_TOOLS)}`"
+        )
     data: object = None
     if looks_like_sglang_bench(text):
         detected: str | None = SGLANG_BENCH_TOOL
@@ -289,6 +305,33 @@ def import_aiperf_records_file(
         )
     except BenchmarkImportError as exc:
         raise BenchmarkImportError(f"{records_path}: {exc}") from exc
+
+
+def import_engine_otlp_file(
+    path: str | Path, tool: str, *, model: str | None = None
+) -> ImportedBenchmark:
+    """Read an engine's OTLP/JSON trace file and map its request spans.
+
+    ``model`` names the served model when the engine's spans do not.
+    Raises :class:`BenchmarkImportError` when the file is unreadable, is not
+    OTLP/JSON trace data, holds no request span of the engine, or repeats a
+    span.
+    """
+    if tool not in ENGINE_OTLP_TOOLS:
+        raise BenchmarkImportError(f"unsupported engine trace tool {tool!r}")
+    path = Path(path)
+    raw, text = _read_source(path)
+    try:
+        return import_engine_otlp(
+            text,
+            layout=ENGINE_LAYOUTS[tool],
+            sha256=hashlib.sha256(raw).hexdigest(),
+            filename=path.name,
+            model=model,
+            importer_version=importer_version(),
+        )
+    except BenchmarkImportError as exc:
+        raise BenchmarkImportError(f"{path}: {exc}") from exc
 
 
 def detected_command(tool: str) -> str:

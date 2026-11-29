@@ -43,6 +43,14 @@ llama-bench repeats one test on a single sequence and writes per-repetition
 times. LLMTraceFX counts each repetition as one completed request, so every
 ``llama-bench`` total (repetitions, tokens and duration) is ``derived``.
 
+The engine OTLP tools (``vllm-otlp``) read the request spans an inference
+engine wrote to its own OpenTelemetry trace. The engine timed each request,
+so the per-request values are ``measured_native``; LLMTraceFX computes the
+statistics (``derived``) and counts the request spans (``derived``
+totals). A request whose timing is missing, malformed or ruled out by the
+engine's own layout is left out of that metric, and ``unresolved`` states
+why, per metric or total.
+
 The optional ``speculative`` section holds the speculative decoding
 acceptance a tool read from the server's own counters (``vllm bench serve``
 does this). Those values are server side and cover every request the server
@@ -76,6 +84,7 @@ MAX_IMPORTED_ARTIFACT_BYTES = 4 * 1024 * 1024
 IMPORTED_DERIVED = "imported_derived"
 IMPORTED_REPORTED = "imported_reported"
 SERVER_REPORTED = "server_reported"
+MEASURED_NATIVE = "measured_native"
 DERIVED = "derived"
 NEAREST_RANK = "nearest_rank"
 LOWER_IS_BETTER = "lower_is_better"
@@ -88,6 +97,8 @@ AIPERF_RECORDS_TOOL = "aiperf-records"
 SGLANG_BENCH_TOOL = "sglang-bench-serving"
 TRTLLM_BENCH_TOOL = "trtllm-bench"
 LLAMA_BENCH_TOOL = "llama-bench"
+VLLM_OTLP_TOOL = "vllm-otlp"
+ENGINE_OTLP_TOOLS = (VLLM_OTLP_TOOL,)
 SUPPORTED_TOOLS = (
     VLLM_BENCH_TOOL,
     AIPERF_TOOL,
@@ -96,6 +107,7 @@ SUPPORTED_TOOLS = (
     SGLANG_BENCH_TOOL,
     TRTLLM_BENCH_TOOL,
     LLAMA_BENCH_TOOL,
+    *ENGINE_OTLP_TOOLS,
 )
 SLO_TARGETS = ("ttft_ms", "tpot_ms", "e2e_ms")
 
@@ -206,22 +218,37 @@ METRIC_DIRECTIONS: dict[str, dict[str, str]] = {
         "tokens_per_second": HIGHER_IS_BETTER,
         "repetition_time_ms": LOWER_IS_BETTER,
     },
+    VLLM_OTLP_TOOL: {
+        "ttft_ms": LOWER_IS_BETTER,
+        "e2e_ms": LOWER_IS_BETTER,
+        "queue_time_ms": LOWER_IS_BETTER,
+        "prefill_time_ms": LOWER_IS_BETTER,
+        "decode_time_ms": LOWER_IS_BETTER,
+        "inference_time_ms": LOWER_IS_BETTER,
+    },
 }
 
 # Statistics LLMTraceFX computes itself are ``derived``; everything else in
 # an imported artifact was computed or reported by the source tool.
 _METRIC_PROVENANCE = {AIPERF_RECORDS_TOOL: DERIVED}
-_TOTAL_PROVENANCE = {AIPERF_RECORDS_TOOL: DERIVED, LLAMA_BENCH_TOOL: DERIVED}
 # Totals LLMTraceFX computes itself rather than reads from the source file.
+_TOTAL_PROVENANCE = {
+    AIPERF_RECORDS_TOOL: DERIVED,
+    LLAMA_BENCH_TOOL: DERIVED,
+    **dict.fromkeys(ENGINE_OTLP_TOOLS, DERIVED),
+}
+# Totals LLMTraceFX counts itself from per-request lists in the source file.
 _DERIVED_TOTALS: dict[str, frozenset[str]] = {
     SGLANG_BENCH_TOOL: frozenset({"failed_requests"}),
     TRTLLM_BENCH_TOOL: frozenset(
         {"failed_requests", "total_input_tokens", "total_output_tokens"}
     ),
 }
-# Metrics LLMTraceFX summarises from per-request values the server reported.
+# Metrics LLMTraceFX summarises from per-request values the server reported
+# or, for the engine OTLP tools, the engine wrote to its own trace spans.
 SERVER_METRICS: dict[str, frozenset[str]] = {
     VLLM_BENCH_TOOL: frozenset({"server_ttft_ms", "server_queue_time_ms"}),
+    **{tool: frozenset(METRIC_DIRECTIONS[tool]) for tool in ENGINE_OTLP_TOOLS},
 }
 
 
@@ -234,7 +261,7 @@ def metric_provenance(tool: str, name: str | None = None) -> str:
 def sample_provenance(tool: str, name: str) -> str | None:
     """Where a metric's per-request values came from; ``None`` if it has none."""
     if name in SERVER_METRICS.get(tool, ()):
-        return SERVER_REPORTED
+        return MEASURED_NATIVE if tool in ENGINE_OTLP_TOOLS else SERVER_REPORTED
     if tool == AIPERF_RECORDS_TOOL:
         return IMPORTED_REPORTED
     return None
@@ -413,6 +440,9 @@ class ImportedBenchmark:
     speculative: ImportedSpeculative | None = None
     slo: Mapping[str, float] = field(default_factory=dict)
     """SLO targets in ms that ``goodput`` was computed against (``<=``)."""
+    unresolved: Mapping[str, str] = field(default_factory=dict)
+    """Metric or total name -> why some or all requests have no value
+    (engine OTLP imports)."""
 
     @property
     def run_id(self) -> str:
@@ -461,6 +491,7 @@ class ImportedBenchmark:
                 else {"speculative": self.speculative.to_dict()}
             ),
             "unmapped_keys": list(self.unmapped_keys),
+            **({"unresolved": dict(self.unresolved)} if self.unresolved else {}),
         }
 
     def to_json(self) -> str:
@@ -836,6 +867,19 @@ def _parse_speculative(data: Any) -> ImportedSpeculative | None:
     )
 
 
+def _parse_unresolved(tool: str, data: Any) -> dict[str, str]:
+    if data is None:
+        return {}
+    if tool not in ENGINE_OTLP_TOOLS:
+        raise _fail(f"unresolved is not used by {tool} imports")
+    entry = _mapping(data, "unresolved")
+    for name, reason in entry.items():
+        if name not in METRIC_DIRECTIONS[tool] and name not in TOTAL_NAMES:
+            raise _fail(f"unresolved names unknown {tool} metric or total {name!r}")
+        _required_str(reason, f"unresolved.{name}")
+    return dict(entry)
+
+
 def _parse_artifact(data: Any) -> ImportedBenchmark:
     data = _mapping(data, "artifact")
     if data.get("kind") != IMPORTED_BENCHMARK_KIND:
@@ -873,4 +917,5 @@ def _parse_artifact(data: Any) -> ImportedBenchmark:
         importer_version=_optional_str(importer.get("version"), "importer.version"),
         speculative=_parse_speculative(data.get("speculative")),
         slo=_parse_slo(source.tool, data.get("slo"), metrics),
+        unresolved=_parse_unresolved(source.tool, data.get("unresolved")),
     )
