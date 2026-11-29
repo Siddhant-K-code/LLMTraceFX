@@ -462,7 +462,11 @@ API key, other server settings, prompts and outputs are never copied. Checked ag
 with `--report_json`
 ([`reporting.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/dataclasses/reporting.py#L433-L645)).
 The report does not record `--concurrency`, so pass the value the run used
-with `--concurrency N` (0 or less for unlimited). Without it the concurrency
+with `--concurrency N` (0 or less for unlimited). If the run did not set it,
+the default applies: pass 0 for `throughput` (default -1,
+[`throughput.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/throughput.py#L249-L255)) and 1 for
+`latency` (default 1,
+[`low_latency.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/low_latency.py#L171-L177)). Without it the concurrency
 is unresolved and `gate` does not use the file, and a value below the
 report's measured average of concurrent requests is refused. Statistics are
 copied as `imported_derived` in the units trtllm-bench writes:

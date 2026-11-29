@@ -3656,8 +3656,10 @@ def build_parser() -> argparse.ArgumentParser:
                 metavar="N",
                 help=(
                     "The --concurrency the run used, which the report does not "
-                    "record (0 or less for unlimited). Without it the gate "
-                    "will not use the file."
+                    "record (0 or less for unlimited). If the run did not set "
+                    "it, pass 0 for throughput and 1 for latency, the "
+                    "trtllm-bench defaults. Without it the gate will not use "
+                    "the file."
                 ),
             )
         import_tool_parser.set_defaults(func=_cmd_import)

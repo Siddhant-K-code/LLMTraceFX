@@ -387,7 +387,11 @@ has already converted to ms and per second, so values are copied as written.
 for streamed runs ([`reporting.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/dataclasses/reporting.py#L563-L601)),
 so its presence is the streaming flag. The report does not record
 `--concurrency`, `--duration`, `--beam_width` or sampler options. Concurrency
-comes from `--concurrency` at import, and a declared value below the measured
+comes from `--concurrency` at import. Its default differs by subcommand:
+-1, unlimited, for `throughput`
+([`throughput.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/throughput.py#L249-L255)) and 1 for
+`latency` ([`low_latency.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/low_latency.py#L171-L177)),
+and the report does not say which subcommand ran. A declared value below the measured
 `avg_num_concurrent_requests` is refused because requests are timed inside
 the concurrency semaphore
 ([`asynchronous.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/utils/asynchronous.py#L105-L110)).
