@@ -750,7 +750,9 @@ class _RunMapper:
         if source is None:
             return
         if evidence is None:
-            self.note(record, f"{HW_ENERGY} omitted: the per GPU evidence is not loaded")
+            self.note(
+                record, f"{HW_ENERGY} omitted: the per GPU evidence is not loaded"
+            )
             return
         devices = evidence.get("devices")
         if (
@@ -771,7 +773,9 @@ class _RunMapper:
             return
         for position, device in enumerate(devices):
             if not isinstance(device, Mapping):
-                self.note(record, f"{HW_ENERGY} omitted: devices[{position}] is malformed")
+                self.note(
+                    record, f"{HW_ENERGY} omitted: devices[{position}] is malformed"
+                )
                 continue
             label = f"GPU {device.get('index', position)}"
             hw_id = device.get("uuid_sha256")
@@ -782,7 +786,9 @@ class _RunMapper:
                 )
                 continue
             energy = device.get("energy")
-            value = _number(energy.get("value")) if isinstance(energy, Mapping) else None
+            value = (
+                _number(energy.get("value")) if isinstance(energy, Mapping) else None
+            )
             if (
                 not isinstance(energy, Mapping)
                 or value is None
