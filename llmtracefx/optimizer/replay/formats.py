@@ -97,13 +97,19 @@ Eight formats are read, each checked against its upstream definition:
     ``{"session_id", "date", "turns": [...]}``; each turn holds
     ``llm_calls`` and ``tool_batches``. Each LLM call is a request sized by
     ``tokens.prompt`` and ``tokens.completion``, with ``tokens.cached`` kept
-    as the recorded cached prompt tokens. A session's calls are ordered by
-    ``timestamp``; ``timestamp`` plus ``duration_ms`` is a call's recorded
-    end, as in the upstream ``trace_loader.py``. A later call waits for the
-    previous one, then for the recorded gap from that end, or is sent not
-    before its own ``timestamp`` when the calls overlapped or the duration
-    is negative. Tool batches are not replayed; their time is part of that
-    gap. Calls whose ``result`` is not ``Success``, calls with null token
+    as the recorded cached prompt tokens. ``timestamp`` is read as the
+    call's end and ``timestamp`` minus ``duration_ms`` as its start. The
+    spec does not say which it is and the upstream ``trace_loader.py`` adds
+    the duration instead, but the data fits only this reading: in
+    ``shard-0000`` of 2026-06-06, 4,493 of 14,197 consecutive calls in a
+    session overlap when ``timestamp`` is the start, against 5 when it is
+    the end, and tool batches fall between calls the same way. A session's
+    calls are ordered by start. A later call waits for the previous one,
+    then for the recorded gap from that end, or is sent not before its own
+    start when the calls overlapped. A call with a negative duration has no
+    usable start, so it is timed from its ``timestamp`` and gives the next
+    call no end to wait from. Tool batches are not replayed; their time is
+    part of the gap. Calls whose ``result`` is not ``Success``, calls with null token
     counts and calls with 0 prompt or 0 completion tokens are refused
     unless ``--exclude-failed`` drops them. The trace has no prompt
     content or block hashes, so prompts share no prefix and that is
@@ -159,9 +165,9 @@ TRACE_FORMATS = (
 SESSION_FORMATS = frozenset(
     {AIPERF_MULTI_TURN, WEKA, OTEL_GENAI, BURSTGPT_SESSIONS, AZURE_COPILOT_AGENT}
 )
+"""Formats replayed as sessions: a later request waits for the previous one."""
 CACHED_TOKEN_FORMATS = frozenset({AZURE_COPILOT_AGENT})
 """Formats that record each request's cached prompt tokens."""
-"""Formats replayed as sessions: a later request waits for the previous one."""
 
 AIPERF_UPSTREAM = {
     "repository": "ai-dynamo/aiperf",
@@ -1987,8 +1993,9 @@ def _parse_azure_copilot_agent(
                     raise TraceFormatError(
                         f"{call_where}: message_metadata must be a list or null"
                     )
-                start = _iso_utc_ns(call["timestamp"], call_where)
+                stamp = _iso_utc_ns(call["timestamp"], call_where)
                 duration = _azure_duration_ns(call, call_where)
+                start = stamp if duration < 0 else stamp - duration
                 result = _azure_string(call, "result", call_where)
                 model = _azure_string(call, "model", call_where)
                 counts = _azure_tokens(call["tokens"], call_where)
@@ -2022,7 +2029,7 @@ def _parse_azure_copilot_agent(
                         line=line,
                         position=position,
                         start=start,
-                        end=None if duration < 0 else start + duration,
+                        end=None if duration < 0 else stamp,
                         input_tokens=prompt,
                         output_tokens=completion,
                         model=interned.setdefault(model, model) if model else None,
@@ -2052,6 +2059,7 @@ def _parse_azure_copilot_agent(
     entries, timing = _session_entries(sessions, 1_000_000_000)
     details: dict[str, Any] = {
         "session_key": "session_id",
+        "call_timing": "timestamp is the end; start is timestamp - duration_ms",
         "sessions_without_replayable_calls": emptied,
         "sessions_starting_before_their_date": early,
         "turns": turns_total,

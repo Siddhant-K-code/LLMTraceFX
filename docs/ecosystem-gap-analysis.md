@@ -623,8 +623,12 @@ recorded as unresolved and turns share no prompt prefix.
 
 `--format azure-copilot-agent` reads the GitHub Copilot coding agent traces
 (`Azure/AzurePublicDataset` spec at `6ada330`). Each line is a session and
-each LLM call in its turns is one request, timed from its `timestamp` and
-`duration_ms` like `weka` and `otel-genai`. The per-call `tokens.cached` count
+each LLM call in its turns is one request, timed like `weka` and
+`otel-genai`. `timestamp` is read as the call's end, with `timestamp` minus
+`duration_ms` as its start. The spec does not say which it is and the upstream
+`trace_loader.py` adds the duration, but in the 2026-06-06 day file that
+reading makes 104,758 of 335,594 later calls overlap the previous call of
+their session, against 10 read as the end. The per-call `tokens.cached` count
 is the trace's own, so it is kept per request and in the run result as
 `recorded_cached_prompt_tokens` (`trace_declared`), next to the provider's
 `cached_prompt_tokens`. The trace has no prompt text or block ids, so prefix
@@ -632,8 +636,8 @@ sharing is recorded as unresolved. In the 2026-06-06 day file, `validate
 --exclude-failed` reads 354,297 calls in 10,674 sessions and keeps 344,128 in
 9,534: it drops 4,894 calls that did not succeed, 5,269 with no token counts
 and 6 with zero prompt or completion tokens. Kept calls record 21.9 billion
-cached of 24.9 billion prompt tokens. Some sessions in that file start in
-January, so `validate` counts sessions that start before their `date`.
+cached of 24.9 billion prompt tokens. 173 sessions in that file start
+before its `date`, some in January, so `validate` counts them.
 
 ### Evidence viewer Space
 

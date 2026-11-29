@@ -1372,15 +1372,21 @@ the times the trace records. Eight formats are read, each named with
   ([spec at 6ada330](https://github.com/Azure/AzurePublicDataset/blob/6ada3303f998fabc0ce5f7dca2c7cb568e4e77d0/GitHubCopilotCodingAgentDataset2026.md)),
   one session per line with `session_id`, `date` and `turns`. Every LLM call
   in a session's turns is one request, with `tokens.prompt` and
-  `tokens.completion` as its lengths, its `timestamp` as its start and
-  `timestamp` plus `duration_ms` as its end. The per-call `tokens.cached`
+  `tokens.completion` as its lengths. `timestamp` is read as the call's end
+  and `timestamp` minus `duration_ms` as its start. The spec does not say
+  which it is and the upstream `trace_loader.py` adds the duration instead,
+  but read that way 104,758 of 335,594 later calls in the 2026-06-06 day
+  overlap the previous call of their session, against 10 read as the end. The per-call `tokens.cached`
   count is kept next to each request as `recorded_cached_prompt_tokens`
   (`trace_declared`) and reported next to the provider's own cached count
   after a run. Calls whose `result` is not `Success`, calls with no token
   counts and calls with zero prompt or completion tokens are refused unless
   `--exclude-failed` drops and counts them. Tool batches are counted, not
-  replayed. The files are gzipped; decompress first
-  (`gunzip -c ghcp_coding_agent_2026-06-06.jsonl.gz > day.jsonl`). Some
+  replayed. A day is published as `date.YYYY-MM-DD.tar.gz` holding gzipped
+  shards; extract it, then decompress the shards into one file
+  (`tar -xzf date.2026-06-06.tar.gz && gunzip -c date=2026-06-06/shard-*.jsonl.gz > day.jsonl`).
+  Piping the tar stream straight into `gunzip` stops after the first shards
+  and reads a partial day. Some
   sessions in a day file start months before its `date`, and `--start-s`
   windows by session start, so `validate` reports how many do.
 
@@ -1414,7 +1420,7 @@ traces a session's first
 request is sent at its recorded start. Each later request waits until the
 previous one completes, then for the idle gap the trace recorded between the
 previous request's end (`t` plus `api_time`, the span's end, `Timestamp`
-plus `Elapsed time`, or `timestamp` plus `duration_ms`) and its own start. When the trace has
+plus `Elapsed time`, or a Copilot call's `timestamp`) and its own start. When the trace has
 no end for the previous request, or it overlapped this one, the request waits
 for the previous one and its own recorded start instead. AIPerf's Weka reader
 sends such a request at once; waiting for the recorded start keeps the trace's
