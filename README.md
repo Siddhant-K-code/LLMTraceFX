@@ -549,6 +549,39 @@ unresolved. The span does not name the model, so
 `--model` is required, and it does not record the finish reason, so the failed
 count stays unresolved and `gate` does not use these files.
 
+`sglang-otlp` reads the same kind of file from SGLang run with
+`--enable-trace --otlp-traces-endpoint`:
+
+```bash
+uv run llmtracefx-optimizer import sglang-otlp traces.jsonl \
+  --first-token-timed --output runs/base-0.json
+```
+
+It maps the request root spans, named ` Req <rid>` with attribute `module`
+`sglang::request` and instrumentation scope `sglang server`, checked against
+[`trace.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/observability/trace.py#L574-L607),
+[`req_time_stats.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/observability/req_time_stats.py#L592-L619) and
+[`tokenizer_manager.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/managers/tokenizer_manager.py#L4267-L4335) at
+v0.5.23. The `gen_ai.latency.*` seconds become `ttft_ms`, `e2e_ms`,
+`prefill_time_ms`, `decode_time_ms` and `inference_time_ms`, labelled like
+`vllm-otlp`. SGLang writes no queue time; its prefill and inference times
+include the scheduler queue wait. Without `--enable-metrics`, SGLang times a
+non-streaming request's first token when its first output batch arrives, up
+to 50 tokens late, and the span does not show which case applies. So
+`ttft_ms`, `prefill_time_ms` and `decode_time_ms` are left unresolved unless
+you pass `--first-token-timed`, which confirms that every client streamed or
+the server ran with `--enable-metrics`. Spans whose
+`gen_ai.response.finish_reasons` holds `abort` are counted in
+`run.failed_request_spans` and left out of the metrics. A request SGLang
+rejects before dispatch, such as an over-long prompt, ends no span, so
+`failed_requests` stays unresolved and `gate` does not use these files. Spans
+without a finish reason and all spans of `n > 1` requests (SGLang traces a
+prefix-cache warmup for those that looks like a sample) are listed there too.
+A span with no output token keeps only `e2e_ms` and `inference_time_ms`.
+The model comes from `gen_ai.response.model`; `--model` fills it in when no
+span names it and is refused if it differs. Spans from a
+prefill or decode server of a disaggregated deployment are not mapped.
+
 Imported artifacts work with `gate` only. Gate N baseline imports against N
 candidate imports from the same tool, model, endpoint and load, naming a metric
 and statistic:

@@ -935,9 +935,9 @@ ignores and `--format burstgpt-sessions` groups by.
   `gen_ai.latency.*` attributes and the older `gen_ai.usage.prompt_tokens`
   name
   ([`tracing/utils.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/tracing/utils.py#L15-L44)).
-  `import vllm-otlp` now reads them (see "Built from this refresh").
-  SGLang and TensorRT-LLM also export OTLP spans, which LLMTraceFX cannot
-  import yet.
+  `import vllm-otlp` now reads them (see "Built from this refresh"), and
+  `import sglang-otlp` reads SGLang's. TensorRT-LLM also exports OTLP spans,
+  which LLMTraceFX cannot import yet.
 - Perfetto recommends its protobuf format for custom tools, with named
   counter tracks, async slices, flows and debug annotations, written with the
   pure Python `perfetto.trace_builder` (PyPI `perfetto` 0.59.1)
@@ -1163,6 +1163,28 @@ ignores and `--format burstgpt-sessions` groups by.
   The span names no model and records no finish reason, so `--model` is
   required and the failed count stays unresolved, which keeps these files
   out of `gate`.
+- SGLang engine traces: `import sglang-otlp <traces>` maps each request root
+  span (` Req <rid>`, `module` `sglang::request`, scope `sglang server`)
+  ([`trace.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/observability/trace.py#L574-L607))
+  to `ttft_ms`, `e2e_ms`, `prefill_time_ms`, `decode_time_ms` and
+  `inference_time_ms`, labelled like `vllm-otlp`
+  ([`req_time_stats.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/observability/req_time_stats.py#L592-L619)).
+  SGLang writes no queue time, so prefill and inference include the
+  scheduler queue. Without `--enable-metrics` a non-streaming request's first
+  token is timed at its first output batch
+  ([`tokenizer_manager.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/managers/tokenizer_manager.py#L3105-L3117),
+  [`output_streamer.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/managers/scheduler_components/output_streamer.py#L184-L199)),
+  so TTFT, prefill and decode are mapped only with `--first-token-timed`.
+  The finish reason, model and token counts come from
+  [`tokenizer_manager.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/managers/tokenizer_manager.py#L4267-L4335);
+  `abort` spans are counted in `run` and left out. A request rejected before
+  dispatch ends no span
+  ([`tokenizer_manager.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/managers/tokenizer_manager.py#L4176-L4200)),
+  so the failed count stays unresolved and `gate` does not use these files.
+  Spans of `n > 1` requests are skipped, because their prefix-cache warmup
+  span looks like a sample
+  ([`tokenizer_manager.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/srt/managers/tokenizer_manager.py#L2446-L2500)).
+  Disaggregated prefill and decode spans are not mapped.
 
 ## Follow ups not built here
 
@@ -1227,8 +1249,9 @@ Ranked by value to the evidence model against cost:
     "Built from this refresh".
 18. **Import engine OTLP traces from vLLM, SGLang and TensorRT-LLM (L).**
     Server span timings would be `measured_native`, but each engine uses its
-    own span layout. **vLLM built as `import vllm-otlp`**, see "Built from
-    this refresh". SGLang and TensorRT-LLM are next.
+    own span layout. **vLLM and SGLang built as `import vllm-otlp` and
+    `import sglang-otlp`**, see "Built from this refresh". TensorRT-LLM is
+    next.
 19. **Tool-calling, multimodal and embeddings workloads (L each).** Only if
     the scope widens beyond text generation.
 20. **vLLM KV event subscriber and profiler artifact capture (M).** Optional

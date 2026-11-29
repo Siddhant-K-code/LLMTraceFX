@@ -126,6 +126,7 @@ from .importers import (
     GUIDELLM_TOOL,
     LLAMA_BENCH_TOOL,
     SGLANG_BENCH_TOOL,
+    SGLANG_OTLP_TOOL,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
     VLLM_OTLP_TOOL,
@@ -1058,6 +1059,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         "trtllm-bench": TRTLLM_BENCH_TOOL,
         "llama-bench": LLAMA_BENCH_TOOL,
         "vllm-otlp": VLLM_OTLP_TOOL,
+        "sglang-otlp": SGLANG_OTLP_TOOL,
     }[args.import_command]
     source = Path(args.source)
     records = getattr(args, "records", None)
@@ -1079,7 +1081,10 @@ def _cmd_import(args: argparse.Namespace) -> int:
             raise BenchmarkImportError("--output must not overwrite an input file")
         if tool in ENGINE_OTLP_TOOLS:
             imported = import_engine_otlp_file(
-                source, tool, model=getattr(args, "model", None)
+                source,
+                tool,
+                model=getattr(args, "model", None),
+                first_token_timed=getattr(args, "first_token_timed", False),
             )
         elif records is None:
             imported = import_benchmark_file(
@@ -3612,6 +3617,11 @@ def build_parser() -> argparse.ArgumentParser:
             "an OTLP/JSON trace file (Collector file exporter) holding vLLM "
             "llm_request spans",
         ),
+        (
+            "sglang-otlp",
+            "an OTLP/JSON trace file (Collector file exporter) holding SGLang "
+            "request root spans",
+        ),
     ):
         import_tool_parser = import_subparsers.add_parser(
             name,
@@ -3698,6 +3708,25 @@ def build_parser() -> argparse.ArgumentParser:
                 "--model",
                 required=True,
                 help="Served model id; vLLM's llm_request span does not name it",
+            )
+        if name == "sglang-otlp":
+            import_tool_parser.add_argument(
+                "--model",
+                default=None,
+                help=(
+                    "Served model id; needed only when no span names it in "
+                    "gen_ai.response.model, and refused if it differs"
+                ),
+            )
+            import_tool_parser.add_argument(
+                "--first-token-timed",
+                action="store_true",
+                help=(
+                    "Map ttft_ms, prefill_time_ms and decode_time_ms. Pass only "
+                    "if every client streamed or SGLang ran with "
+                    "--enable-metrics; otherwise SGLang times a non-streaming "
+                    "request's first token at its first output batch"
+                ),
             )
         import_tool_parser.set_defaults(func=_cmd_import)
 

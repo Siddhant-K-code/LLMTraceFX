@@ -43,6 +43,7 @@ from .artifact import (
     METRIC_DIRECTIONS,
     SERVER_REPORTED,
     SGLANG_BENCH_TOOL,
+    SGLANG_OTLP_TOOL,
     SUPPORTED_TOOLS,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
@@ -85,6 +86,7 @@ __all__ = [
     "SUPPORTED_TOOLS",
     "TRTLLM_BENCH_TOOL",
     "VLLM_BENCH_TOOL",
+    "SGLANG_OTLP_TOOL",
     "VLLM_OTLP_TOOL",
     "BenchmarkImportError",
     "ImportedArtifactError",
@@ -119,6 +121,7 @@ _COMMANDS = {
     TRTLLM_BENCH_TOOL: "trtllm-bench",
     LLAMA_BENCH_TOOL: "llama-bench",
     VLLM_OTLP_TOOL: "vllm-otlp",
+    SGLANG_OTLP_TOOL: "sglang-otlp",
 }
 _SELECTABLE = (GUIDELLM_TOOL, SGLANG_BENCH_TOOL, LLAMA_BENCH_TOOL)
 # Tools whose files are read as text: JSONL, or JSON written by llama-bench.
@@ -308,11 +311,17 @@ def import_aiperf_records_file(
 
 
 def import_engine_otlp_file(
-    path: str | Path, tool: str, *, model: str | None = None
+    path: str | Path,
+    tool: str,
+    *,
+    model: str | None = None,
+    first_token_timed: bool = False,
 ) -> ImportedBenchmark:
     """Read an engine's OTLP/JSON trace file and map its request spans.
 
     ``model`` names the served model when the engine's spans do not.
+    ``first_token_timed`` confirms how the run timed the first token, for
+    engines whose spans do not show it (``sglang-otlp``).
     Raises :class:`BenchmarkImportError` when the file is unreadable, is not
     OTLP/JSON trace data, holds no request span of the engine, or repeats a
     span.
@@ -329,6 +338,7 @@ def import_engine_otlp_file(
             filename=path.name,
             model=model,
             importer_version=importer_version(),
+            first_token_timed=first_token_timed,
         )
     except BenchmarkImportError as exc:
         raise BenchmarkImportError(f"{path}: {exc}") from exc
