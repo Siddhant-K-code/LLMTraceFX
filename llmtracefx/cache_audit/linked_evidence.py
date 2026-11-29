@@ -126,6 +126,30 @@ def _read_index(output_dir: Path) -> dict[str, Any] | None:
     return value
 
 
+def check_linkable(output_dir: Path, *, bundle: Path | None = None) -> None:
+    """Refuse, before anything is written, an output that cannot be indexed.
+
+    An existing index must be well formed, must still match the files on disk
+    (so a new capture cannot launder earlier tampering), and must not be linked
+    to a different bundle.
+    """
+
+    ensure_outside_bundle(output_dir, bundle)
+    existing = _read_index(output_dir) if output_dir.is_dir() else None
+    if existing is not None and _list_files(output_dir) != existing["files"]:
+        raise LinkedEvidenceError(
+            "existing linked evidence no longer matches its index; run "
+            "verify-linked-evidence"
+        )
+    if bundle is None:
+        return
+    link = bundle_link(bundle)
+    if existing is not None and existing["bundle"] not in (None, link):
+        raise LinkedEvidenceError(
+            "output directory is already linked to a different bundle"
+        )
+
+
 def write_linked_evidence_index(
     output_dir: Path, *, bundle: Path | None = None
 ) -> dict[str, Any]:

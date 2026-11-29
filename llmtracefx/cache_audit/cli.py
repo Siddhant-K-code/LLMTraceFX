@@ -21,8 +21,7 @@ from .bundle import (
 )
 from .demo import CLAIM_BOUNDARIES, build_demo
 from .linked_evidence import (
-    bundle_link,
-    ensure_outside_bundle,
+    check_linkable,
     verify_linked_evidence,
     write_linked_evidence_index,
 )
@@ -156,11 +155,9 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _check_bundle_link(output_dir: Path, bundle: Path | None) -> None:
-    """Fail before capturing when the bundle cannot be linked."""
+    """Fail before capturing when the output cannot be indexed or linked."""
 
-    if bundle is not None:
-        ensure_outside_bundle(output_dir, bundle)
-        bundle_link(bundle)
+    check_linkable(output_dir, bundle=bundle)
 
 
 def _kv_result(summary: dict[str, Any], index: dict[str, Any]) -> dict[str, Any]:

@@ -188,7 +188,8 @@ Record or decode them:
 pip install pyzmq
 uv run llmtracefx-cache-audit vllm-kv-record \
   --endpoint tcp://HOST:5557 --replay-endpoint tcp://HOST:5558 \
-  --topic kv --duration 60 --output-dir kv-evidence --bundle cache-audit-bundle
+  --topic kv --duration 60 --keep-frames \
+  --output-dir kv-evidence --bundle cache-audit-bundle
 uv run llmtracefx-cache-audit vllm-kv-decode \
   --frames kv-evidence/vllm-kv-frames.jsonl --topic kv --output-dir kv-decoded
 ```

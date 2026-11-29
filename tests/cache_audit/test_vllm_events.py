@@ -231,6 +231,8 @@ def test_unknown_types_and_fields_are_recorded_or_refused_in_strict_mode() -> No
         (_stored([1], block_size=0), "block_size"),
         ({**_stored([1]), "token_ids": ["x"]}, "token_ids"),
         ({"block_hashes": []}, "type"),
+        ({"type": " "}, "type"),
+        ({**_stored([1]), "group_idx": -1}, "group_idx"),
     ],
 )
 def test_malformed_known_events_are_rejected(
@@ -280,6 +282,16 @@ def test_capture_filters_topic_dedupes_and_reports_gaps(tmp_path: Path) -> None:
     for origin, frames in read_frames_file(tmp_path / "out" / FRAMES_FILE):
         replayed.add_frames(frames, source=origin)
     assert replayed.summary()["events_by_type"] == counts["events_by_type"]
+
+
+def test_schema_rejections_are_decode_errors_in_lenient_capture() -> None:
+    capture = KVEventCapture()
+    bad = _batch({"type": "BlockRemoved", "block_hashes": [1], "group_idx": -1})
+    capture.add_frames(_frame(0, bad), source="live")
+    capture.add_frames(_frame(1, _batch({"type": "AllBlocksCleared"})), source="live")
+    counts = capture.summary()
+    assert [item["sequence"] for item in counts["decode_errors"]] == [0]
+    assert counts["events_by_type"] == {"AllBlocksCleared": 1}
 
 
 def test_strict_capture_refuses_bad_frames() -> None:
@@ -405,6 +417,12 @@ def test_subscriber_rejects_bad_endpoints() -> None:
         KVEventSubscriber(endpoint="tcp://*:5557", capture=capture)
     with pytest.raises(ValueError, match="unsupported"):
         KVEventSubscriber(endpoint="http://localhost:5557", capture=capture)
+    with pytest.raises(ValueError, match="wildcard"):
+        KVEventSubscriber(endpoint="tcp://[::]:5557", capture=capture)
+    with pytest.raises(ValueError, match="host and port"):
+        KVEventSubscriber(endpoint="tcp://localhost", capture=capture)
+    for endpoint in ("tcp://[::1]:5557", "tcp://[2001:db8::5]:5557"):
+        KVEventSubscriber(endpoint=endpoint, replay_endpoint=endpoint, capture=capture)
 
 
 def test_subscriber_needs_pyzmq_only_when_used(
@@ -557,6 +575,19 @@ def test_cli_decode_links_to_a_verified_bundle(
         ["verify-linked-evidence", str(evidence), "--bundle", str(other)], capsys
     )
     assert "another bundle" in error["error"]
+
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / "a.txt").write_text("a")
+    write_linked_evidence_index(linked, bundle=bundle)
+    decode = ["vllm-kv-decode", "--frames", str(frames), "--output-dir", str(linked)]
+    error = _invoke_error([*decode, "--bundle", str(other)], capsys)
+    assert "different bundle" in error["error"]
+    assert not (linked / EVENTS_FILE).exists()
+    (linked / "a.txt").write_text("b")
+    error = _invoke_error(decode, capsys)
+    assert "no longer matches" in error["error"]
+    assert not (linked / EVENTS_FILE).exists()
 
     (evidence / EVENTS_FILE).write_text("tampered\n")
     error = _invoke_error(["verify-linked-evidence", str(evidence)], capsys)

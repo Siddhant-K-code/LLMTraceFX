@@ -40,6 +40,8 @@ from typing import Any
 
 from llmtracefx.evidence.core import canonical_json
 
+from llmtracefx.optimizer.schema import SchemaValidationError
+
 from .schema import CacheEventRecord, EvidenceBasis
 
 VLLM_KV_EVENTS_COMMIT = "1ae1b64807ff6be2a0d3f942dbad0a59a663a02a"
@@ -311,10 +313,17 @@ def normalize_event(
     validation only and are never copied into the record.
     """
 
+    try:
+        return _normalize_event(value, sequence=sequence, strict=strict)
+    except SchemaValidationError as exc:
+        raise VLLMKVEventError(str(exc)) from exc
+
+
+def _normalize_event(value: Any, *, sequence: int, strict: bool) -> KVEventObservation:
     if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
         raise VLLMKVEventError("event must be a map with string keys")
     event_type = value.get("type")
-    if not isinstance(event_type, str) or not event_type:
+    if not isinstance(event_type, str) or not event_type.strip():
         raise VLLMKVEventError("event is missing its 'type' tag")
     name = event_type
     fields = set(value) - {"type"}
@@ -348,6 +357,8 @@ def normalize_event(
 
     medium = _optional_str(value, "medium", name)
     group_index = _optional_int(value, "group_idx", name)
+    if group_index is not None and group_index < 0:
+        raise VLLMKVEventError(f"{name}.group_idx must not be negative")
     locality = _optional_str(value, "locality", name)
     _optional_str(value, "ownership", name)
     token_count: int | None = None
@@ -714,7 +725,12 @@ def validate_endpoint(endpoint: str, *, bind: bool) -> str:
     scheme, separator, rest = endpoint.partition("://")
     if not separator or scheme not in {"tcp", "ipc", "inproc"} or not rest:
         raise ValueError(f"unsupported ZeroMQ endpoint: {endpoint!r}")
-    if not bind and scheme == "tcp" and (rest.startswith("*") or "::" in rest):
+    if scheme != "tcp":
+        return endpoint
+    host, colon, port = rest.rpartition(":")
+    if not colon or not host or not port:
+        raise ValueError(f"tcp endpoint needs a host and port: {endpoint!r}")
+    if not bind and host in {"*", "::", "[::]"}:
         raise ValueError(
             "cannot connect to a wildcard endpoint; use the publisher host, for "
             "example tcp://127.0.0.1:5557"
@@ -736,7 +752,10 @@ class ZmqSocketFactory:
         self._context = zmq.Context()
 
     def __call__(self, kind: str) -> Any:
-        return self._context.socket(getattr(self._zmq, kind))
+        sock = self._context.socket(getattr(self._zmq, kind))
+        # Dual stack, so bracketed IPv6 hosts such as tcp://[::1]:5557 work.
+        sock.setsockopt(self._zmq.IPV6, 1)
+        return sock
 
     def close(self) -> None:
         self._context.term()
