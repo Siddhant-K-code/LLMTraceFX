@@ -96,8 +96,17 @@ def _read_index(output_dir: Path) -> dict[str, Any] | None:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise LinkedEvidenceError(f"cannot read {LINKED_EVIDENCE_INDEX}: {exc}") from exc
-    keys = {"schema_version", "kind", "claim_eligible", "bundle", "files", "limitations"}
+        raise LinkedEvidenceError(
+            f"cannot read {LINKED_EVIDENCE_INDEX}: {exc}"
+        ) from exc
+    keys = {
+        "schema_version",
+        "kind",
+        "claim_eligible",
+        "bundle",
+        "files",
+        "limitations",
+    }
     if not isinstance(value, dict) or set(value) != keys:
         raise LinkedEvidenceError(f"{LINKED_EVIDENCE_INDEX} has unexpected fields")
     if (
@@ -175,7 +184,9 @@ def verify_linked_evidence(
         if index["bundle"] is None:
             raise LinkedEvidenceError("linked evidence is not linked to a bundle")
         if bundle_link(bundle) != index["bundle"]:
-            raise LinkedEvidenceError("linked evidence was filed against another bundle")
+            raise LinkedEvidenceError(
+                "linked evidence was filed against another bundle"
+            )
     return {
         "verified": True,
         "files": len(actual),

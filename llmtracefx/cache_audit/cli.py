@@ -362,7 +362,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         from .vllm_profiler import capture_profiler_artifacts
 
         _check_bundle_link(args.output_dir, args.bundle)
-        manifest = capture_profiler_artifacts(
+        profile = capture_profiler_artifacts(
             profile_dir=args.profile_dir,
             output_dir=args.output_dir,
             base_url=args.base_url,
@@ -375,8 +375,8 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         return {
             "captured": True,
             "claim_eligible": False,
-            "mode": manifest["mode"],
-            "artifacts": len(manifest["artifacts"]),
+            "mode": profile["mode"],
+            "artifacts": len(profile["artifacts"]),
             "bundle": index["bundle"],
         }
 

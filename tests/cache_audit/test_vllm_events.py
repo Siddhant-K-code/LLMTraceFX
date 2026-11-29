@@ -215,7 +215,9 @@ def test_unknown_types_and_fields_are_recorded_or_refused_in_strict_mode() -> No
     with pytest.raises(VLLMKVEventError, match="unknown vLLM KV event type"):
         decode_event_batch(payload, sequence=0, strict=True)
     with pytest.raises(VLLMKVEventError, match="unknown fields"):
-        decode_event_batch(_batch(_stored([1], future_field=3)), sequence=0, strict=True)
+        decode_event_batch(
+            _batch(_stored([1], future_field=3)), sequence=0, strict=True
+        )
 
 
 @pytest.mark.parametrize(
@@ -248,7 +250,9 @@ def test_capture_filters_topic_dedupes_and_reports_gaps(tmp_path: Path) -> None:
     changed = _batch({"type": "AllBlocksCleared"})
     capture.add_frames(_frame(0, changed, b"kv"), source="replay")
     capture.add_frames(_frame(2, b"\xc1", b"kv"), source="live")
-    capture.add_frames(_frame(5, _batch({"type": "AllBlocksCleared"}, rank=1), b"kv"), source="live")
+    capture.add_frames(
+        _frame(5, _batch({"type": "AllBlocksCleared"}, rank=1), b"kv"), source="live"
+    )
 
     counts = capture.summary()
     assert counts["topic_mismatches"] == 1

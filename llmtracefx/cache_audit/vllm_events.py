@@ -673,7 +673,9 @@ class KVEventCapture:
             "files": files,
             "limitations": list(CAPTURE_LIMITATIONS),
         }
-        (output_dir / SUMMARY_FILE).write_text(canonical_json(summary), encoding="utf-8")
+        (output_dir / SUMMARY_FILE).write_text(
+            canonical_json(summary), encoding="utf-8"
+        )
         return summary
 
 
@@ -696,7 +698,9 @@ def read_frames_file(path: Path) -> list[tuple[str, list[bytes]]]:
                 item["frames_b64"], list
             ):
                 raise ValueError("invalid field types")
-            parts = [base64.b64decode(part, validate=True) for part in item["frames_b64"]]
+            parts = [
+                base64.b64decode(part, validate=True) for part in item["frames_b64"]
+            ]
         except (ValueError, TypeError) as exc:
             raise ValueError(f"frames file line {number}: {exc}") from exc
         frames.append((item["source"], parts))

@@ -93,7 +93,9 @@ def _http_post(url: str, body: bytes | None, timeout_s: float) -> int:
     if body is not None:
         request.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:  # noqa: S310
+        with urllib.request.urlopen(
+            request, timeout=timeout_s
+        ) as response:  # noqa: S310
             return int(response.status)
     except urllib.error.HTTPError as exc:
         return int(exc.code)
