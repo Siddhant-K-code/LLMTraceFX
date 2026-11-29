@@ -20,6 +20,12 @@ from .bundle import (
     write_bundle,
 )
 from .demo import CLAIM_BOUNDARIES, build_demo
+from .linked_evidence import (
+    bundle_link,
+    ensure_outside_bundle,
+    verify_linked_evidence,
+    write_linked_evidence_index,
+)
 from .runner import run_audit
 from .schema import CacheConfig, PublicationMode, RequestSpec
 from .workloads import adversarial_requests
@@ -88,7 +94,86 @@ def _parser() -> argparse.ArgumentParser:
     capabilities_parser.add_argument(
         "--backend", choices=("reference", "mlx", "vllm"), required=True
     )
+
+    kv_record_parser = subparsers.add_parser(
+        "vllm-kv-record",
+        help="record vLLM KV cache events as linked evidence (needs pyzmq)",
+    )
+    kv_record_parser.add_argument("--endpoint", required=True)
+    kv_record_parser.add_argument("--topic", default="")
+    kv_record_parser.add_argument("--replay-endpoint", default=None)
+    kv_record_parser.add_argument("--replay-from", type=int, default=None)
+    kv_record_parser.add_argument(
+        "--bind",
+        action="store_true",
+        help="bind instead of connect, for publishers whose endpoint connects",
+    )
+    kv_record_parser.add_argument("--duration", type=float, default=30.0)
+    kv_record_parser.add_argument("--max-batches", type=int, default=None)
+    kv_record_parser.add_argument(
+        "--keep-frames",
+        action="store_true",
+        help="also keep raw frames, which contain token ids and block hashes",
+    )
+    kv_record_parser.add_argument("--strict", action="store_true")
+    kv_record_parser.add_argument("--output-dir", type=Path, required=True)
+    kv_record_parser.add_argument("--bundle", type=Path, default=None)
+
+    kv_decode_parser = subparsers.add_parser(
+        "vllm-kv-decode",
+        help="rebuild KV event evidence offline from a kept raw frame log",
+    )
+    kv_decode_parser.add_argument("--frames", type=Path, required=True)
+    kv_decode_parser.add_argument("--topic", default="")
+    kv_decode_parser.add_argument("--strict", action="store_true")
+    kv_decode_parser.add_argument("--output-dir", type=Path, required=True)
+    kv_decode_parser.add_argument("--bundle", type=Path, default=None)
+
+    profile_parser = subparsers.add_parser(
+        "vllm-profile-capture",
+        help="capture vLLM profiler artifacts as linked evidence",
+    )
+    profile_parser.add_argument("--profile-dir", type=Path, required=True)
+    profile_parser.add_argument("--output-dir", type=Path, required=True)
+    profile_parser.add_argument(
+        "--base-url",
+        default=None,
+        help="vLLM server URL; when set, start and stop a profiling session",
+    )
+    profile_parser.add_argument("--duration", type=float, default=10.0)
+    profile_parser.add_argument("--prefix", default=None)
+    profile_parser.add_argument("--timeout", type=float, default=600.0)
+    profile_parser.add_argument("--settle", type=float, default=2.0)
+    profile_parser.add_argument("--bundle", type=Path, default=None)
+
+    linked_parser = subparsers.add_parser(
+        "verify-linked-evidence",
+        help="re-hash linked evidence and optionally re-verify its bundle",
+    )
+    linked_parser.add_argument("evidence_dir", type=Path)
+    linked_parser.add_argument("--bundle", type=Path, default=None)
     return parser
+
+
+def _check_bundle_link(output_dir: Path, bundle: Path | None) -> None:
+    """Fail before capturing when the bundle cannot be linked."""
+
+    if bundle is not None:
+        ensure_outside_bundle(output_dir, bundle)
+        bundle_link(bundle)
+
+
+def _kv_result(summary: dict[str, Any], index: dict[str, Any]) -> dict[str, Any]:
+    counts = summary["counts"]
+    return {
+        "recorded": True,
+        "claim_eligible": False,
+        "batches": counts["batches"],
+        "events_by_type": counts["events_by_type"],
+        "sequence_gaps": counts["sequence_gaps"],
+        "decode_errors": len(counts["decode_errors"]),
+        "bundle": index["bundle"],
+    }
 
 
 def _load_workload(path: Path | None) -> tuple[RequestSpec, ...]:
@@ -230,6 +315,73 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         write_bundle(args.output_dir, public_manifest, public_records)
         result = verify_bundle(args.output_dir)
         return {"sanitized": True, "verified": True, **result}
+
+    if args.command in ("vllm-kv-record", "vllm-kv-decode"):
+        from .vllm_events import (
+            KVEventCapture,
+            KVEventSubscriber,
+            ensure_no_capture,
+            read_frames_file,
+        )
+
+        ensure_no_capture(args.output_dir)
+        _check_bundle_link(args.output_dir, args.bundle)
+        if args.command == "vllm-kv-record":
+            capture = KVEventCapture(
+                topic=args.topic,
+                strict=args.strict,
+                keep_frames=args.keep_frames,
+                expected_first_sequence=args.replay_from,
+            )
+            KVEventSubscriber(
+                endpoint=args.endpoint,
+                capture=capture,
+                replay_endpoint=args.replay_endpoint,
+                bind=args.bind,
+            ).run(
+                duration_s=args.duration,
+                max_batches=args.max_batches,
+                replay_from=args.replay_from,
+            )
+            source: dict[str, Any] = {
+                "mode": "live",
+                "endpoint": args.endpoint,
+                "replay_endpoint": args.replay_endpoint,
+                "bind": args.bind,
+            }
+        else:
+            capture = KVEventCapture(topic=args.topic, strict=args.strict)
+            for origin, frames in read_frames_file(args.frames):
+                capture.add_frames(frames, source=origin)
+            source = {"mode": "frames_file", "frames_file": args.frames.name}
+        summary = capture.write(args.output_dir, source=source)
+        index = write_linked_evidence_index(args.output_dir, bundle=args.bundle)
+        return _kv_result(summary, index)
+
+    if args.command == "vllm-profile-capture":
+        from .vllm_profiler import capture_profiler_artifacts
+
+        _check_bundle_link(args.output_dir, args.bundle)
+        manifest = capture_profiler_artifacts(
+            profile_dir=args.profile_dir,
+            output_dir=args.output_dir,
+            base_url=args.base_url,
+            duration_s=args.duration,
+            profile_prefix=args.prefix,
+            timeout_s=args.timeout,
+            settle_s=args.settle,
+        )
+        index = write_linked_evidence_index(args.output_dir, bundle=args.bundle)
+        return {
+            "captured": True,
+            "claim_eligible": False,
+            "mode": manifest["mode"],
+            "artifacts": len(manifest["artifacts"]),
+            "bundle": index["bundle"],
+        }
+
+    if args.command == "verify-linked-evidence":
+        return verify_linked_evidence(args.evidence_dir, bundle=args.bundle)
 
     return _capabilities(args.backend)
 
