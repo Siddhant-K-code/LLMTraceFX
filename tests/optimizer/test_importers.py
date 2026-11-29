@@ -15,6 +15,7 @@ from llmtracefx.optimizer.importers import (
     IMPORTED_DERIVED,
     IMPORTED_REPORTED,
     SERVER_REPORTED,
+    SGLANG_BENCH_TOOL,
     VLLM_BENCH_TOOL,
     BenchmarkImportError,
     ImportedArtifactError,
@@ -130,10 +131,11 @@ def test_aiperf_v1_7_layout_and_no_secrets():
         ("aiperf_legacy.json", AIPERF_TOOL),
         ("aiperf_v1_7.json", AIPERF_TOOL),
         ("guidellm_v2.json", GUIDELLM_TOOL),
+        ("sglang_bench.jsonl", SGLANG_BENCH_TOOL),
     ],
 )
 def test_artifact_round_trips(tmp_path, fixture, tool):
-    benchmark = 0 if tool == GUIDELLM_TOOL else None
+    benchmark = 0 if tool in (GUIDELLM_TOOL, SGLANG_BENCH_TOOL) else None
     imported = import_benchmark_file(FIXTURES / fixture, tool, benchmark=benchmark)
     out = write(tmp_path, imported.to_json(), "artifact.json")
     assert read_imported_benchmark(out).to_dict() == imported.to_dict()
@@ -227,6 +229,18 @@ def guidellm_v1(data):
         del item["metrics"]["time_to_first_output_token_ms"]
 
 
+def sglang_lines() -> list[str]:
+    return (FIXTURES / "sglang_bench.jsonl").read_text().splitlines()
+
+
+def sglang(edit=None, line: int = 0) -> str:
+    """One SGLang run as a JSONL line, keeping ``Infinity`` as SGLang writes it."""
+    data = json.loads(sglang_lines()[line])
+    if edit is not None:
+        edit(data)
+    return json.dumps(data) + "\n"
+
+
 def two_phase_profiling():
     data = aiperf()
     phase = dict(data["input_config"]["phases"][1], name="second")
@@ -310,6 +324,58 @@ def two_phase_profiling():
         ),
         (VLLM_BENCH_TOOL, load("guidellm_v2.json"), "use `import guidellm`"),
         (GUIDELLM_TOOL, load("aiperf_v1_7.json"), "looks like an AIPerf"),
+        (SGLANG_BENCH_TOOL, sglang(lambda d: d.update(completed=0)), "no request"),
+        (
+            SGLANG_BENCH_TOOL,
+            sglang(lambda d: d.update(backend="sglang-embedding")),
+            "embedding",
+        ),
+        (
+            SGLANG_BENCH_TOOL,
+            sglang(lambda d: d.update(server_info=None)),
+            "server_info is null",
+        ),
+        (
+            SGLANG_BENCH_TOOL,
+            sglang(lambda d: d.update(server_info={"version": "0.5.23"})),
+            "names no model",
+        ),
+        (SGLANG_BENCH_TOOL, sglang(lambda d: d.update(duration=0)), "duration"),
+        (
+            SGLANG_BENCH_TOOL,
+            sglang().replace('"duration": 12.5', '"duration": NaN'),
+            "duration must be",
+        ),
+        (
+            SGLANG_BENCH_TOOL,
+            sglang().replace('"mean_ttft_ms": 180.0', '"mean_ttft_ms": Infinity'),
+            "mean_ttft_ms must be",
+        ),
+        (
+            SGLANG_BENCH_TOOL,
+            sglang(lambda d: d.update(errors=["", ""])),
+            "errors has 2 entries but 5",
+        ),
+        (
+            SGLANG_BENCH_TOOL,
+            sglang(lambda d: d.update(ttfts=[0.1])),
+            "ttfts must be a list with one entry per request sent",
+        ),
+        (
+            SGLANG_BENCH_TOOL,
+            sglang(lambda d: d.update(slo_attainment=1.5)),
+            "fraction",
+        ),
+        (
+            SGLANG_BENCH_TOOL,
+            sglang(lambda d: d.update(request_rate=-1)),
+            "request_rate must be",
+        ),
+        (SGLANG_BENCH_TOOL, sglang() + "{not json}\n", "line 2 is not valid JSON"),
+        (SGLANG_BENCH_TOOL, load("vllm_default.json"), "use `import vllm-bench`"),
+        (SGLANG_BENCH_TOOL, load("guidellm_v2.json"), "use `import guidellm`"),
+        (VLLM_BENCH_TOOL, sglang(), "use `import sglang-bench`"),
+        (GUIDELLM_TOOL, sglang(), "use `import sglang-bench`"),
     ],
 )
 def test_refuses_bad_inputs(tmp_path, tool, source, message):
@@ -935,7 +1001,7 @@ def test_guidellm_unresolved_load_and_bad_index(tmp_path):
 
     with pytest.raises(BenchmarkImportError, match="out of range"):
         import_benchmark_file(FIXTURES / "guidellm_v2.json", GUIDELLM_TOOL, benchmark=2)
-    with pytest.raises(BenchmarkImportError, match="only to GuideLLM"):
+    with pytest.raises(BenchmarkImportError, match="only to GuideLLM reports and SGLang"):
         import_benchmark_file(
             FIXTURES / "vllm_default.json", VLLM_BENCH_TOOL, benchmark=0
         )
@@ -960,6 +1026,128 @@ def test_cli_import_guidellm_benchmark(tmp_path, capsys):
     assert "time_to_first_token_ms [ms]" in capsys.readouterr().out
     with pytest.raises(SystemExit) as exc:
         cli.main(["import", "guidellm", str(FIXTURES / "guidellm_v2.json")])
+    assert exc.value.code == 2
+    assert "--benchmark INDEX" in capsys.readouterr().err
+
+
+def test_sglang_maps_one_run_with_details():
+    path = FIXTURES / "sglang_bench.jsonl"
+    imported = import_benchmark_file(path, SGLANG_BENCH_TOOL, benchmark=0)
+
+    assert imported.source.tool == SGLANG_BENCH_TOOL
+    assert imported.source.tool_version is None
+    assert imported.source.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert imported.model_id == "Qwen/Qwen3-8B"
+    assert dict(imported.endpoint) == {"backend": "sglang-oai-chat", "stream": True}
+    assert imported.load["request_rate"] == "inf"
+    assert imported.load["max_concurrency"] == 4
+    assert imported.load["requests_sent"] == 5
+    assert imported.load["goodput_slo_ttft_ms"] == 200.0
+    assert imported.load["goodput_slo_e2e_latency_ms"] == 3000.0
+    assert imported.load_unresolved == ()
+    assert imported.run["label"] == "nightly"
+    assert imported.run["server_version"] == "0.5.23"
+
+    failed = imported.totals["failed_requests"]
+    assert (failed.value, failed.provenance, failed.source_key) == (0, DERIVED, "errors")
+    assert imported.totals["completed_requests"].provenance == IMPORTED_REPORTED
+    ttft = imported.metrics["ttft_ms"]
+    assert (ttft.unit, ttft.provenance) == ("ms", IMPORTED_DERIVED)
+    assert ttft.stats["p99"].value == 238.0
+    assert ttft.stats["p99"].source_key == "p99_ttft_ms"
+    assert imported.metrics["slo_attainment"].unit == "fraction"
+    assert imported.metrics["request_goodput"].stats["value"].value == 0.32
+    for key in ("concurrency", "total_output_tokens_retokenized", "itls"):
+        assert key in imported.unmapped_keys
+
+    text = imported.to_json()
+    for secret in ("sk-secret", "launch_server", "/models/", "secret prompt"):
+        assert secret not in text
+
+
+def test_sglang_without_details_leaves_failures_unknown():
+    imported = import_benchmark_file(
+        FIXTURES / "sglang_bench.jsonl", SGLANG_BENCH_TOOL, benchmark=1
+    )
+    assert imported.load["request_rate"] == 8.0
+    assert imported.load["max_concurrency"] is None
+    assert "failed_requests" not in imported.totals
+    assert imported.load_unresolved == ("requests_sent",)
+    assert imported.run["label"] is None
+
+
+def test_sglang_counts_failed_requests_from_the_error_list(tmp_path):
+    def failures(data):
+        data.update(completed=3, errors=["", "timeout", "", "500", ""])
+
+    imported = import_benchmark_file(write(tmp_path, sglang(failures)), SGLANG_BENCH_TOOL)
+    assert imported.totals["failed_requests"].value == 2
+    assert imported.load["requests_sent"] == 5
+
+
+def test_sglang_drops_stream_timings_when_nothing_streamed(tmp_path):
+    def no_stream(data):
+        for key in list(data):
+            if key.endswith("_itl_ms"):
+                data[key] = 0.0
+
+    imported = import_benchmark_file(write(tmp_path, sglang(no_stream)), SGLANG_BENCH_TOOL)
+    assert imported.endpoint["stream"] is None
+    assert sorted(imported.metrics).count("e2e_latency_ms") == 1
+    for name in ("ttft_ms", "tpot_ms", "itl_ms"):
+        assert name not in imported.metrics
+    assert "p99_ttft_ms" in imported.unmapped_keys
+
+
+def test_sglang_multi_turn_input_tokens_are_unresolved(tmp_path):
+    def multi_turn(data):
+        data.update(total_input_tokens=0, input_throughput=0.0)
+        data["total_throughput"] = data["output_throughput"]
+
+    imported = import_benchmark_file(write(tmp_path, sglang(multi_turn)), SGLANG_BENCH_TOOL)
+    assert "total_input_tokens" in imported.load_unresolved
+    assert "total_input_tokens" not in imported.totals
+    assert "input_throughput" not in imported.metrics
+    assert "total_throughput" not in imported.metrics
+    assert "output_throughput" in imported.metrics
+
+
+def test_sglang_infinity_is_only_accepted_as_request_rate(tmp_path):
+    text = sglang().replace('"random_range_ratio": 0.5', '"random_range_ratio": Infinity')
+    with pytest.raises(BenchmarkImportError, match="random_range_ratio"):
+        import_benchmark_file(write(tmp_path, text), SGLANG_BENCH_TOOL)
+
+
+def test_sglang_selects_runs_by_line(tmp_path):
+    path = FIXTURES / "sglang_bench.jsonl"
+    with pytest.raises(BenchmarkImportError, match=r"2 runs.*0: request_rate=Infinity"):
+        import_benchmark_file(path, SGLANG_BENCH_TOOL)
+    with pytest.raises(BenchmarkImportError, match="out of range"):
+        import_benchmark_file(path, SGLANG_BENCH_TOOL, benchmark=2)
+    single = write(tmp_path, sglang(line=1), "one.jsonl")
+    assert import_benchmark_file(single, SGLANG_BENCH_TOOL).run["run_index"] == "0"
+
+
+def test_artifact_reader_refuses_relabelled_sglang_failures():
+    imported = import_benchmark_file(
+        FIXTURES / "sglang_bench.jsonl", SGLANG_BENCH_TOOL, benchmark=0
+    )
+    bad = imported.to_dict()
+    bad["totals"]["failed_requests"]["provenance"] = IMPORTED_REPORTED
+    with pytest.raises(ImportedArtifactError):
+        ImportedBenchmark.from_dict(bad)
+
+
+def test_cli_import_sglang_bench(tmp_path, capsys):
+    out = tmp_path / "artifact.json"
+    source = str(FIXTURES / "sglang_bench.jsonl")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["import", "sglang-bench", source, "--benchmark", "0", "--output", str(out)])
+    assert exc.value.code == 0
+    assert read_imported_benchmark(out).source.tool == SGLANG_BENCH_TOOL
+    assert "ttft_ms [ms]" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["import", "sglang-bench", source])
     assert exc.value.code == 2
     assert "--benchmark INDEX" in capsys.readouterr().err
 

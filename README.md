@@ -343,7 +343,7 @@ differs, when the difference is within run-to-run noise, or when the noise is
 larger than the allowed regression, so a noisy runner cannot pass by chance.
 The same check ships as a GitHub Action; see [Perf gate in CI](#perf-gate-in-ci).
 
-### Import vLLM bench, AIPerf and GuideLLM results
+### Import results from other benchmark tools
 
 `import` converts results you already have into an
 `llmtracefx.imported_benchmark` artifact, without rerunning:
@@ -352,6 +352,7 @@ The same check ships as a GitHub Action; see [Perf gate in CI](#perf-gate-in-ci)
 uv run llmtracefx-optimizer import vllm-bench vllm-result.json --output runs/base-0.json
 uv run llmtracefx-optimizer import aiperf profile_export_aiperf.json --output runs/base-0.json
 uv run llmtracefx-optimizer import guidellm benchmarks.json --benchmark 0 --output runs/base-0.json
+uv run llmtracefx-optimizer import sglang-bench result.jsonl --output runs/base-0.json
 ```
 
 `vllm-bench` reads the file written by `vllm bench serve --save-result`.
@@ -424,6 +425,33 @@ defaults for settings they leave out, and a run whose settings cannot be
 resolved is not used by `gate`. Prompt and output text, endpoint URLs and API keys are never
 copied.
 
+`sglang-bench` reads the JSONL file that `python -m sglang.bench_serving`
+writes (`--output-file`, or a name built from the backend and date). It
+appends one line per run, so a file with several lines is refused unless
+`--benchmark INDEX` picks one, counted from 0; write each run to its own file
+if you want to gate them. The model comes from the saved `server_info`, so
+files from servers other than SGLang, where `server_info` is null, are
+refused, as are embedding benchmarks and runs where no request completed.
+Latency statistics (`e2e_latency_ms`, `ttft_ms`, `tpot_ms`, `itl_ms`) and
+throughputs are copied as `imported_derived`
+([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1864-L1931)). bench_serving does not
+write a failed count. With `--output-details` it writes one `errors` entry per
+request sent, so LLMTraceFX records `requests_sent` and counts
+`failed_requests` as entries minus completed, labelled `derived`
+([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1954-L1975)). Without
+`--output-details` both are unknown and `gate` does not use the run. When no
+inter-token gap was recorded (`--disable-stream`, or one chunk per response),
+TTFT equals the whole response time, so `ttft_ms`, `tpot_ms` and `itl_ms` are
+left out and the streaming mode is unknown. Multi-turn runs record 0 input
+tokens ([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1676)), so the input token
+total and input throughputs are left out and the run is not used by `gate`.
+Goodput SLO targets are part of the load, so runs with different
+`--goodput` settings never compare, on any metric. The model id is the
+served model name, or the model path when there is none. The launch command,
+API key, other server settings, prompts and outputs are never copied. Checked against SGLang
+[`b6d4389`](https://github.com/sgl-project/sglang/tree/b6d4389a77970e31817536c3e182256fae6a6f73)
+(v0.5.23).
+
 Imported artifacts work with `gate` only. Gate N baseline imports against N
 candidate imports from the same tool, model, endpoint and load, naming a metric
 and statistic:
@@ -434,8 +462,8 @@ uv run llmtracefx-optimizer gate --baseline runs/base --candidate runs/head \
 ```
 
 The metric names differ per tool: `ttft_ms.p99` for vLLM bench,
-`time_to_first_token.p99` for AIPerf and `time_to_first_token_ms.p99` for
-GuideLLM.
+`time_to_first_token.p99` for AIPerf, `time_to_first_token_ms.p99` for
+GuideLLM and `ttft_ms.p99` for SGLang.
 
 Runs are comparable only when their total input tokens match, and for latency
 metrics their total output tokens too. Use a fixed dataset and seed, and for
@@ -1483,8 +1511,8 @@ count. Runs must use the same GPUs and attribution status. A successful run
 with no usable value makes the gate inconclusive rather than being dropped.
 
 The baseline and candidate can also be directories of imported vLLM bench,
-AIPerf or GuideLLM artifacts (see
-[Import vLLM bench, AIPerf and GuideLLM results](#import-vllm-bench-aiperf-and-guidellm-results)),
+AIPerf, GuideLLM or SGLang artifacts (see
+[Import results from other benchmark tools](#import-results-from-other-benchmark-tools)),
 with a metric such as `ttft_ms.p99`.
 
 The same check runs locally:
