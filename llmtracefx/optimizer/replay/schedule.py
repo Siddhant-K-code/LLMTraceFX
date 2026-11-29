@@ -2,7 +2,8 @@
 
 Selection happens in a fixed order:
 
-1. Filters on BurstGPT ``Model`` and ``Log Type`` (exact match).
+1. Filters on BurstGPT ``Model`` and ``Log Type`` (exact match). For
+   ``burstgpt-sessions`` a filter that keeps part of a session is refused.
 2. A window ``[start_s, end_s)`` in source seconds measured from the first
    data row of the file.
 3. ``max_requests``, the first N requests left.
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -47,6 +49,7 @@ from .formats import (
     AIPERF_MULTI_TURN,
     AIPERF_UPSTREAM,
     BURSTGPT,
+    BURSTGPT_SESSIONS,
     MOONCAKE,
     OTEL_GENAI,
     SESSION_FORMATS,
@@ -113,24 +116,24 @@ class Selection:
                 raise ScheduleError("--max-sessions must be at least 1")
         elif self.max_sessions is not None:
             raise ScheduleError("--max-sessions applies to multi-turn traces only")
-        if (self.models or self.log_types) and trace_format != BURSTGPT:
+        if (self.models or self.log_types) and trace_format not in _FILTER_FORMATS:
             raise ScheduleError("--model and --log-type filter BurstGPT traces only")
 
     def to_dict(self, trace_format: str | None = None) -> dict[str, Any]:
+        if trace_format == BURSTGPT_SESSIONS:
+            return {
+                "order": ["filters", "window", "max_sessions"],
+                "models": list(self.models),
+                "log_types": list(self.log_types),
+                "filters_apply_to": (
+                    "whole sessions; a filter that splits one is refused"
+                ),
+                **self._session_dict(trace_format),
+            }
         if trace_format in SESSION_FORMATS:
             return {
                 "order": ["window", "max_sessions"],
-                "unit": "session",
-                "window_start_s": self.start_s,
-                "window_end_s": self.end_s,
-                "window_reference": (
-                    "first data row of the trace file"
-                    if trace_format == AIPERF_MULTI_TURN
-                    else "earliest session start in the trace file"
-                ),
-                "window_applies_to": "each session's first turn",
-                "max_sessions": self.max_sessions,
-                "time_scale": self.time_scale,
+                **self._session_dict(trace_format),
             }
         return {
             "order": ["filters", "window", "max_requests"],
@@ -142,6 +145,24 @@ class Selection:
             "max_requests": self.max_requests,
             "time_scale": self.time_scale,
         }
+
+    def _session_dict(self, trace_format: str) -> dict[str, Any]:
+        return {
+            "unit": "session",
+            "window_start_s": self.start_s,
+            "window_end_s": self.end_s,
+            "window_reference": (
+                "first data row of the trace file"
+                if trace_format == AIPERF_MULTI_TURN
+                else "earliest session start in the trace file"
+            ),
+            "window_applies_to": "each session's first turn",
+            "max_sessions": self.max_sessions,
+            "time_scale": self.time_scale,
+        }
+
+
+_FILTER_FORMATS = frozenset({BURSTGPT, BURSTGPT_SESSIONS})
 
 
 @dataclass(frozen=True)
@@ -467,6 +488,11 @@ def _structure(trace_format: str) -> str:
         return "hash_ids: each block id maps to fixed text, so shared ids share bytes"
     if trace_format == BURSTGPT:
         return "none: each prompt is seeded by its source line"
+    if trace_format == BURSTGPT_SESSIONS:
+        return (
+            "none: each prompt is seeded by its source row; turns of a session "
+            "share no prefix"
+        )
     if trace_format == WEKA:
         return (
             "hash_ids: each block id maps to fixed text within its conversation, "
@@ -544,6 +570,8 @@ def _select(trace: ParsedTrace, selection: Selection) -> list[TraceEntry]:
             )
         wanted = set(values)
         entries = [entry for entry in entries if getattr(entry, attribute) in wanted]
+    if trace.format in SESSION_FORMATS and len(entries) != len(trace.entries):
+        _require_whole_sessions(trace.entries, entries)
     origin = trace.origin_s
     start = selection.start_s
     end = selection.end_s
@@ -565,6 +593,21 @@ def _select(trace: ParsedTrace, selection: Selection) -> list[TraceEntry]:
     if not selected:
         raise ScheduleError("the selection is empty; widen the window or filters")
     return selected
+
+
+def _require_whole_sessions(
+    every: Sequence[TraceEntry], kept: Sequence[TraceEntry]
+) -> None:
+    turns = Counter(entry.session for entry in every)
+    left = Counter(entry.session for entry in kept)
+    for entry in kept:
+        if left[entry.session] != turns[entry.session]:
+            raise ScheduleError(
+                f"line {entry.line}: --model or --log-type keeps "
+                f"{left[entry.session]} of the {turns[entry.session]} requests "
+                f"of session {entry.session}; a session is replayed whole, so "
+                "filter on values every request of a session shares"
+            )
 
 
 def prefix_reuse(

@@ -1,6 +1,6 @@
 """Strict parsers for production arrival traces.
 
-Six formats are read, each checked against its upstream definition:
+Seven formats are read, each checked against its upstream definition:
 
 ``mooncake``
     kvcache-ai/Mooncake ``FAST25-release/traces/*.jsonl`` and
@@ -13,6 +13,21 @@ Six formats are read, each checked against its upstream definition:
     seconds and ``Request tokens`` / ``Response tokens`` are integers. The v2.0
     ``BurstGPT_3.csv`` adds ``Session ID`` and ``Elapsed time``, which are
     recorded as present but not used.
+
+``burstgpt-sessions``
+    The same BurstGPT CSV replayed as sessions (HPMLL/BurstGPT ``README.md``
+    at commit ``d895a53bb7b8ec137d0d2fe203b335835a78c10a``, release v2.0
+    ``BurstGPT_3.csv``). ``Session ID`` is required. Rows that share it form
+    one session in file order; a row with an empty ``Session ID`` (the
+    README sets it only in conversation mode) is a session of one request.
+    ``Elapsed time`` is the seconds from submission to the complete
+    response, so ``Timestamp`` plus ``Elapsed time`` is a request's recorded
+    end. A later request waits for the previous one, then for the recorded
+    gap from that end to its own ``Timestamp``. BurstGPT records no cached
+    token count and does not say whether ``Request tokens`` includes earlier
+    turns, so both are recorded as unresolved. Rows dropped by
+    ``--exclude-failed`` are not session requests. Raw session ids are never
+    kept.
 
 ``aiperf-single-turn``
     The AIPerf ``single_turn`` custom dataset JSONL with ``timestamp``
@@ -93,6 +108,7 @@ import re
 import stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from operator import attrgetter
 from pathlib import Path
 from typing import IO, Any
 
@@ -100,6 +116,7 @@ from .._artifact_io import reject_non_finite_json_constant
 
 MOONCAKE = "mooncake"
 BURSTGPT = "burstgpt"
+BURSTGPT_SESSIONS = "burstgpt-sessions"
 AIPERF_SINGLE_TURN = "aiperf-single-turn"
 AIPERF_MULTI_TURN = "aiperf-multi-turn"
 WEKA = "weka"
@@ -107,12 +124,13 @@ OTEL_GENAI = "otel-genai"
 TRACE_FORMATS = (
     MOONCAKE,
     BURSTGPT,
+    BURSTGPT_SESSIONS,
     AIPERF_SINGLE_TURN,
     AIPERF_MULTI_TURN,
     WEKA,
     OTEL_GENAI,
 )
-SESSION_FORMATS = frozenset({AIPERF_MULTI_TURN, WEKA, OTEL_GENAI})
+SESSION_FORMATS = frozenset({AIPERF_MULTI_TURN, WEKA, OTEL_GENAI, BURSTGPT_SESSIONS})
 """Formats replayed as sessions: a later request waits for the previous one."""
 
 AIPERF_UPSTREAM = {
@@ -148,10 +166,20 @@ OTEL_GENAI_UPSTREAM = {
 }
 """The GenAI attribute registry and the OTLP span encoding that are read."""
 
+BURSTGPT_UPSTREAM = {
+    "repository": "HPMLL/BurstGPT",
+    "commit": "d895a53bb7b8ec137d0d2fe203b335835a78c10a",
+    "spec": "README.md#schema",
+    "release": "v2.0",
+    "file": "BurstGPT_3.csv",
+}
+"""The BurstGPT schema whose Session ID and Elapsed time columns are read."""
+
 SESSION_UPSTREAMS = {
     AIPERF_MULTI_TURN: AIPERF_UPSTREAM,
     WEKA: WEKA_UPSTREAM,
     OTEL_GENAI: OTEL_GENAI_UPSTREAM,
+    BURSTGPT_SESSIONS: BURSTGPT_UPSTREAM,
 }
 
 MOONCAKE_BLOCK_SIZE = 512
@@ -453,9 +481,10 @@ def parse_trace(
             "--block-size applies to the mooncake format only"
             + ("; a Weka trace declares its block_size" if fmt == WEKA else "")
         )
-    if exclude_failed and fmt not in (BURSTGPT, OTEL_GENAI):
+    if exclude_failed and fmt not in (BURSTGPT, BURSTGPT_SESSIONS, OTEL_GENAI):
         raise TraceFormatError(
-            "--exclude-failed applies to the burstgpt and otel-genai formats only"
+            "--exclude-failed applies to the burstgpt, burstgpt-sessions and "
+            "otel-genai formats only"
         )
     if not 1 <= block_size <= MAX_BLOCK_SIZE:
         raise TraceFormatError(f"block size must be between 1 and {MAX_BLOCK_SIZE}")
@@ -469,8 +498,10 @@ def parse_trace(
         )
         if fmt == MOONCAKE:
             result = _parse_mooncake(lines, label, block_size)
-        elif fmt == BURSTGPT:
-            result = _parse_burstgpt(lines, label, exclude_failed)
+        elif fmt in (BURSTGPT, BURSTGPT_SESSIONS):
+            result = _parse_burstgpt(
+                lines, label, exclude_failed, sessions=fmt == BURSTGPT_SESSIONS
+            )
         elif fmt == AIPERF_MULTI_TURN:
             result = _parse_aiperf_multi_turn(lines, label)
         elif fmt == WEKA:
@@ -495,7 +526,7 @@ def parse_trace(
     )
 
 
-_TIMESTAMP_UNITS = {BURSTGPT: "s", WEKA: "s", OTEL_GENAI: "ns"}
+_TIMESTAMP_UNITS = {BURSTGPT: "s", BURSTGPT_SESSIONS: "s", WEKA: "s", OTEL_GENAI: "ns"}
 
 
 _ParseResult = tuple[tuple[TraceEntry, ...], int, float, dict[str, Any]]
@@ -666,7 +697,7 @@ def _parse_mooncake(lines: _HashingLines, label: str, block_size: int) -> _Parse
 
 
 def _parse_burstgpt(
-    lines: _HashingLines, label: str, exclude_failed: bool
+    lines: _HashingLines, label: str, exclude_failed: bool, *, sessions: bool
 ) -> _ParseResult:
     reader = csv.reader(lines, strict=True)
     try:
@@ -683,10 +714,23 @@ def _parse_burstgpt(
             f"{label}:1: the BurstGPT header must name {', '.join(missing)}; "
             f"found {', '.join(header)}"
         )
+    if sessions and "Session ID" not in header:
+        raise TraceFormatError(
+            f"{label}:1: burstgpt-sessions needs the Session ID column of the "
+            "v2.0 BurstGPT_3 files; replay this file with --format burstgpt"
+        )
     known = set(BURSTGPT_REQUIRED_COLUMNS) | set(BURSTGPT_OPTIONAL_COLUMNS)
     index = {name: position for position, name in enumerate(header)}
     model_at = index.get("Model")
     log_type_at = index.get("Log Type")
+    session_at = index.get("Session ID")
+    elapsed_at = index.get("Elapsed time")
+    # Only rows with a Session ID go through the dict; real files hold
+    # millions of rows without one.
+    by_session_id: dict[str, _OpenSession] = {}
+    session_count = 0
+    rows_without_session_id = 0
+    timing = _later_counts()
     entries: list[TraceEntry] = []
     excluded: dict[str, int] = {}
     first_excluded_line: int | None = None
@@ -746,18 +790,61 @@ def _parse_burstgpt(
             continue
         model = None if model_at is None else row[model_at]
         log_type = None if log_type_at is None else row[log_type_at]
+        model = None if model is None else interned.setdefault(model, model)
+        log_type = None if log_type is None else interned.setdefault(log_type, log_type)
+        if sessions and session_at is not None:
+            end = None
+            if elapsed_at is not None:
+                elapsed_text = row[elapsed_at]
+                if not _DECIMAL.fullmatch(elapsed_text):
+                    raise TraceFormatError(
+                        f"{where}: Elapsed time must be a non-negative number of "
+                        f"seconds, got {elapsed_text!r}"
+                    )
+                end = arrival_s + float(elapsed_text)
+                if not math.isfinite(end) or end > _MAX_EXACT_INT:
+                    raise TraceFormatError(f"{where}: Elapsed time is out of range")
+            # Timestamp never decreases, so numbering sessions by their first
+            # kept row orders them by start, as _session_entries does. A row
+            # without a Session ID is its own session.
+            session_id = row[session_at]
+            state = by_session_id.get(session_id) if session_id else None
+            delay_s = not_before_s = None
+            if state is None:
+                state = _OpenSession(index=session_count, start=arrival_s)
+                session_count += 1
+                if session_id:
+                    by_session_id[session_id] = state
+                else:
+                    rows_without_session_id += 1
+            else:
+                delay_s, not_before_s = _later_timing(state.end, arrival_s, 1, timing)
+            entries.append(
+                TraceEntry(
+                    line=line,
+                    arrival_s=state.start,
+                    input_tokens=request,
+                    output_tokens=response,
+                    model=model,
+                    log_type=log_type,
+                    session=state.index,
+                    turn=state.turns,
+                    line_turn=0,
+                    delay_s=delay_s,
+                    not_before_s=not_before_s,
+                )
+            )
+            state.turns += 1
+            state.end = end
+            continue
         entries.append(
             TraceEntry(
                 line=line,
                 arrival_s=arrival_s,
                 input_tokens=request,
                 output_tokens=response,
-                model=None if model is None else interned.setdefault(model, model),
-                log_type=(
-                    None
-                    if log_type is None
-                    else interned.setdefault(log_type, log_type)
-                ),
+                model=model,
+                log_type=log_type,
             )
         )
     if rows_total == 0 or origin_s is None:
@@ -774,16 +861,43 @@ def _parse_burstgpt(
         )
     if not entries:
         raise TraceFormatError(f"{label}: every row was excluded")
-    return (
-        tuple(entries),
-        rows_total,
-        origin_s,
-        {
-            "excluded": excluded,
-            "columns": tuple(header),
-            "ignored_columns": tuple(name for name in header if name not in known),
-        },
-    )
+    extra: dict[str, Any] = {
+        "excluded": excluded,
+        "columns": tuple(header),
+        "ignored_columns": tuple(name for name in header if name not in known),
+    }
+    if not sessions:
+        return tuple(entries), rows_total, origin_s, extra
+    del by_session_id
+    # Group each session's requests together; the sort is stable, so turns
+    # stay in file order.
+    entries.sort(key=attrgetter("session"))
+    unresolved = dict(_BURSTGPT_UNRESOLVED)
+    if elapsed_at is None:
+        unresolved["request_end"] = (
+            "the file has no Elapsed time column, so each later request is "
+            "sent not before its own Timestamp"
+        )
+    extra["sessions"] = session_count
+    extra["details"] = {
+        "session_key": "Session ID",
+        "rows_without_session_id": rows_without_session_id,
+        "request_end": (None if elapsed_at is None else "Timestamp plus Elapsed time"),
+        "later_requests": timing,
+        "unresolved": unresolved,
+    }
+    # Sessions start at their first kept row, so the window is measured
+    # from the earliest session start.
+    return tuple(entries), rows_total, entries[0].arrival_s, extra
+
+
+_BURSTGPT_UNRESOLVED = {
+    "cached_tokens": "BurstGPT records no cached token count",
+    "prefix_sharing": (
+        "BurstGPT does not say whether Request tokens includes earlier turns, "
+        "so prompts share no prefix"
+    ),
+}
 
 
 def _csv_int(row: list[str], index: dict[str, int], name: str, where: str) -> int:
@@ -1030,7 +1144,7 @@ def _session_entries(
     When the end is unknown, or the requests overlapped, it is sent not
     before its own recorded start instead.
     """
-    timing = {_LATER_DELAY: 0, _LATER_OVERLAP: 0, _LATER_NO_END: 0}
+    timing = _later_counts()
     # sorted() is stable, so sessions that start together keep file order.
     ordered = sorted(sessions, key=lambda requests: requests[0].start)
     entries: list[TraceEntry] = []
@@ -1040,15 +1154,9 @@ def _session_entries(
         for number, request in enumerate(requests):
             delay_s = not_before_s = None
             if previous is not None:
-                if previous.end is None:
-                    timing[_LATER_NO_END] += 1
-                    not_before_s = request.start / per_second
-                elif request.start >= previous.end:
-                    timing[_LATER_DELAY] += 1
-                    delay_s = round((request.start - previous.end) / per_second, 9)
-                else:
-                    timing[_LATER_OVERLAP] += 1
-                    not_before_s = request.start / per_second
+                delay_s, not_before_s = _later_timing(
+                    previous.end, request.start, per_second, timing
+                )
             entries.append(
                 TraceEntry(
                     line=request.line,
@@ -1067,6 +1175,37 @@ def _session_entries(
             )
             previous = request
     return entries, timing
+
+
+def _later_counts() -> dict[str, int]:
+    return {_LATER_DELAY: 0, _LATER_OVERLAP: 0, _LATER_NO_END: 0}
+
+
+def _later_timing(
+    previous_end: int | float | None,
+    start: int | float,
+    per_second: int,
+    timing: dict[str, int],
+) -> tuple[float | None, float | None]:
+    """Return ``(delay_s, not_before_s)`` for a later request and count it."""
+    if previous_end is None:
+        timing[_LATER_NO_END] += 1
+        return None, start / per_second
+    if start >= previous_end:
+        timing[_LATER_DELAY] += 1
+        return round((start - previous_end) / per_second, 9), None
+    timing[_LATER_OVERLAP] += 1
+    return None, start / per_second
+
+
+@dataclass(slots=True)
+class _OpenSession:
+    """A session of a streamed format whose later requests may still come."""
+
+    index: int
+    start: float
+    turns: int = 0
+    end: float | None = None
 
 
 def _seconds(row: dict[str, Any], key: str, where: str) -> float:

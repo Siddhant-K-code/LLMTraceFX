@@ -465,6 +465,18 @@ AIPerf resends the live answers instead. Mooncake publishes no multi-turn
 format: its `conversation_trace.jsonl` (`kvcache-ai/Mooncake` at `eca2c76`)
 has no session field, so it is replayed open-loop with `--format mooncake`.
 
+`--format burstgpt-sessions` reads the v2.0 `BurstGPT_3.csv` files
+(`HPMLL/BurstGPT` README at `d895a53`) as sessions. Rows that share a
+`Session ID` form one session, and a row with an empty `Session ID`, which
+the README says only conversation mode sets, is a session of one request.
+`Timestamp` plus `Elapsed time` is a request's recorded end, so a later turn
+waits for the previous one, then for the recorded gap, as in `weka` and
+`otel-genai`. In the published `BurstGPT_3.csv`, 3,950 of 55,920
+conversations mix ChatGPT and GPT-4, so a `--model` or `--log-type` filter
+that keeps part of a session is refused. BurstGPT has no cached token count
+and does not say whether `Request tokens` includes earlier turns, so both are
+recorded as unresolved and turns share no prompt prefix.
+
 ### Evidence viewer Space
 
 `spaces/evidence-viewer/` is a Gradio app for Hugging Face Spaces. It shows a
@@ -742,11 +754,12 @@ inference-perf reads Weka and OTel
 ([`otel_trace_replay.md`](https://github.com/kubernetes-sigs/inference-perf/blob/c34e9562620e24581b77641d4a76ee3ada4eb1ec/docs/otel_trace_replay.md)),
 and AIPerf added `bailian_trace`, `weka_trace` and DAG replay
 ([`plugins.yaml`](https://github.com/ai-dynamo/aiperf/blob/ebcdc98ad69388b86564e25bc1a6976fc50051a7/src/aiperf/plugin/plugins.yaml)).
-LLMTraceFX reads Mooncake only of the three. Since `export otlp` already writes
-GenAI spans, OTel replay would let a user replay an exported run. Azure
+LLMTraceFX now reads all three (`--format weka` and `--format otel-genai`), so
+an `export otlp` run replays as it is. Azure
 published GitHub Copilot coding agent traces with per-call cached token counts
 ([`GitHubCopilotCodingAgentDataset2026.md`](https://github.com/Azure/AzurePublicDataset/blob/5d7424495ca07a30c89d30a2a534ac0d0d3a5e3e/GitHubCopilotCodingAgentDataset2026.md)),
-and BurstGPT v2.0 added a `Session ID` column that `replay` ignores.
+and BurstGPT v2.0 added a `Session ID` column, which `--format burstgpt`
+ignores and `--format burstgpt-sessions` groups by.
 
 #### OpenTelemetry and Perfetto
 
@@ -828,6 +841,10 @@ and BurstGPT v2.0 added a `Session ID` column that `replay` ignores.
   llama.cpp cached prompt tokens, and a TensorRT-LLM profile (#172).
 - `replay --format weka` and `--format otel-genai`, which replays
   `export otlp` output (#173).
+- `replay --format burstgpt-sessions` groups BurstGPT v2.0 rows by
+  `Session ID` and times later turns from `Timestamp` plus `Elapsed time`
+  (follow up 14, checked against the
+  [README at `d895a53`](https://github.com/HPMLL/BurstGPT/blob/d895a53bb7b8ec137d0d2fe203b335835a78c10a/README.md#schema)).
 - GenAI cache and reasoning token attributes: `export otlp` writes
   `gen_ai.usage.cache_read.input_tokens`,
   `gen_ai.usage.cache_write.input_tokens` and
@@ -955,7 +972,8 @@ Ranked by value to the evidence model against cost:
     and a process list, so it fits the existing attribution model.
 14. **Azure Copilot agent traces, Bailian traces and BurstGPT sessions in
     `replay` (M, M, S).** These are the newest public traces with sessions
-    and cached token counts.
+    and cached token counts. **BurstGPT sessions built** as
+    `--format burstgpt-sessions`; Azure and Bailian are open.
 15. **Benchmark Report v0.2 export (M).** llm-d uses it to compare harnesses,
     so it is a route into that tooling.
 16. **Client and server token reconciliation, and cost per token in sweeps

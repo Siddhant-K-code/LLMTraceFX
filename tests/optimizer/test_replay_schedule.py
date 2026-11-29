@@ -235,3 +235,47 @@ def test_otel_genai_prompts_are_seeded_per_span() -> None:
         r.source_line
         for r in build_schedule(OTEL, Selection(max_sessions=1), salt="s").requests
     ] == [1, 1, 2]
+
+
+BURST_SESSIONS = parse_trace(
+    FIXTURES / "burstgpt_sessions_small.csv", "burstgpt-sessions", exclude_failed=True
+)
+
+
+def test_burstgpt_sessions_replay_whole_sessions() -> None:
+    schedule = build_schedule(BURST_SESSIONS, Selection(), salt="s")
+    requests = schedule.requests
+    assert [r.source_line for r in requests] == [2, 3, 5, 8, 4, 7]
+    assert [r.arrival_offset_s for r in requests] == [0.0, 5.0, None, None, 6.0, None]
+    assert [r.delay_s for r in requests] == [None, None, 1.5, None, None, 2.0]
+    assert [r.not_before_offset_s for r in requests] == [
+        None,
+        None,
+        None,
+        9.25,
+        None,
+        None,
+    ]
+    prompts = list(schedule.prompts())
+    assert [word_count(p) for p in prompts] == [40, 100, 140, 200, 50, 70]
+    assert len({p[:20] for p in prompts}) == 6
+    document = schedule.to_document()
+    assert "history" not in document["prompts"]
+    assert "share no prefix" in document["prompts"]["structure"]
+    assert document["sessions"]["upstream"]["repository"] == "HPMLL/BurstGPT"
+    assert "c-secret" not in json.dumps(document)
+    kept = build_schedule(
+        BURST_SESSIONS, Selection(log_types=("Conversation log",)), salt="s"
+    )
+    assert [r.source_line for r in kept.requests] == [3, 5, 8, 4, 7]
+    selection = kept.to_document()["selection"]
+    assert selection["order"] == ["filters", "window", "max_sessions"]
+    assert selection["log_types"] == ["Conversation log"]
+    assert "max_requests" not in selection
+
+
+def test_burstgpt_sessions_refuse_a_filter_that_splits_a_session() -> None:
+    with pytest.raises(ScheduleError, match="keeps 1 of the 2 requests of session 2"):
+        build_schedule(BURST_SESSIONS, Selection(models=("GPT-4",)), salt="s")
+    with pytest.raises(ScheduleError, match="multi-turn"):
+        build_schedule(BURST_SESSIONS, Selection(max_requests=2), salt="s")

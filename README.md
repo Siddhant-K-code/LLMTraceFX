@@ -275,8 +275,9 @@ relabelled as measurements.
   still reads existing servers with the same exit codes, adds a note to the
   evidence (`server-metrics diff` also prints it to stderr), and gets no new
   metrics.
-- **Trace replay (Mooncake, BurstGPT, AIPerf `single_turn` and `multi_turn`,
-  Weka agentic sessions, OpenTelemetry GenAI spans):** check a published
+- **Trace replay (Mooncake, BurstGPT requests and sessions, AIPerf
+  `single_turn` and `multi_turn`, Weka agentic sessions, OpenTelemetry GenAI
+  spans):** check a published
   arrival trace, plan its schedule offline, and replay it against an
   OpenAI-compatible endpoint at the recorded arrival times. Synthetic prompts
   keep Mooncake's and Weka's prefix sharing. `export otlp` output replays
@@ -1140,7 +1141,7 @@ mapping and `sweep-ollama`.
 ### Trace replay
 
 `replay` sends a published arrival trace to an OpenAI-compatible endpoint at
-the times the trace records. Six formats are read, each named with
+the times the trace records. Seven formats are read, each named with
 `--format` and never guessed from the file:
 
 - `mooncake`: Mooncake JSONL with `timestamp` (ms), `input_length`,
@@ -1149,6 +1150,16 @@ the times the trace records. Six formats are read, each named with
 - `burstgpt`: the BurstGPT CSV (`Timestamp`, `Model`, `Request tokens`,
   `Response tokens`, `Total tokens`, `Log Type`). Rows with zero tokens are
   refused unless `--exclude-failed` drops and counts them.
+- `burstgpt-sessions`: the v2.0 `BurstGPT_3.csv` files
+  ([README at d895a53](https://github.com/HPMLL/BurstGPT/blob/d895a53bb7b8ec137d0d2fe203b335835a78c10a/README.md#schema)),
+  replayed as sessions. Rows with the same `Session ID` form one session; a
+  row with an empty `Session ID` (every API log row) is a session of one
+  request. `Timestamp` plus `Elapsed time` is a request's recorded end.
+  `--model` and `--log-type` must keep whole sessions: some conversations
+  switch between ChatGPT and GPT-4, so a filter that keeps part of one is
+  refused. BurstGPT records no cached tokens and does not say whether
+  `Request tokens` includes earlier turns, so both are recorded as unresolved
+  and turns share no prompt prefix.
 - `aiperf-single-turn`: AIPerf `single_turn` JSONL with `timestamp` (ms),
   `text` and `output_length`. This covers ShareGPT-style prompts with arrival
   times.
@@ -1207,19 +1218,20 @@ comes from a salt that is random per run unless `--prompt-salt` is given, so
 a replay never hits cache entries left by an earlier one. Prompt text is never
 written to disk; only its sha256 is.
 
-In `weka` and `otel-genai` traces a session's first request is sent at its
-recorded start. Each later request waits until the previous one completes,
-then for the idle gap the trace recorded between the previous request's end
-(`t` plus `api_time`, or the span's end) and its own start. When the trace has
+In `weka`, `otel-genai` and `burstgpt-sessions` traces a session's first
+request is sent at its recorded start. Each later request waits until the
+previous one completes, then for the idle gap the trace recorded between the
+previous request's end (`t` plus `api_time`, the span's end, or `Timestamp`
+plus `Elapsed time`) and its own start. When the trace has
 no end for the previous request, or it overlapped this one, the request waits
 for the previous one and its own recorded start instead. AIPerf's Weka reader
 sends such a request at once; waiting for the recorded start keeps the trace's
-spacing. `validate` counts how many requests used each rule. Neither format
-resends earlier turns: each request is one prompt of its recorded input
+spacing. `validate` counts how many requests used each rule. None of these
+formats resends earlier turns: each request is one prompt of its recorded input
 length. Weka prompts are built from hash blocks like Mooncake's, so requests
 in a conversation share their recorded prefix; leftover tokens past the last
 hashed block are text unique to that request. OTel spans carry no block ids,
-so their prompts share nothing. Concurrent spans of one trace, such as
+so their prompts share nothing, and neither do BurstGPT turns. Concurrent spans of one trace, such as
 parallel subagent calls, are sent one after another.
 
 `export otlp` writes one line per run, so exported runs replay as they are.

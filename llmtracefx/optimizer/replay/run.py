@@ -10,10 +10,10 @@ outcome to the replay artifacts:
   checked against the sha256 the schedule recorded;
 * the time spent building each prompt is recorded, because it falls
   between the dispatch timestamp and the moment the request is sent;
-* a session trace (AIPerf multi_turn, Weka or OTel GenAI) goes through the
-  session policy, so each later turn waits for the previous turn of its
-  session; an AIPerf turn's regenerated history is checked against the
-  schedule's sha256 too;
+* a session trace (AIPerf multi_turn, Weka, OTel GenAI or BurstGPT
+  sessions) goes through the session policy, so each later turn waits for
+  the previous turn of its session; an AIPerf turn's regenerated history
+  is checked against the schedule's sha256 too;
 * the verdict says whether the replay kept to the trace's arrival times.
 """
 
