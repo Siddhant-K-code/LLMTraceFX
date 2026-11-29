@@ -1001,7 +1001,9 @@ def test_guidellm_unresolved_load_and_bad_index(tmp_path):
 
     with pytest.raises(BenchmarkImportError, match="out of range"):
         import_benchmark_file(FIXTURES / "guidellm_v2.json", GUIDELLM_TOOL, benchmark=2)
-    with pytest.raises(BenchmarkImportError, match="only to GuideLLM reports and SGLang"):
+    with pytest.raises(
+        BenchmarkImportError, match="only to GuideLLM reports and SGLang"
+    ):
         import_benchmark_file(
             FIXTURES / "vllm_default.json", VLLM_BENCH_TOOL, benchmark=0
         )
@@ -1049,7 +1051,11 @@ def test_sglang_maps_one_run_with_details():
     assert imported.run["server_version"] == "0.5.23"
 
     failed = imported.totals["failed_requests"]
-    assert (failed.value, failed.provenance, failed.source_key) == (0, DERIVED, "errors")
+    assert (failed.value, failed.provenance, failed.source_key) == (
+        0,
+        DERIVED,
+        "errors",
+    )
     assert imported.totals["completed_requests"].provenance == IMPORTED_REPORTED
     ttft = imported.metrics["ttft_ms"]
     assert (ttft.unit, ttft.provenance) == ("ms", IMPORTED_DERIVED)
@@ -1080,7 +1086,9 @@ def test_sglang_counts_failed_requests_from_the_error_list(tmp_path):
     def failures(data):
         data.update(completed=3, errors=["", "timeout", "", "500", ""])
 
-    imported = import_benchmark_file(write(tmp_path, sglang(failures)), SGLANG_BENCH_TOOL)
+    imported = import_benchmark_file(
+        write(tmp_path, sglang(failures)), SGLANG_BENCH_TOOL
+    )
     assert imported.totals["failed_requests"].value == 2
     assert imported.load["requests_sent"] == 5
 
@@ -1091,7 +1099,9 @@ def test_sglang_drops_stream_timings_when_nothing_streamed(tmp_path):
             if key.endswith("_itl_ms"):
                 data[key] = 0.0
 
-    imported = import_benchmark_file(write(tmp_path, sglang(no_stream)), SGLANG_BENCH_TOOL)
+    imported = import_benchmark_file(
+        write(tmp_path, sglang(no_stream)), SGLANG_BENCH_TOOL
+    )
     assert imported.endpoint["stream"] is None
     assert sorted(imported.metrics).count("e2e_latency_ms") == 1
     for name in ("ttft_ms", "tpot_ms", "itl_ms"):
@@ -1104,7 +1114,9 @@ def test_sglang_multi_turn_input_tokens_are_unresolved(tmp_path):
         data.update(total_input_tokens=0, input_throughput=0.0)
         data["total_throughput"] = data["output_throughput"]
 
-    imported = import_benchmark_file(write(tmp_path, sglang(multi_turn)), SGLANG_BENCH_TOOL)
+    imported = import_benchmark_file(
+        write(tmp_path, sglang(multi_turn)), SGLANG_BENCH_TOOL
+    )
     assert "total_input_tokens" in imported.load_unresolved
     assert "total_input_tokens" not in imported.totals
     assert "input_throughput" not in imported.metrics
@@ -1113,7 +1125,9 @@ def test_sglang_multi_turn_input_tokens_are_unresolved(tmp_path):
 
 
 def test_sglang_infinity_is_only_accepted_as_request_rate(tmp_path):
-    text = sglang().replace('"random_range_ratio": 0.5', '"random_range_ratio": Infinity')
+    text = sglang().replace(
+        '"random_range_ratio": 0.5', '"random_range_ratio": Infinity'
+    )
     with pytest.raises(BenchmarkImportError, match="random_range_ratio"):
         import_benchmark_file(write(tmp_path, text), SGLANG_BENCH_TOOL)
 
@@ -1142,7 +1156,9 @@ def test_cli_import_sglang_bench(tmp_path, capsys):
     out = tmp_path / "artifact.json"
     source = str(FIXTURES / "sglang_bench.jsonl")
     with pytest.raises(SystemExit) as exc:
-        cli.main(["import", "sglang-bench", source, "--benchmark", "0", "--output", str(out)])
+        cli.main(
+            ["import", "sglang-bench", source, "--benchmark", "0", "--output", str(out)]
+        )
     assert exc.value.code == 0
     assert read_imported_benchmark(out).source.tool == SGLANG_BENCH_TOOL
     assert "ttft_ms [ms]" in capsys.readouterr().out

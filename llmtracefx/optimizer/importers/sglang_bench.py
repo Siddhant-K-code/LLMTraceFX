@@ -261,8 +261,7 @@ def _load(data: dict[str, Any]) -> tuple[dict[str, LoadValue], list[str]]:
                 number = finite_number(value)
                 if number is None or number <= 0:
                     raise BenchmarkImportError(
-                        "request_rate must be a positive number, Infinity or "
-                        '"trace"'
+                        "request_rate must be a positive number, Infinity or " '"trace"'
                     )
                 load[key] = number
         elif key == "max_concurrency":
