@@ -204,9 +204,10 @@ counter tracks and flows.
   point's `load_context.started_at_utc` plus the row offsets.
 
 NVML samples (`offset_ms`, `power_mw`) and dcgm-exporter samples
-(`scrape_end_offset_ms`, `power_w`) are both read; the alignment assumption
-is written into each power track's description. Timestamps are nanoseconds
-on `BOOTTIME`, and a `ClockSnapshot` maps 0 to the wall clock start. Track
+(`scrape_end_offset_ms`, `power_w`) are both read, but only when the evidence
+window holds the whole run or sweep; the alignment assumption is written into
+each power track's description. Timestamps are nanoseconds
+on `BOOTTIME`, and a `ClockSnapshot` maps 0 to the earliest wall clock time. Track
 UUIDs and flow IDs are hashed from the run ID or sweep start, so the output is
 deterministic.
 

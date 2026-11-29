@@ -28,6 +28,7 @@ from llmtracefx.optimizer.export import (
     render_sweep_perfetto_proto,
 )
 from llmtracefx.optimizer.load.sweep import build_points, run_points, sweep_document
+from llmtracefx.optimizer.schema import Measurement, MetricProvenance, TimingMetrics
 
 SLICE_BEGIN, SLICE_END, INSTANT, COUNTER = 1, 2, 3, 4
 
@@ -234,6 +235,14 @@ def realtime_origin(decoded: Decoded) -> int:
     return int(clocks[1])
 
 
+def windowed_run(day: int = 1) -> Any:
+    """A record whose 800 ms run sits inside :func:`window_evidence`."""
+    total = Measurement(
+        value=800.0, provenance=MetricProvenance.MEASURED_NATIVE, unit="ms"
+    )
+    return run_in_window(day, timing=TimingMetrics(total=total))
+
+
 # --- one run ---------------------------------------------------------------------
 
 
@@ -293,7 +302,7 @@ def test_same_inputs_give_the_same_bytes(tmp_path: Path) -> None:
 
 
 def test_local_run_without_events_keeps_only_span_tracks() -> None:
-    record = run_in_window()
+    record = windowed_run()
     decoded = decode(render_perfetto_proto(build_trace(record)).data)
     assert not decoded.track_named("SSE events")
     assert not decoded.track_named("output characters (cumulative)")
@@ -305,7 +314,7 @@ def test_local_run_without_events_keeps_only_span_tracks() -> None:
 
 
 def test_power_samples_become_watt_counters_on_the_wall_clock() -> None:
-    record = run_in_window()
+    record = windowed_run()
     evidence = window_evidence()
     trace = render_perfetto_proto(build_trace(record), gpu_energy=evidence)
     decoded = decode(trace.data)
@@ -334,6 +343,7 @@ def test_power_samples_become_watt_counters_on_the_wall_clock() -> None:
 def test_dcgm_samples_are_watts_at_scrape_end() -> None:
     evidence = {
         "started_at": "2026-01-01T00:00:00Z",
+        "ended_at": "2026-01-01T00:00:01Z",
         "source": "dcgm-exporter",
         "devices": [
             {
@@ -348,7 +358,7 @@ def test_dcgm_samples_are_watts_at_scrape_end() -> None:
             {"index": 4, "name": "H100", "power_samples": {"values": []}},
         ],
     }
-    trace = render_perfetto_proto(build_trace(run_in_window()), gpu_energy=evidence)
+    trace = render_perfetto_proto(build_trace(windowed_run()), gpu_energy=evidence)
     decoded = decode(trace.data)
     (track,) = decoded.track_named("GPU 3 power")
     assert track.description is not None and "scrape" in track.description
@@ -364,10 +374,46 @@ def test_dcgm_samples_are_watts_at_scrape_end() -> None:
 def test_power_samples_with_unknown_columns_are_refused() -> None:
     evidence = {
         "started_at": "2026-01-01T00:00:00Z",
+        "ended_at": "2026-01-01T00:00:01Z",
         "devices": [{"power_samples": {"columns": ["t", "p"], "values": [[0, 1]]}}],
     }
     with pytest.raises(ExportError, match="no power_mw or power_w"):
-        render_perfetto_proto(build_trace(run_in_window()), gpu_energy=evidence)
+        render_perfetto_proto(build_trace(windowed_run()), gpu_energy=evidence)
+
+
+def test_power_from_a_window_that_does_not_hold_the_run_is_left_out() -> None:
+    evidence = window_evidence()
+    trace = render_perfetto_proto(build_trace(windowed_run(5)), gpu_energy=evidence)
+    decoded = decode(trace.data)
+    assert not decoded.track_named("GPU 0 power")
+    assert realtime_origin(decoded) == 1_767_571_200_100_000_000  # the run start
+    assert trace.counter_tracks == 0
+    assert trace.notes == (
+        "GPU power: the run is not inside the evidence window "
+        f"({evidence['started_at']} to {evidence['ended_at']}), "
+        "so its samples are not drawn",
+    )
+    late = dict(_sweep(), started_at_utc="2026-01-01T00:00:00.500000Z")
+    trace = render_sweep_perfetto_proto(late, gpu_energy=evidence)
+    assert trace.notes[-1].startswith("GPU power: the sweep is not inside")
+
+
+def test_events_out_of_order_or_before_the_start_still_decode(
+    tmp_path: Path,
+) -> None:
+    record, evidence = api_run(tmp_path)
+    events = evidence["timeline"]["events"]
+    events[0], events[1] = events[1], events[0]
+    sse = decode(render_perfetto_proto(build_trace(record, api_evidence=evidence)).data)
+    times = [event.ts for event in sse.on(sse.track_named("SSE events"))]
+    assert times == sorted(times)
+
+    sweep = _sweep()
+    sweep["points"][0]["requests"][0]["scheduled_offset_s"] = -0.15
+    decoded = decode(render_sweep_perfetto_proto(sweep).data)
+    assert realtime_origin(decoded) == 1_767_225_599_950_000_000
+    first = decoded.on(decoded.track_named("scheduled dispatch"))[0]
+    assert first.ts == 0 and first.name == "scheduled 0"
 
 
 # --- load sweep ------------------------------------------------------------------
@@ -501,7 +547,7 @@ def test_sweep_requests_overlap_on_merged_lanes_with_flows_and_in_flight() -> No
 
 
 def test_sweep_power_shares_the_timeline() -> None:
-    evidence = window_evidence()
+    evidence = dict(window_evidence(), ended_at="2026-01-01T00:00:02.000000Z")
     decoded = decode(render_sweep_perfetto_proto(_sweep(), gpu_energy=evidence).data)
     (track,) = decoded.track_named("GPU 0 power")
     assert len(decoded.on([track])) == len(
@@ -564,7 +610,7 @@ def test_malformed_sweep_is_refused() -> None:
 
 
 def test_cli_writes_a_run_trace_and_leaves_json_export_alone(tmp_path: Path) -> None:
-    record_path = write_run(tmp_path, run_in_window(), None)
+    record_path = write_run(tmp_path, windowed_run(), None)
     evidence = tmp_path / "energy.json"
     evidence.write_text(json.dumps(window_evidence()), encoding="utf-8")
     output = tmp_path / "out" / "run.pftrace"
@@ -582,7 +628,7 @@ def test_cli_writes_a_run_trace_and_leaves_json_export_alone(tmp_path: Path) -> 
         ]
     )
     assert code == 0, err
-    assert "Perfetto protobuf trace with" in out and "2 counter tracks" not in out
+    assert "Perfetto protobuf trace with 1 slices, 1 counter tracks and 0 flows" in out
     decoded = decode(output.read_bytes())
     assert decoded.track_named("GPU 0 power")
     assert not list(output.parent.glob(".*tmp*"))
@@ -595,7 +641,7 @@ def test_cli_exports_a_sweep_directory(tmp_path: Path) -> None:
 
     code, out, err = run_cli([*argv, "--output", str(output)])
     assert code == 0, err
-    assert "5 slices" not in out and "3 flows" in out
+    assert "with 6 slices, 1 counter tracks and 3 flows" in out
     assert "Not exported: 1 sent requests" in out
     assert len(decode(output.read_bytes()).track_named("requests")) == 3
 

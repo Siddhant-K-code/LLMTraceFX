@@ -248,6 +248,8 @@ class PerfettoProtoTrace:
 
 @dataclass
 class _Builder:
+    """Tracks and events in epoch ns; times become relative on encode."""
+
     origin_ns: int
     tracks: list[_Track] = field(default_factory=list)
     events: dict[int, list[_Event]] = field(default_factory=dict)
@@ -260,13 +262,10 @@ class _Builder:
         self.events.setdefault(track.uuid, [])
         return track.uuid
 
-    def rel(self, epoch_ns: int) -> int:
-        return epoch_ns - self.origin_ns
-
     def add(self, event: _Event) -> None:
         lane = self.events[event.track]
         if lane and lane[-1].ts > event.ts:
-            raise AssertionError("events on a track must be added in time order")
+            raise ExportError("events on a track are not in time order")
         lane.append(event)
         if event.type == SLICE_BEGIN:
             self.slices += 1
@@ -275,10 +274,15 @@ class _Builder:
         self, track: int, points: Iterable[tuple[int, int | float]]
     ) -> None:
         for ts, value in sorted(points, key=lambda point: point[0]):
-            self.add(_Event(ts=self.rel(ts), track=track, type=COUNTER, counter=value))
+            self.add(_Event(ts=ts, track=track, type=COUNTER, counter=value))
 
     def encode(self) -> PerfettoProtoTrace:
-        packets = [self._clock_snapshot()]
+        # Timestamps must not be negative, so the origin moves to the earliest
+        # event when malformed offsets put one before the run or sweep start.
+        origin = min(
+            [self.origin_ns, *(lane[0].ts for lane in self.events.values() if lane)]
+        )
+        packets = [self._clock_snapshot(origin)]
         packets.extend(
             self._packet(_bytes(_TRACK_DESCRIPTOR, track.encode()))
             for track in self.tracks
@@ -286,7 +290,8 @@ class _Builder:
         for event in heapq.merge(*self.events.values(), key=lambda e: e.ts):
             packets.append(
                 self._packet(
-                    _uint(_TIMESTAMP, event.ts) + _bytes(_TRACK_EVENT, event.encode())
+                    _uint(_TIMESTAMP, event.ts - origin)
+                    + _bytes(_TRACK_EVENT, event.encode())
                 )
             )
         return PerfettoProtoTrace(
@@ -301,12 +306,12 @@ class _Builder:
     def _packet(body: bytes) -> bytes:
         return body + _uint(_SEQUENCE_ID, SEQUENCE_ID)
 
-    def _clock_snapshot(self) -> bytes:
+    def _clock_snapshot(self, origin_ns: int) -> bytes:
         clocks = _bytes(
             _CLOCKS, _uint(_CLOCK_ID, _BOOTTIME) + _uint(_CLOCK_TIMESTAMP, 0)
         ) + _bytes(
             _CLOCKS,
-            _uint(_CLOCK_ID, _REALTIME) + _uint(_CLOCK_TIMESTAMP, self.origin_ns),
+            _uint(_CLOCK_ID, _REALTIME) + _uint(_CLOCK_TIMESTAMP, origin_ns),
         )
         snapshot = clocks + _uint(_PRIMARY_TRACE_CLOCK, _BOOTTIME)
         return self._packet(
@@ -327,7 +332,7 @@ class _Lane:
 def _close_until(builder: _Builder, lane: _Lane, start_ns: int | None) -> None:
     while lane.stack and (start_ns is None or lane.stack[-1][0] <= start_ns):
         end, _ = lane.stack.pop()
-        builder.add(_Event(ts=builder.rel(end), track=lane.uuid, type=SLICE_END))
+        builder.add(_Event(ts=end, track=lane.uuid, type=SLICE_END))
 
 
 @dataclass(frozen=True)
@@ -373,7 +378,7 @@ def _lay_out(
             lanes.append(chosen)
         builder.add(
             _Event(
-                ts=builder.rel(item.start_ns),
+                ts=item.start_ns,
                 track=chosen.uuid,
                 type=SLICE_BEGIN,
                 name=item.name,
@@ -385,7 +390,7 @@ def _lay_out(
         for when, name, values in item.instants:
             builder.add(
                 _Event(
-                    ts=builder.rel(when),
+                    ts=when,
                     track=chosen.uuid,
                     type=INSTANT,
                     name=name,
@@ -455,9 +460,34 @@ def _power_series(
     return series, notes
 
 
+def _power_window(
+    evidence: Mapping[str, Any], drawn: tuple[int, int], what: str
+) -> str | None:
+    """Why the samples are left out, or None when the window brackets ``drawn``."""
+    started, ended = evidence.get("started_at"), evidence.get("ended_at")
+    if not isinstance(started, str) or not isinstance(ended, str):
+        raise ExportError("GPU energy evidence has no started_at or ended_at")
+    if drawn[0] < _epoch_ns(started) or drawn[1] > _epoch_ns(ended):
+        return (
+            f"GPU power: the {what} is not inside the evidence window "
+            f"({started} to {ended}), so its samples are not drawn"
+        )
+    return None
+
+
 def _add_power(
-    builder: _Builder, parent: int, rank: int, seed: str, evidence: Mapping[str, Any]
+    builder: _Builder,
+    parent: int,
+    rank: int,
+    seed: str,
+    evidence: Mapping[str, Any],
+    drawn: tuple[int, int],
+    what: str,
 ) -> int:
+    refused = _power_window(evidence, drawn, what)
+    if refused is not None:
+        builder.notes.append(refused)
+        return 0
     series, notes = _power_series(evidence)
     builder.notes.extend(notes)
     for offset, (name, description, points) in enumerate(series):
@@ -474,13 +504,6 @@ def _add_power(
         )
         builder.counter_series(track, points)
     return len(series)
-
-
-def _power_bounds(evidence: Mapping[str, Any] | None) -> list[int]:
-    if evidence is None:
-        return []
-    series, _ = _power_series(evidence)
-    return [ts for _, _, points in series for ts, _ in points]
 
 
 def _span_slice(span: TraceSpan) -> _Slice:
@@ -502,9 +525,7 @@ def render_perfetto_proto(
     model: TraceModel, *, gpu_energy: Mapping[str, Any] | None = None
 ) -> PerfettoProtoTrace:
     """One run: its span tree, SSE instants, output and GPU power counters."""
-    power_times = _power_bounds(gpu_energy)
-    origin = min([model.root.start_ns, *power_times])
-    builder = _Builder(origin_ns=origin)
+    builder = _Builder(origin_ns=model.root.start_ns)
     seed = f"run:{model.run_id}"
     root = builder.track(
         _Track(
@@ -556,11 +577,11 @@ def render_perfetto_proto(
             )
         )
         cumulative = 0
-        for event in model.root.events:
+        for event in sorted(model.root.events, key=lambda item: item.time_ns):
             kind = event.attributes.get("llmtracefx.sse.kind")
             builder.add(
                 _Event(
-                    ts=builder.rel(event.time_ns),
+                    ts=event.time_ns,
                     track=sse,
                     type=INSTANT,
                     name=str(kind if kind is not None else event.name),
@@ -573,14 +594,15 @@ def render_perfetto_proto(
                 cumulative += characters
                 builder.add(
                     _Event(
-                        ts=builder.rel(event.time_ns),
+                        ts=event.time_ns,
                         track=output,
                         type=COUNTER,
                         counter=cumulative,
                     )
                 )
     if gpu_energy is not None:
-        _add_power(builder, root, 3, seed, gpu_energy)
+        run = (model.root.start_ns, max(model.root.start_ns, model.root.end_ns))
+        _add_power(builder, root, 3, seed, gpu_energy, run, "run")
     return builder.encode()
 
 
@@ -633,8 +655,9 @@ def render_sweep_perfetto_proto(
         if not isinstance(point_start, str):
             raise ExportError(f"points[{position}] has no load_context.started_at_utc")
         point_starts.append(_epoch_ns(point_start))
-    origin = min([_epoch_ns(started), *point_starts, *_power_bounds(gpu_energy)])
+    origin = min([_epoch_ns(started), *point_starts])
     builder = _Builder(origin_ns=origin)
+    last = max([origin, *point_starts])
     seed = f"sweep:{started}"
     root = builder.track(
         _Track(
@@ -706,6 +729,7 @@ def render_sweep_perfetto_proto(
             begin = point_start + _s_to_ns(dispatched)
             end = max(begin, point_start + _s_to_ns(completed))
             point_end = max(point_end, end)
+            last = max(last, end)
             changes.extend(((begin, 1), (end, -1)))
             annotations = {"point": label, **_scalars(row)}
             flows: tuple[int, ...] = ()
@@ -768,7 +792,7 @@ def render_sweep_perfetto_proto(
     for when, flow, label, row in sorted(scheduled, key=lambda item: item[0]):
         builder.add(
             _Event(
-                ts=builder.rel(when),
+                ts=when,
                 track=scheduler,
                 type=INSTANT,
                 name=f"scheduled {row.get('index')}",
@@ -806,5 +830,5 @@ def render_sweep_perfetto_proto(
             "are not drawn"
         )
     if gpu_energy is not None:
-        _add_power(builder, root, 4, seed, gpu_energy)
+        _add_power(builder, root, 4, seed, gpu_energy, (origin, last), "sweep")
     return builder.encode()

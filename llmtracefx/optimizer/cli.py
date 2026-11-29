@@ -3722,7 +3722,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "`gpu-energy record` evidence; its power samples become counter "
-            "tracks (with --record, its window must bracket the run)"
+            "tracks when its window brackets the run or sweep"
         ),
     )
     proto_parser.add_argument("--output", required=True)
