@@ -75,8 +75,8 @@ decision that none of these commands make. If you want to compare two
 sweeps, read the two `sweep.json` files side by side; each point's
 `load_context` says what was offered.
 
-`export benchmark-report` is built for sweeps; see
-[Benchmark Report v0.2 export](#benchmark-report-v02-export).
+`export perfetto-proto` and `export benchmark-report` are built for sweeps;
+see [Benchmark Report v0.2 export](#benchmark-report-v02-export).
 
 ## Running a sweep
 

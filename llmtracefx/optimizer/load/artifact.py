@@ -4,8 +4,8 @@ A sweep measures many requests that overlapped in time, so its numbers are
 not interchangeable with single-request records. ``gate``, ``compare`` and
 the single-request exports (``otlp``, ``perfetto``, ``otlp-metrics``) import
 this module to recognise a sweep artifact and refuse it by name instead of
-misreading it or skipping it. ``export benchmark-report`` is the one reader
-built for sweeps.
+misreading it or skipping it. ``export perfetto-proto`` and
+``export benchmark-report`` are built to read sweeps.
 """
 
 from __future__ import annotations
