@@ -1774,7 +1774,8 @@ Each workload uses one of four graders, all of which only read the answer:
   `needle` and must not appear in `base_prompt` or the filler, so the answer
   cannot find it anywhere else.
 - `json_schema`: the answer's JSON (the whole answer, a fenced block, or the
-  outermost object or array) must satisfy `schema`. The supported keywords are
+  outermost object or array) must satisfy `schema`. `NaN` and `Infinity` are
+  not JSON, so an answer using them fails. The supported keywords are
   `type`, `enum`, `required`, `properties`, `additionalProperties` (`true` or
   `false`), `items` (one schema), `minLength`/`maxLength` and
   `minimum`/`maximum`, plus the annotations `title`, `description`,

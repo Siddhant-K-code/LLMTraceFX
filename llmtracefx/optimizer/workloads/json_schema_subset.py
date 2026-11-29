@@ -156,8 +156,11 @@ def check_schema(schema: Any, *, path: str = "$", depth: int = 0) -> None:
         if key in schema and not _non_negative_int(schema[key]):
             raise JSONSchemaSubsetError(f"{path}.{key} must be a non-negative integer")
     for key in ("minimum", "maximum"):
+        # Only floats can be non-finite; math.isfinite would overflow on an
+        # integer too large for a float, which JSON allows.
         if key in schema and not (
-            _is_number(schema[key]) and math.isfinite(schema[key])
+            _is_number(schema[key])
+            and not (isinstance(schema[key], float) and not math.isfinite(schema[key]))
         ):
             raise JSONSchemaSubsetError(f"{path}.{key} must be a finite number")
     if schema.get("minLength", 0) > schema.get("maxLength", math.inf):

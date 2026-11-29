@@ -44,6 +44,7 @@ it is containment for a benchmarking tool, not a hostile-code sandbox.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import signal
@@ -53,6 +54,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .._artifact_io import reject_non_finite_json_constant
 from ..schema import OutcomeInfo
 from . import json_schema_subset
 from .schema import (
@@ -362,8 +364,26 @@ def _extract_json_object(response_text: str) -> Any:
     return _loads_or_decode_error(stripped[start : end + 1])
 
 
-def _loads_or_decode_error(text: str) -> Any:
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"JSON number {text[:40]} is too large for a float")
+    return value
+
+
+def _loads_or_decode_error(text: str, *, strict: bool = False) -> Any:
+    """``json.loads`` that raises only ``json.JSONDecodeError``.
+
+    ``strict`` refuses ``NaN``, ``Infinity`` and numbers that overflow to
+    infinity, which are not JSON and would slip past range checks.
+    """
     try:
+        if strict:
+            return json.loads(
+                text,
+                parse_constant=reject_non_finite_json_constant,
+                parse_float=_finite_float,
+            )
         return json.loads(text)
     except json.JSONDecodeError:
         raise
@@ -377,21 +397,26 @@ def _extract_json_value(response_text: str) -> Any:
     """Parse a JSON value of any type from ``response_text``.
 
     Tries, in order: the whole stripped response, the first fenced code
-    block, the outermost ``{...}`` and the outermost ``[...]``.
+    block, then the outermost ``{...}`` and outermost ``[...]`` spans, longer
+    span first, so an array of objects is never read as its first object.
+    Parsing is strict: ``NaN`` and ``Infinity`` are not JSON.
     """
     stripped = response_text.strip()
     candidates = [stripped]
     fenced = _JSON_FENCE_PATTERN.search(stripped)
     if fenced:
         candidates.append(fenced.group(1).strip())
+    spans = []
     for opener, closer in (("{", "}"), ("[", "]")):
         start, end = stripped.find(opener), stripped.rfind(closer)
         if start != -1 and end > start:
-            candidates.append(stripped[start : end + 1])
+            spans.append((start, end))
+    spans.sort(key=lambda span: span[0] - span[1])
+    candidates.extend(stripped[start : end + 1] for start, end in spans)
     last_error: json.JSONDecodeError | None = None
     for candidate in candidates:
         try:
-            return _loads_or_decode_error(candidate)
+            return _loads_or_decode_error(candidate, strict=True)
         except json.JSONDecodeError as exc:
             last_error = exc
     assert last_error is not None

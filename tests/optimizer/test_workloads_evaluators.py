@@ -519,6 +519,48 @@ def test_evaluate_json_schema_rejects_invalid_answers(response, problem):
     assert problem in outcome.notes
 
 
+_SCORE_SCHEMA = JSONSchemaSpec(
+    schema={
+        "type": "object",
+        "required": ["score"],
+        "properties": {"score": {"type": "number", "minimum": 0}},
+    }
+)
+
+
+@pytest.mark.parametrize("value", ("NaN", "Infinity", "1e400"))
+def test_evaluate_json_schema_refuses_non_finite_numbers(value):
+    outcome = evaluate_json_schema(_SCORE_SCHEMA, f'{{"score": {value}}}')
+    assert outcome.success is False
+    assert "parseable" in outcome.notes
+
+
+_NAMES_SCHEMA = JSONSchemaSpec(
+    schema={"type": "array", "items": {"type": "object", "required": ["name"]}}
+)
+_NAME_SCHEMA = JSONSchemaSpec(
+    schema={
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": False,
+        "properties": {"name": {"type": "string"}},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("spec", "response", "success"),
+    (
+        (_NAMES_SCHEMA, 'Here are the items: [{"name": "a"}]', True),
+        (_NAMES_SCHEMA, '[{"name": "a"}]\nHope this helps!', True),
+        (_NAME_SCHEMA, 'Result: [{"name": "x"}, 7]', False),
+        (_NAME_SCHEMA, 'See [1]: {"name": "x"}', True),
+    ),
+)
+def test_evaluate_json_schema_reads_the_outermost_value(spec, response, success):
+    assert evaluate_json_schema(spec, response).success is success
+
+
 def test_evaluate_json_schema_accepts_an_array_root():
     spec = JSONSchemaSpec(schema={"type": "array", "items": {"type": "integer"}})
     assert evaluate_json_schema(spec, "Here: [1, 2, 3].").success is True
@@ -537,6 +579,14 @@ def test_validate_checks_keywords_only_against_their_own_type():
     assert validate({"a": 1}, schema) == []
     assert validate([None], schema) == []
     assert validate(4, schema) and validate("ab", schema)
+
+
+def test_check_schema_accepts_an_integer_bound_too_large_for_a_float():
+    schema = {"type": "number", "maximum": 10**309}
+    check_schema(schema)
+    assert validate(1e308, schema) == []
+    with pytest.raises(JSONSchemaSubsetError, match="finite number"):
+        check_schema({"minimum": float("nan")})
 
 
 def test_check_schema_refuses_a_schema_too_deep_to_check():
