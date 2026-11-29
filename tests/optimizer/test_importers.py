@@ -1095,9 +1095,14 @@ def test_sglang_counts_failed_requests_from_the_error_list(tmp_path):
 
 def test_sglang_drops_stream_timings_when_nothing_streamed(tmp_path):
     def no_stream(data):
+        # --disable-stream with the sglang backend: latency is taken before
+        # TTFT, so TPOT comes out slightly negative and ITL is all zeros.
+        data["backend"] = "sglang"
         for key in list(data):
             if key.endswith("_itl_ms"):
                 data[key] = 0.0
+            elif key.endswith("_tpot_ms") and not key.startswith("std"):
+                data[key] = -0.00035
 
     imported = import_benchmark_file(
         write(tmp_path, sglang(no_stream)), SGLANG_BENCH_TOOL

@@ -425,8 +425,9 @@ defaults for settings they leave out, and a run whose settings cannot be
 resolved is not used by `gate`. Prompt and output text, endpoint URLs and API keys are never
 copied.
 
-`sglang-bench` reads the JSONL file that `python -m sglang.bench_serving`
-writes (`--output-file`, or a name built from the backend and date). It
+`sglang-bench` reads the JSONL file that `python -m sglang.benchmark.serving`
+(`sglang.bench_serving` in older releases) writes (`--output-file`, or a name
+built from the backend and date). It
 appends one line per run, so a file with several lines is refused unless
 `--benchmark INDEX` picks one, counted from 0; write each run to its own file
 if you want to gate them. The model comes from the saved `server_info`, so
@@ -441,8 +442,8 @@ request sent, so LLMTraceFX records `requests_sent` and counts
 ([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1954-L1975)). Without
 `--output-details` both are unknown and `gate` does not use the run. When no
 inter-token gap was recorded (`--disable-stream`, or one chunk per response),
-TTFT equals the whole response time, so `ttft_ms`, `tpot_ms` and `itl_ms` are
-left out and the streaming mode is unknown. Multi-turn runs record 0 input
+TTFT is the whole response time and TPOT is 0 or slightly negative, so
+`ttft_ms`, `tpot_ms` and `itl_ms` are left out and the streaming mode is unknown. Multi-turn runs record 0 input
 tokens ([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1676)), so the input token
 total and input throughputs are left out and the run is not used by `gate`.
 Goodput SLO targets are part of the load, so runs with different

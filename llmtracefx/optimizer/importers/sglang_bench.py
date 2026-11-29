@@ -342,22 +342,27 @@ def _latency(
     data: dict[str, Any], consumed: set[str]
 ) -> tuple[dict[str, ImportedMetric], bool | None]:
     directions = METRIC_DIRECTIONS[SGLANG_BENCH_TOOL]
-    stats: dict[str, dict[str, ImportedValue]] = {}
+    keys: dict[str, dict[str, str]] = {}
     for key in sorted(data):
         match = _LATENCY_KEY.fullmatch(key)
-        if match is None:
-            continue
-        stats.setdefault(match["metric"], {})[match["stat"]] = ImportedValue(
-            _non_negative(data[key], key), key
-        )
-    itl = stats.get("itl")
-    streamed = itl is not None and any(item.value > 0 for item in itl.values())
+        if match is not None:
+            keys.setdefault(match["metric"], {})[match["stat"]] = key
+    itl = keys.get("itl", {}).values()
+    streamed = any(_non_negative(data[key], key) > 0 for key in itl)
     if not streamed:
         # Without inter-token samples a response arrived as one chunk: the
-        # run did not stream, or every output was one chunk long. TTFT is
-        # then the whole response time and SGLang writes zeros for ITL.
+        # run did not stream, or every output was one chunk long. SGLang
+        # writes zeros for ITL, and TTFT is the whole response time or, for
+        # most backends, slightly more, which makes TPOT slightly negative.
         for name in ("ttft", "tpot", "itl"):
-            stats.pop(name, None)
+            keys.pop(name, None)
+    stats = {
+        metric: {
+            stat: ImportedValue(_non_negative(data[key], key), key)
+            for stat, key in by_stat.items()
+        }
+        for metric, by_stat in keys.items()
+    }
     tpot = stats.get("tpot")
     if tpot is not None and all(item.value == 0 for item in tpot.values()):
         del stats["tpot"]  # Zeros: no request had more than one output token.

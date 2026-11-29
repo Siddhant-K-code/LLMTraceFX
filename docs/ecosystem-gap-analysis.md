@@ -305,7 +305,8 @@ and output text, and reading them the way `import aiperf --records` reads
 AIPerf's records is a follow-up. Endpoint URLs and API keys are never copied.
 
 `llmtracefx-optimizer import sglang-bench <file> [--benchmark INDEX]` reads one
-run from the JSONL file `python -m sglang.bench_serving` appends to, checked
+run from the JSONL file `python -m sglang.benchmark.serving` (formerly
+`sglang.bench_serving`) appends to, checked
 against SGLang `b6d4389` (v0.5.23). Each line is one run
 ([result](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1864-L1931), [append](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1954-L1975)), so a file with several
 lines is refused unless `--benchmark` picks one, and the refusal lists each
@@ -324,9 +325,11 @@ goodput SLO targets. bench_serving writes no failed count; with
 `derived`) come from its length, and without it both are unresolved and the
 gate refuses the run. Mean, median, std and p90 to p99 of e2e latency, TTFT,
 TPOT and ITL are copied ([`calculate_metrics`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1136-L1313)). When the
-run did not stream, SGLang sets TTFT to the whole latency and writes zeros
-for ITL and TPOT ([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L506-L516)), so when every ITL statistic
-is 0 the three are left out and the streaming mode is unresolved. Multi-turn
+run did not stream, SGLang writes zeros for ITL and TTFT is the whole
+latency ([chat](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L506-L516)) or, for the `sglang` and OpenAI completions
+backends, slightly more, because latency is read before the chunk is parsed
+([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L756-L787)). TPOT is then 0 or slightly negative, so when
+every ITL statistic is 0 the three are left out and the streaming mode is unresolved. Multi-turn
 runs record 0 input tokens ([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py#L1676)); the input total and
 input throughputs are then left out and the run is unresolved. Output tokens
 are the server's `completion_tokens`, or the requested length when the
