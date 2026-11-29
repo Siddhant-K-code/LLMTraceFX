@@ -540,7 +540,12 @@ with mean, min, nearest-rank p50 to p99 and max, labelled `derived` with
 `sample_provenance: measured_native`, because vLLM timed each value. Other
 spans are counted and ignored. A request whose value is missing, negative, not
 a number, or a 0 that vLLM also writes when it recorded nothing is left out of
-that metric, and `unresolved` says why. The span does not name the model, so
+that metric, and `unresolved` says why. A span with no output token, such as
+an engine abort or error, keeps only its `e2e_ms` and `queue_time_ms`, because
+vLLM then times its first token at the abort or error. With `n > 1` vLLM writes
+one span per sequence under the same `gen_ai.request.id`, so
+`completed_requests` counts sequences and the input token total is left
+unresolved. The span does not name the model, so
 `--model` is required, and it does not record the finish reason, so the failed
 count stays unresolved and `gate` does not use these files.
 

@@ -1720,8 +1720,9 @@ def test_vllm_otlp_maps_request_spans_as_measured_native():
     assert "finish reason" in imported.unresolved["failed_requests"]
     assert imported.run["ignored_spans"] == "2"
     assert imported.run["span_layout"].startswith("vllm-project/vllm@1ae1b64")
+    assert imported.totals["completed_requests"].unit == "requests"
+    assert "spans_sharing_a_request_id" not in imported.run
     assert imported.unmapped_keys == (
-        "gen_ai.request.id",
         "gen_ai.request.max_tokens",
         "gen_ai.request.top_p",
     )
@@ -1733,11 +1734,14 @@ def test_vllm_otlp_maps_request_spans_as_measured_native():
     assert ttft.stats["min"].value == 50.0
     assert ttft.stats["max"].value == 100.0
     assert ttft.stats["p50"].source_key == "gen_ai.latency.time_to_first_token"
-    assert "is 0 (no output token was recorded) (1)" in imported.unresolved["ttft_ms"]
+    assert "completion_tokens is 0; vLLM then times the first engine output" in (
+        imported.unresolved["ttft_ms"]
+    )
     assert imported.metrics["e2e_ms"].sample_count == 4
     assert "e2e_ms" not in imported.unresolved
     assert "time_in_queue is missing (1)" in imported.unresolved["queue_time_ms"]
-    # The 0 TTFT and the missing queue time each leave out a dependent value.
+    # The span with no output token and the missing queue time each leave out
+    # a dependent value.
     assert imported.metrics["prefill_time_ms"].stats["max"].value == 60.0
     assert imported.metrics["inference_time_ms"].sample_count == 2
     assert "decode is negative (1)" in imported.unresolved["decode_time_ms"]
@@ -1758,6 +1762,46 @@ def test_vllm_otlp_zero_queue_time_leaves_out_prefill_and_inference(tmp_path):
     assert set(imported.metrics) == {"ttft_ms", "e2e_ms", "decode_time_ms"}
     assert "no queue event was recorded" in imported.unresolved["queue_time_ms"]
     assert "needs the scheduled time" in imported.unresolved["prefill_time_ms"]
+
+
+def test_vllm_otlp_span_without_an_output_token_keeps_only_e2e_and_queue(tmp_path):
+    # An engine core abort or error with no token still sets first_token_ts,
+    # so vLLM writes a positive TTFT and a 0 decode time for it.
+    attributes = vllm_attributes(
+        **{
+            "gen_ai.usage.completion_tokens": {"intValue": "0"},
+            "gen_ai.latency.time_in_model_decode": {"doubleValue": 0.0},
+        }
+    )
+    imported = import_engine_otlp_file(
+        write(tmp_path, otlp_span(attributes)), VLLM_OTLP_TOOL, model="m"
+    )
+    assert set(imported.metrics) == {"e2e_ms", "queue_time_ms"}
+    for name in ("ttft_ms", "prefill_time_ms", "decode_time_ms", "inference_time_ms"):
+        assert "completion_tokens is 0" in imported.unresolved[name]
+    assert imported.totals["total_output_tokens"].value == 0
+
+
+def test_vllm_otlp_spans_sharing_a_request_id_count_sequences(tmp_path):
+    # With n > 1 vLLM writes one span per sequence, each with the full prompt.
+    lines = [
+        otlp_span(
+            vllm_attributes(**{"gen_ai.request.id": {"stringValue": request}}),
+            span_id=span_id,
+        )
+        for request, span_id in (("cmpl-a", "b1"), ("cmpl-a", "b2"), ("cmpl-b", "b3"))
+    ]
+    source = tmp_path / "traces.jsonl"
+    source.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    imported = import_engine_otlp_file(source, VLLM_OTLP_TOOL, model="m")
+    assert imported.totals["completed_requests"].value == 3
+    assert imported.totals["completed_requests"].unit == "sequences"
+    assert imported.run["spans_sharing_a_request_id"] == "2"
+    assert "total_input_tokens" not in imported.totals
+    assert "2 of 3 request spans share a gen_ai.request.id" in (
+        imported.unresolved["total_input_tokens"]
+    )
+    assert imported.totals["total_output_tokens"].value == 15
 
 
 def test_vllm_otlp_unusable_token_count_withholds_the_total(tmp_path):

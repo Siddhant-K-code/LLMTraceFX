@@ -74,6 +74,8 @@ class EngineLayout:
     """Why the layout cannot tell which requests failed."""
     model_unresolved: str
     """Why the layout does not name the model."""
+    request_id: str | None = None
+    """The attribute that names the client request, when the layout has one."""
 
 
 def looks_like_otlp_traces(text: str) -> bool:
@@ -289,9 +291,19 @@ def import_engine_otlp(
             "timing: " + "; ".join(f"{k}: {v}" for k, v in unresolved.items())
         )
 
+    ids = Counter(
+        attributes[layout.request_id]
+        for attributes in requests
+        if layout.request_id is not None
+        and isinstance(attributes.get(layout.request_id), str)
+    )
+    shared = sum(count for count in ids.values() if count > 1)
     totals = {
         "completed_requests": ImportedTotal(
-            total, "requests", f"{layout.span_name} spans", DERIVED
+            total,
+            "sequences" if shared else "requests",
+            f"{layout.span_name} spans",
+            DERIVED,
         )
     }
     unresolved["failed_requests"] = layout.failed_unresolved
@@ -301,7 +313,14 @@ def import_engine_otlp(
     ):
         counts = [_token_count(attributes, key) for attributes in requests]
         bad = Counter(count for count in counts if isinstance(count, str))
-        if bad:
+        if shared and name == "total_input_tokens":
+            unresolved[name] = (
+                f"{shared} of {total} request spans share a {layout.request_id} "
+                "with another span (n > 1 sampling, or a reused request id), so "
+                "summing would count their prompt more than once; no total is "
+                "written"
+            )
+        elif bad:
             unresolved[name] = _left_out(bad, total) + "; no total is written"
         else:
             totals[name] = ImportedTotal(
@@ -309,6 +328,8 @@ def import_engine_otlp(
             )
 
     mapped = {*layout.source_keys.values(), layout.input_tokens, layout.output_tokens}
+    if layout.request_id is not None:
+        mapped.add(layout.request_id)
     unmapped = sorted({key for attributes in requests for key in attributes} - mapped)
     return ImportedBenchmark(
         source=ImportedSource(tool=layout.tool, sha256=sha256, filename=filename),
@@ -321,6 +342,7 @@ def import_engine_otlp(
             "engine": layout.engine,
             "span_layout": layout.pin,
             "ignored_spans": str(ignored),
+            **({"spans_sharing_a_request_id": str(shared)} if shared else {}),
         },
         unmapped_keys=tuple(unmapped),
         importer_version=importer_version,
@@ -334,17 +356,29 @@ _VLLM_QUEUE = "gen_ai.latency.time_in_queue"
 _VLLM_PREFILL = "gen_ai.latency.time_in_model_prefill"
 _VLLM_DECODE = "gen_ai.latency.time_in_model_decode"
 _VLLM_INFERENCE = "gen_ai.latency.time_in_model_inference"
+_VLLM_COMPLETION = "gen_ai.usage.completion_tokens"
 
 
 def _vllm_timings(attributes: Mapping[str, Any]) -> dict[str, Timing]:
-    # stats.py defaults every timestamp and first_token_latency to 0.0. A 0
-    # time to first token means no token was recorded. A queue time that is
-    # 0 or negative means the QUEUED or SCHEDULED event was not recorded, and
-    # then prefill and inference time subtract a 0 scheduled_ts, so they are
-    # a raw monotonic timestamp rather than a duration.
+    # stats.py sets first_token_latency and first_token_ts from the first
+    # engine output, even one with no token (an engine core abort or error).
+    # So a span with no completion token has no first token time: its TTFT,
+    # prefill, decode and inference times end at that abort or error.
+    # stats.py defaults every timestamp to 0.0. A queue time that is 0 or
+    # negative means the QUEUED or SCHEDULED event was not recorded, and then
+    # prefill and inference time subtract a 0 scheduled_ts, so they are a raw
+    # monotonic timestamp rather than a duration.
+    tokens = _token_count(attributes, _VLLM_COMPLETION)
+    if tokens == 0:
+        tokens = f"{_VLLM_COMPLETION} is 0"
     ttft = seconds_as_ms(attributes, _VLLM_TTFT)
-    if ttft == 0.0:
-        ttft = f"{_VLLM_TTFT} is 0 (no output token was recorded)"
+    if isinstance(tokens, str):
+        ttft = (
+            f"{_VLLM_TTFT} has no output token to time ({tokens}; vLLM then "
+            "times the first engine output, such as an abort or error)"
+        )
+    elif ttft == 0.0:
+        ttft = f"{_VLLM_TTFT} is 0"
     queue = seconds_as_ms(attributes, _VLLM_QUEUE)
     if queue == 0.0:
         queue = f"{_VLLM_QUEUE} is 0 (vLLM writes 0 when no queue event was recorded)"
@@ -352,14 +386,10 @@ def _vllm_timings(attributes: Mapping[str, Any]) -> dict[str, Timing]:
     if e2e == 0.0:
         e2e = f"{_VLLM_E2E} is 0"
     no_first_token = (
-        f"needs the first token time, and {_VLLM_TTFT} is unresolved"
-        if isinstance(ttft, str)
-        else None
+        f"needs the first token time, and {ttft}" if isinstance(ttft, str) else None
     )
     no_schedule = (
-        f"needs the scheduled time, and {_VLLM_QUEUE} is unresolved"
-        if isinstance(queue, str)
-        else None
+        f"needs the scheduled time, and {queue}" if isinstance(queue, str) else None
     )
 
     def after(key: str, *needs: str | None) -> Timing:
@@ -396,7 +426,8 @@ VLLM_LAYOUT = EngineLayout(
         "seconds, converted to ms. vLLM timed them, so the per-request values "
         "are measured_native.",
         "vLLM writes one llm_request span per sequence the engine core "
-        "finished, so a request with n > 1 has one span per sequence. "
+        "finished, so a request with n > 1 has one span per sequence, all "
+        "with the same gen_ai.request.id. "
         "Requests the frontend aborted, for example on a client disconnect, "
         "get no span.",
         "LLMTraceFX computed these statistics; percentiles are nearest rank.",
@@ -424,12 +455,13 @@ VLLM_LAYOUT = EngineLayout(
         ),
     },
     input_tokens="gen_ai.usage.prompt_tokens",
-    output_tokens="gen_ai.usage.completion_tokens",
+    output_tokens=_VLLM_COMPLETION,
     failed_unresolved=(
         "vLLM's llm_request span does not record the finish reason, so "
         "requests the engine core aborted or failed are not told apart"
     ),
     model_unresolved="vLLM's llm_request span does not name the model",
+    request_id="gen_ai.request.id",
 )
 
 ENGINE_LAYOUTS: dict[str, EngineLayout] = {VLLM_OTLP_TOOL: VLLM_LAYOUT}

@@ -1149,10 +1149,17 @@ ignores and `--format burstgpt-sessions` groups by.
   [`tracing/otel.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/tracing/otel.py#L180-L210)).
   vLLM defaults every timestamp to 0
   ([`stats.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/v1/metrics/stats.py#L271-L280)),
-  so a 0 TTFT or queue time, and the prefill, decode and inference times
-  that subtract a missing timestamp, are left out and listed in
-  `unresolved` with a count per reason
+  so a 0 queue time, and the prefill and inference times that subtract a
+  missing timestamp, are left out and listed in `unresolved` with a count
+  per reason
   ([`stats.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/v1/metrics/stats.py#L596-L630)).
+  vLLM sets the first token time from the first engine output even when it
+  carries no token
+  ([`stats.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/v1/metrics/stats.py#L539-L579)),
+  so a span with 0 completion tokens (an engine abort or error) keeps only
+  its e2e and queue times. With `n > 1` each sequence gets its own span
+  under one `gen_ai.request.id`, so the import then counts sequences and
+  leaves the input token total unresolved.
   The span names no model and records no finish reason, so `--model` is
   required and the failed count stays unresolved, which keeps these files
   out of `gate`.
