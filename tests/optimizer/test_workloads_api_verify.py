@@ -60,6 +60,7 @@ from llmtracefx.optimizer.workloads.matrix import (
     generate_matrix,
     write_matrix,
 )
+from llmtracefx.optimizer.workloads.packs import WorkloadPack
 from llmtracefx.optimizer.workloads.schema import ContextTier
 from llmtracefx.optimizer.workloads.verify import (
     BACKEND_MLX,
@@ -2006,3 +2007,63 @@ def test_an_unsafe_sealed_artifact_is_rejected_not_raised(
         artifact_path.symlink_to(target)
 
     assert not run_artifacts_are_complete(run_dir, expected_run_id=run_dir.name)
+
+
+# --- Workload packs ------------------------------------------------------------
+
+
+def test_pack_workload_is_planned_and_graded_from_the_manifest_alone(tmp_path):
+    pack = WorkloadPack.from_dict(
+        {
+            "schema_version": "1",
+            "pack_id": "my-pack",
+            "pack_version": "1",
+            "workloads": [
+                {
+                    "workload_id": "sla-answer",
+                    "version": "1",
+                    "category": "prose_reasoning",
+                    "title": "SLA",
+                    "base_prompt": "When is it due? Answer HH:MM first.\n",
+                    "spec": {"expected_answer_pattern": r"^\s*10:20\b"},
+                }
+            ],
+        }
+    )
+    output_dir = tmp_path / "matrix"
+    write_matrix(
+        generate_matrix(
+            model_id="local/test-model",
+            model_family="qwen3_next",
+            output_dir=str(output_dir),
+            workload_pack=pack,
+            context_tiers=(ContextTier.TIER_2K,),
+            mtp_depths=(2,),
+        )
+    )
+    matrix_path = output_dir / "manifest.json"
+    manifest = MatrixManifest.read_json(matrix_path)
+    selection = RowSelection(decode_modes=frozenset({DECODE_MODE_AUTOREGRESSIVE}))
+    common: dict[str, Any] = {
+        "manifest_dir": output_dir,
+        "matrix_path": matrix_path,
+        "output_dir": tmp_path / "results",
+        "selection": selection,
+        "binding": make_binding(),
+        "environ": ENVIRON,
+    }
+
+    plans = plan_selected_api_rows(manifest, **common)
+    results = run_selected_api_rows(
+        manifest,
+        resume=True,
+        transport_factory=lambda: FakeTransport(
+            FakeResponse(answer_stream("10:20 Wednesday, after 1h40m on Tuesday."))
+        ),
+        **common,
+    )
+
+    assert [plan.blockers for plan in plans] == [()]
+    assert [r.verification.status for r in results] == [RowStatus.COMPLETED]
+    assert results[0].verification.outcome_success is True
+    assert results[0].entry.workload_version == pack.workloads[0].version

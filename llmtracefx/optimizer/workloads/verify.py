@@ -87,9 +87,9 @@ from ..collectors.mlx import (
     collect_mlx,
 )
 from ..schema import ExperimentRecord, OutcomeInfo, SchemaValidationError, utc_now_iso
-from .catalog import workload_by_id
 from .evaluators import evaluate_workload
 from .matrix import DECODE_MODE_NATIVE_MTP, MatrixEntry, MatrixManifest
+from .packs import WorkloadPack, resolve_workload, workload_origin, workload_source
 from .schema import WorkloadSchemaError
 
 VERIFICATION_SCHEMA_VERSION = "2"
@@ -168,7 +168,7 @@ def _optional_number(data: dict[str, Any], key: str) -> float | None:
         ) from exc
 
 
-class RowStatus(str, Enum):
+class RowStatus(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     """Explicit, machine-readable outcome for one selected matrix row."""
 
     COMPLETED = "completed"
@@ -561,6 +561,7 @@ def plan_row(
     manifest_dir: Path,
     output_dir: Path,
     binding: RunBinding | None,
+    workload_pack: WorkloadPack | None = None,
 ) -> RowPlan:
     """Describe what running ``entry`` would do, without loading a model."""
     prompt_path = _resolve_path(entry.prompt_path, base_dir=manifest_dir)
@@ -618,14 +619,18 @@ def plan_row(
             )
 
     try:
-        workload = workload_by_id(entry.workload_id)
+        workload = resolve_workload(entry.workload_id, workload_pack)
     except KeyError:
-        blockers.append(f"unknown workload_id in catalog: {entry.workload_id!r}")
+        blockers.append(
+            f"unknown workload_id in {workload_source(workload_pack)}: "
+            f"{entry.workload_id!r}"
+        )
     else:
         if workload.version != entry.workload_version:
             blockers.append(
                 f"workload '{entry.workload_id}' version drift: matrix "
-                f"pinned v{entry.workload_version}, catalog has "
+                f"pinned v{entry.workload_version}, "
+                f"{workload_origin(entry.workload_id, workload_pack)} has "
                 f"v{workload.version}"
             )
 
@@ -653,7 +658,11 @@ def plan_selected_rows(
     """Dry-run: describe every selected row without loading any model."""
     return tuple(
         plan_row(
-            entry, manifest_dir=manifest_dir, output_dir=output_dir, binding=binding
+            entry,
+            manifest_dir=manifest_dir,
+            output_dir=output_dir,
+            binding=binding,
+            workload_pack=manifest.workload_pack,
         )
         for entry in select_entries(manifest, selection)
     )
@@ -708,6 +717,7 @@ def execute_row(
     binding: RunBinding,
     resume: bool,
     runtime_factory: Callable[[], MLXRuntime],
+    workload_pack: WorkloadPack | None = None,
 ) -> RowResult:
     """Verify, (maybe) execute, and evaluate one selected matrix row.
 
@@ -826,21 +836,23 @@ def execute_row(
             verified_hash=verified_hash,
         )
 
-    # 3. Verify the workload catalog binding.
+    # 3. Verify the workload catalog (or embedded pack) binding.
     try:
-        workload = workload_by_id(entry.workload_id)
+        workload = resolve_workload(entry.workload_id, workload_pack)
     except KeyError:
         return _finish(
             RowStatus.FAILED,
-            f"unknown workload_id in catalog: {entry.workload_id!r}",
+            f"unknown workload_id in {workload_source(workload_pack)}: "
+            f"{entry.workload_id!r}",
             verified_hash=verified_hash,
         )
     if workload.version != entry.workload_version:
         return _finish(
             RowStatus.FAILED,
             f"workload '{entry.workload_id}' version drift: matrix pinned "
-            f"v{entry.workload_version}, catalog has v{workload.version}; "
-            "regenerate the matrix",
+            f"v{entry.workload_version}, "
+            f"{workload_origin(entry.workload_id, workload_pack)} has "
+            f"v{workload.version}; regenerate the matrix",
             verified_hash=verified_hash,
         )
 
@@ -1002,6 +1014,7 @@ def run_selected_rows(
             binding=binding,
             resume=resume,
             runtime_factory=runtime_factory,
+            workload_pack=manifest.workload_pack,
         )
         for entry in select_entries(manifest, selection)
     )

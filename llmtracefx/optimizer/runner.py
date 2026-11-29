@@ -25,6 +25,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from ..extras import extra_install_hint
 from .schema import utc_now_iso
 
 
@@ -32,7 +33,7 @@ class RunnerConfigError(ValueError):
     """Raised for invalid or unsupported runner configuration."""
 
 
-class RepetitionOutcome(str, Enum):
+class RepetitionOutcome(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     """What happened when a single repetition was executed."""
 
     COMPLETED = "completed"
@@ -155,8 +156,9 @@ class RunnerConfig:
                 import yaml  # type: ignore[import-untyped]
             except ImportError as exc:
                 raise RunnerConfigError(
-                    "YAML config requires PyYAML to be installed (`uv add pyyaml`); "
-                    "use a .json config instead if it is unavailable"
+                    "YAML config requires PyYAML from the optional 'yaml' extra. "
+                    f"Install it with {extra_install_hint('yaml')}, or use a "
+                    ".json config, which needs nothing"
                 ) from exc
             data = yaml.safe_load(text)
         elif suffix == ".json":

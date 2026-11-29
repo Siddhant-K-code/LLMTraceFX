@@ -21,6 +21,7 @@ from llmtracefx.optimizer.workloads.matrix import (
     generate_matrix,
     write_matrix,
 )
+from llmtracefx.optimizer.workloads.packs import WorkloadPack
 from llmtracefx.optimizer.workloads.schema import ContextTier
 from llmtracefx.optimizer.workloads.verify import (
     RowSelection,
@@ -1079,3 +1080,98 @@ def test_run_selected_rows_end_to_end_over_full_matrix(tmp_path):
         assert (
             results_dir / "runs" / result.entry.run_id / "verification.json"
         ).exists()
+
+
+# --- Workload packs ------------------------------------------------------------
+
+
+def ticket_pack(required_field: str = "ticket_id") -> WorkloadPack:
+    return WorkloadPack.from_dict(
+        {
+            "schema_version": "1",
+            "pack_id": "my-pack",
+            "pack_version": "1",
+            "workloads": [
+                {
+                    "workload_id": "ticket-json",
+                    "version": "1",
+                    "category": "structured_json",
+                    "title": "Ticket fields",
+                    "base_prompt": f"Return JSON with {required_field} (string).\n",
+                    "spec": {
+                        "required_fields": [required_field],
+                        "field_types": {required_field: "str"},
+                    },
+                }
+            ],
+        }
+    )
+
+
+def build_pack_manifest(tmp_path: Path) -> tuple[MatrixManifest, Path]:
+    output_dir = tmp_path / "matrix"
+    write_matrix(
+        generate_matrix(
+            model_id="local/test-model",
+            model_family="qwen3_next",
+            output_dir=str(output_dir),
+            workload_pack=ticket_pack(),
+            context_tiers=(ContextTier.TIER_2K,),
+            mtp_depths=(2,),
+        )
+    )
+    return MatrixManifest.read_json(output_dir / "manifest.json"), output_dir
+
+
+def test_pack_workload_is_graded_from_the_manifest_alone(tmp_path):
+    manifest, output_dir = build_pack_manifest(tmp_path)
+    selection = RowSelection(decode_modes=frozenset({DECODE_MODE_AUTOREGRESSIVE}))
+
+    results = run_selected_rows(
+        manifest,
+        manifest_dir=output_dir,
+        output_dir=tmp_path / "results",
+        selection=selection,
+        binding=RunBinding(target_model_path=make_target_model(tmp_path)),
+        resume=True,
+        runtime_factory=lambda: FakeMLXRuntime('{"ticket_id": "T-1"}'),
+    )
+
+    assert [r.verification.status for r in results] == [RowStatus.COMPLETED]
+    assert results[0].final_record is not None
+    assert results[0].final_record.outcome.success is True
+
+
+def test_pack_edited_after_generation_fails_as_version_drift(tmp_path):
+    manifest, output_dir = build_pack_manifest(tmp_path)
+    entry = next(
+        e for e in manifest.entries if e.decode_mode == DECODE_MODE_AUTOREGRESSIVE
+    )
+    edited = ticket_pack(required_field="id")
+    binding = RunBinding(target_model_path=make_target_model(tmp_path))
+
+    def _factory_that_must_not_be_called():
+        raise AssertionError("a drifted row must never load a model")
+
+    plan = plan_row(
+        entry,
+        manifest_dir=output_dir,
+        output_dir=tmp_path / "results",
+        binding=binding,
+        workload_pack=edited,
+    )
+    result = execute_row(
+        entry,
+        manifest_dir=output_dir,
+        output_dir=tmp_path / "results",
+        model_id=manifest.model_id,
+        binding=binding,
+        resume=True,
+        runtime_factory=_factory_that_must_not_be_called,
+        workload_pack=edited,
+    )
+
+    assert not plan.ready
+    assert any("workload pack 'my-pack' has v1+" in b for b in plan.blockers)
+    assert result.verification.status == RowStatus.FAILED
+    assert "version drift" in (result.verification.reason or "")

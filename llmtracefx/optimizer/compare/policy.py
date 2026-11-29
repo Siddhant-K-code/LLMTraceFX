@@ -23,6 +23,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from ...extras import extra_install_hint
 from ..schema import MetricProvenance
 from ..tune.policy import (
     ALLOWED_REQUIRED_STATUSES,
@@ -37,7 +38,7 @@ class ComparePolicyError(ValueError):
     """Raised when a comparison policy is invalid or malformed."""
 
 
-class CompareObjective(str, Enum):
+class CompareObjective(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     """The single ranking objective for one comparison run."""
 
     MIN_MEAN_TOTAL_LATENCY_MS = "min_mean_total_latency_ms"
@@ -505,9 +506,9 @@ class ComparePolicy:
                 import yaml  # type: ignore[import-untyped]
             except ImportError as exc:
                 raise ComparePolicyError(
-                    "YAML compare policy requires PyYAML to be installed "
-                    "(`uv add pyyaml`); use a .json policy instead if it is "
-                    "unavailable"
+                    "YAML compare policy requires PyYAML from the optional 'yaml' "
+                    f"extra. Install it with {extra_install_hint('yaml')}, or use "
+                    "a .json policy, which needs nothing"
                 ) from exc
             try:
                 data = yaml.safe_load(text)

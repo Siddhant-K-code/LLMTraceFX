@@ -13,7 +13,7 @@ install:  ## Install package with uv
 	uv sync
 
 install-dev:  ## Install package with development dependencies
-	uv sync --extra dev --extra test --extra docs
+	uv sync --extra dev --extra test --extra docs --extra legacy
 
 sync:  ## Sync dependencies
 	uv sync
@@ -56,16 +56,16 @@ format-check:  ## Check formatting (repository wide, matching the CI ratchet sco
 
 # Running
 run-sample:  ## Run the legacy analyzer on a sample trace
-	uv run llmtracefx --trace sample
+	uv run --extra legacy llmtracefx --trace sample
 
 run-server:  ## Run the legacy analyzer API
-	uv run llmtracefx-serve
+	uv run --extra legacy llmtracefx-serve
 
 run-dashboard:  ## Run the legacy Streamlit dashboard
-	uv run streamlit run llmtracefx/realtime_dashboard.py --server.port=8501 --server.address=0.0.0.0
+	uv run --extra legacy streamlit run llmtracefx/realtime_dashboard.py --server.port=8501 --server.address=0.0.0.0
 
 create-sample:  ## Create sample trace file
-	uv run llmtracefx --create-sample
+	uv run --extra legacy llmtracefx --create-sample
 
 generate-traces:  ## Generate various example trace files
 	uv run python generate_trace.py --profile optimized --tokens "Fast" "optimized" "inference" --output llmtracefx/test_traces/fast_trace.json
@@ -315,7 +315,7 @@ run-hooks:  ## Run pre-commit hooks
 
 # All-in-one commands
 setup:  ## Setup development environment
-	uv sync --extra dev --extra test
+	uv sync --extra dev --extra test --extra legacy
 	make install-hooks
 	make create-sample
 
