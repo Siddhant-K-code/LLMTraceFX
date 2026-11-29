@@ -718,6 +718,18 @@ def read_frames_file(path: Path) -> list[tuple[str, list[bytes]]]:
 
 
 SocketFactory = Callable[[str], Any]
+# libzmq ZMQ_IPV6. Enabled only for bracketed IPv6 hosts, because with it on a
+# name such as localhost resolves to ::1 and misses vLLM's IPv4-only publisher.
+ZMQ_IPV6 = 42
+
+
+def _attach(sock: Any, endpoint: str, *, bind: bool) -> None:
+    if endpoint.startswith("tcp://["):
+        sock.setsockopt(ZMQ_IPV6, 1)
+    if bind:
+        sock.bind(endpoint)
+    else:
+        sock.connect(endpoint)
 
 
 def validate_endpoint(endpoint: str, *, bind: bool) -> str:
@@ -751,10 +763,7 @@ class ZmqSocketFactory:
         self._context = zmq.Context()
 
     def __call__(self, kind: str) -> Any:
-        sock = self._context.socket(getattr(self._zmq, kind))
-        # Dual stack, so bracketed IPv6 hosts such as tcp://[::1]:5557 work.
-        sock.setsockopt(self._zmq.IPV6, 1)
-        return sock
+        return self._context.socket(getattr(self._zmq, kind))
 
     def close(self) -> None:
         self._context.term()
@@ -795,7 +804,7 @@ class KVEventSubscriber:
     def _replay(self, factory: SocketFactory, start: int) -> None:
         if self._dealer is None:
             self._dealer = factory("DEALER")
-            self._dealer.connect(self.replay_endpoint)
+            _attach(self._dealer, self.replay_endpoint, bind=False)
         self.capture.replay_requests += 1
         self._dealer.send_multipart([b"", start.to_bytes(8, "big")])
         deadline = self.clock() + self.replay_timeout_s
@@ -835,10 +844,7 @@ class KVEventSubscriber:
         sub = factory("SUB")
         try:
             sub.subscribe(self.capture.topic_bytes)
-            if self.bind:
-                sub.bind(self.endpoint)
-            else:
-                sub.connect(self.endpoint)
+            _attach(sub, self.endpoint, bind=self.bind)
             if replay_from is not None:
                 self._replay(factory, replay_from)
             deadline = self.clock() + duration_s

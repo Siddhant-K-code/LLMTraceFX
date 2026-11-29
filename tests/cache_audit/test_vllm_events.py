@@ -23,6 +23,7 @@ from llmtracefx.cache_audit.vllm_events import (
     EVENTS_FILE,
     FRAMES_FILE,
     SUMMARY_FILE,
+    ZMQ_IPV6,
     KVEventCapture,
     KVEventSubscriber,
     MsgpackDecodeError,
@@ -326,6 +327,9 @@ class _FakeSocket:
     def connect(self, endpoint: str) -> None:
         self.calls.append(("connect", endpoint))
 
+    def setsockopt(self, option: int, value: int) -> None:
+        self.calls.append(("setsockopt", (option, value)))
+
     def bind(self, endpoint: str) -> None:
         self.calls.append(("bind", endpoint))
 
@@ -398,14 +402,18 @@ def test_subscriber_replay_from_timeout_and_bind() -> None:
     capture = KVEventCapture(expected_first_sequence=2)
     KVEventSubscriber(
         endpoint="tcp://*:5557",
-        replay_endpoint="tcp://127.0.0.1:5558",
+        replay_endpoint="tcp://[::1]:5558",
         bind=True,
         capture=capture,
         socket_factory=_factory(clock, sockets),
         replay_timeout_s=0.5,
         clock=clock,
     ).run(duration_s=2.0, max_batches=1, replay_from=2)
-    assert ("bind", "tcp://*:5557") in sockets["SUB"].calls
+    assert sockets["SUB"].calls[1] == ("bind", "tcp://*:5557")
+    assert sockets["DEALER"].calls[:2] == [
+        ("setsockopt", (ZMQ_IPV6, 1)),
+        ("connect", "tcp://[::1]:5558"),
+    ]
     counts = capture.summary()
     assert counts["replay_requests"] == 1 and counts["replay_timeouts"] == 1
     assert counts["sequence_gaps"] == [[2, 3]]
@@ -440,7 +448,9 @@ def test_real_zmq_loopback_round_trip(tmp_path: Path) -> None:
     zmq = pytest.importorskip("zmq")
     context = zmq.Context()
     publisher = context.socket(zmq.PUB)
-    port = publisher.bind_to_random_port("tcp://127.0.0.1")
+    # IPv4 only wildcard bind, like vLLM's default tcp://*:5557.
+    port = publisher.bind_to_random_port("tcp://*")
+    assert zmq.IPV6 == ZMQ_IPV6
     try:
         import threading
         import time
@@ -453,7 +463,7 @@ def test_real_zmq_loopback_round_trip(tmp_path: Path) -> None:
         thread = threading.Thread(target=publish)
         thread.start()
         capture = KVEventCapture(topic="kv")
-        KVEventSubscriber(endpoint=f"tcp://127.0.0.1:{port}", capture=capture).run(
+        KVEventSubscriber(endpoint=f"tcp://localhost:{port}", capture=capture).run(
             duration_s=5.0, max_batches=3
         )
         thread.join()
