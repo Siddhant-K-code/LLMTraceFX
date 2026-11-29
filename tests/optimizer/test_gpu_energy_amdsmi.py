@@ -22,6 +22,7 @@ from _fake_nvml import FakeClock, FakeLauncher, FakeProcessTable
 from test_schema import make_record
 
 from llmtracefx.optimizer import cli as optimizer_cli
+from llmtracefx.optimizer.gpu_energy import amd_smi
 from llmtracefx.optimizer.gpu_energy import cli as gpu_cli
 from llmtracefx.optimizer.gpu_energy.amd_capability import probe_amdsmi_capability
 from llmtracefx.optimizer.gpu_energy.amd_evidence import build_amdsmi_evidence
@@ -364,6 +365,19 @@ def test_missing_rocm_library_is_typed_and_keeps_stdout_clean(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "libamd_smi.so" in captured.err
+
+
+def test_a_rocm_library_older_than_the_package_is_library_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def import_module(_name: str) -> Any:
+        raise AttributeError("libamd_smi.so: undefined symbol: amdsmi_init")
+
+    monkeypatch.setattr(amd_smi.importlib, "import_module", import_module)
+
+    with pytest.raises(NvmlUnavailable) as excinfo:
+        load_amdsmi_backend()
+    assert excinfo.value.state == "library_unavailable"
 
 
 # The CLI.

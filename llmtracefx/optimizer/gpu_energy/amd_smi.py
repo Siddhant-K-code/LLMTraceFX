@@ -242,7 +242,9 @@ class AmdsmiModuleBackend:
 def load_amdsmi_backend() -> AmdsmiBackend:
     """Return the real backend. Raises :class:`NvmlUnavailable` without it."""
     # Without libamd_smi.so the binding prints the loader error to stdout
-    # and raises KeyError, so stdout is kept clean for JSON reports.
+    # and raises KeyError, so stdout is kept clean for JSON reports. A
+    # library older than the package lacks symbols, which ctypes reports
+    # as AttributeError.
     try:
         with contextlib.redirect_stdout(sys.stderr):
             module = importlib.import_module("amdsmi")
@@ -250,7 +252,7 @@ def load_amdsmi_backend() -> AmdsmiBackend:
         raise NvmlUnavailable(
             EXTRA_MISSING, f"the amdsmi module is not installed. {_INSTALL_HINT}"
         ) from exc
-    except (KeyError, OSError) as exc:
+    except (AttributeError, KeyError, OSError) as exc:
         raise NvmlUnavailable(
             LIBRARY_UNAVAILABLE,
             "the amdsmi module could not load libamd_smi.so, so ROCm is not "
