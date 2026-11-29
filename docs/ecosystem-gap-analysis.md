@@ -1311,6 +1311,7 @@ say so? AIPerf's roadmap
 adds accuracy, power and trace replay, so "performance plus correctness" will
 not stay unique. Provenance labels, refusal semantics and evidence that can be
 checked later are harder to copy, and the items below lean on them.
+Progress is tracked in [#231](https://github.com/Siddhant-K-code/LLMTraceFX/issues/231).
 
 ### Diagnosis
 
@@ -1341,38 +1342,41 @@ Three structural problems held adoption back:
 | --- | --- | --- | --- |
 | N1 | Slim install: the base package has no dependencies; the legacy scripts need the `legacy` extra and exit 2 with an install hint without it | S | **Built** |
 | N2 | Workload packs: `workloads generate-matrix --workload-pack` with content-bound versions, embedded in the manifest | M | **Built** for `structured_json` and `prose_reasoning`. More graders are follow-ups |
-| N3 | A Quickstart that runs against a local Ollama, llama.cpp or mlx-lm server and ends in a real verdict | S | Planned |
-| N4 | A docs site with a generated CLI reference, so the README can be short | S to M | Planned |
-| N5 | Batched releases on a weekly or milestone cadence | S | Planned |
+| N3 | A Quickstart that runs against a local Ollama, llama.cpp or mlx-lm server and ends in a real verdict | S | Planned, [#218](https://github.com/Siddhant-K-code/LLMTraceFX/issues/218) |
+| N4 | A docs site with a generated CLI reference, so the README can be short | S to M | Planned, [#219](https://github.com/Siddhant-K-code/LLMTraceFX/issues/219) |
+| N5 | Batched releases on a weekly or milestone cadence | S | Planned, [#216](https://github.com/Siddhant-K-code/LLMTraceFX/issues/216) |
 
 Workload pack grader follow-ups: a needle-at-depth check, a JSON Schema
 subset that returns `unsupported` beyond the subset, and a tool-call name and
-argument check. Each must only read the answer; graders that run code stay
-out of packs.
+argument check ([#217](https://github.com/Siddhant-K-code/LLMTraceFX/issues/217), the cheapest part of follow-up 19). Each must
+only read the answer; graders that run code stay out of packs.
 
 ### Next: the auditing features
 
-| # | Item | Size | Notes |
-| --- | --- | --- | --- |
-| X1 | `verify-provider` for OpenAI-compatible APIs | M to L | Tool-call trigger rate, schema validity, finish reason mix, truncation and 400 rate, and provider token counts reconciled against the local tokenizer and chat template. Pins sampling and records `system_fingerprint`, route and region. A salted private workload partition with a published commitment makes proxying the check harder. Verdicts are `equivalent_within_margin`, `degraded`, `inconclusive` (with the sample size needed) and `unsupported`. Budget guard and resume. It detects change; it never claims to prove which model served a request |
-| X2 | Paired A/B verdicts in `compare`, with a config-confound pre-check (chunked prefill, prefix caching, block size, KV dtype) | M | Speculative decoding on and off, quantization (top-1 agreement, first divergence, KL divergence when logprobs exist) and KV offload |
-| X3 | Silent-behavior auditor for Ollama, LM Studio and mlx-lm | M | Cached token counts, TTFT ratio and a context-length needle. Finding type: feature claimed, effect not observed |
-| X4 | Stream-conformance fixture corpus applied to the importers | S to M | A tripped rule makes the imported run `inconclusive` |
-| X5 | `--session-header` and `--cache-salt`, a per-turn cached-token curve and a prefix-stability lint | S | Multi-turn agent traffic |
+| # | Item | Size | Notes | Issue |
+| --- | --- | --- | --- | --- |
+| X1 | `verify-provider` for OpenAI-compatible APIs | M to L | Tool-call trigger rate, schema validity, finish reason mix, truncation and 400 rate, and provider token counts reconciled against the local tokenizer and chat template. Pins sampling and records `system_fingerprint`, route and region. A salted private workload partition with a published commitment makes proxying the check harder. Verdicts are `equivalent_within_margin`, `degraded`, `inconclusive` (with the sample size needed) and `unsupported`. Budget guard and resume. Token reconciliation is follow-up 16. It detects change; it never claims to prove which model served a request | [#220](https://github.com/Siddhant-K-code/LLMTraceFX/issues/220) |
+| X2 | Paired A/B verdicts in `compare`, with a config-confound pre-check (chunked prefill, prefix caching, block size, KV dtype) | M | Speculative decoding on and off, quantization (top-1 agreement, first divergence, KL divergence when logprobs exist) and KV offload. Config alone moved median TTFT up to 64x between vLLM and SGLang in [arXiv:2611.05991](https://arxiv.org/abs/2611.05991) | [#224](https://github.com/Siddhant-K-code/LLMTraceFX/issues/224) |
+| X3 | Silent-behavior auditor for Ollama, LM Studio and mlx-lm | M | Cached token counts, TTFT ratio and a context-length needle. Finding type: feature claimed, effect not observed | [#222](https://github.com/Siddhant-K-code/LLMTraceFX/issues/222) |
+| X4 | Stream-conformance fixture corpus applied to the importers | S to M | A tripped rule makes the imported run `inconclusive` | [#221](https://github.com/Siddhant-K-code/LLMTraceFX/issues/221) |
+| X5 | `--session-header` and `--cache-salt`, a per-turn cached-token curve and a prefix-stability lint | S | Multi-turn agent traffic | [#223](https://github.com/Siddhant-K-code/LLMTraceFX/issues/223) |
 
 ### Later
 
-| # | Item | Size |
-| --- | --- | --- |
-| L1 | Apple `powermetrics` prefill and decode energy, thermal state per run (`inconclusive` when it changes), and mlx-lm server support | S to M |
-| L2 | Hash-bound result bundle export from `import vllm-bench` and `import aiperf`, for the BYOG RFC | M |
-| L3 | Ollama Prometheus or OTLP exporter sidecar | S |
-| L4 | Scheduled drift runner on top of X1, with change-point detection and multiple-comparison correction | M |
-| L5 | Importers for the vendor verifier outputs above, labelled imported | S each |
+| # | Item | Size | Issue |
+| --- | --- | --- | --- |
+| L1 | Apple `powermetrics` prefill and decode energy, thermal state per run (`inconclusive` when it changes), and mlx-lm server support | S to M | [#228](https://github.com/Siddhant-K-code/LLMTraceFX/issues/228) |
+| L2 | Hash-bound result bundle export from `import vllm-bench` and `import aiperf`, for the BYOG RFC | M | [#225](https://github.com/Siddhant-K-code/LLMTraceFX/issues/225) |
+| L3 | Ollama Prometheus or OTLP exporter sidecar | S | [#227](https://github.com/Siddhant-K-code/LLMTraceFX/issues/227) |
+| L4 | Scheduled drift runner on top of X1, with change-point detection and multiple-comparison correction | M | [#226](https://github.com/Siddhant-K-code/LLMTraceFX/issues/226) |
+| L5 | Importers for the vendor verifier outputs above, labelled imported | S each | [#230](https://github.com/Siddhant-K-code/LLMTraceFX/issues/230) |
 
 ### Consolidation
 
-- Let `tune`, `compare` and `gate` accept sweep artifacts.
+Tracked in [#229](https://github.com/Siddhant-K-code/LLMTraceFX/issues/229).
+
+- Decide per command whether `tune`, `compare` and `gate` can accept sweep
+  artifacts. `compare` and `gate` refuse them today.
 - One `artifacts inspect` and `artifacts validate` command across the schemas.
 - Consistent flags (`--output-dir` against `--output`, `--run-id` against
   `--model-id`).
