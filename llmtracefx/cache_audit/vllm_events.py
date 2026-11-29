@@ -802,6 +802,8 @@ class KVEventSubscriber:
         self._dealer: Any = None
 
     def _replay(self, factory: SocketFactory, start: int) -> None:
+        if self.replay_endpoint is None:
+            raise ValueError("replay needs a replay endpoint")
         if self._dealer is None:
             self._dealer = factory("DEALER")
             _attach(self._dealer, self.replay_endpoint, bind=False)
