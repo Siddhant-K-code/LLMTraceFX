@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from llmtracefx.optimizer.load.sweep import (
     run_points,
     sweep_summary,
 )
+from llmtracefx.optimizer.load.token_accounting import SweepPricing
 
 
 def _sender(fail: set[int] | None = None, raise_on: set[int] | None = None) -> Any:
@@ -224,9 +226,36 @@ def test_warmup_requests_are_sent_but_left_out_of_summaries(tmp_path: Path) -> N
     assert [row["warmup"] for row in point["requests"]] == [True, True, False, False]
 
 
+def test_warmup_requests_are_left_out_of_reconciliation_and_cost(
+    tmp_path: Path,
+) -> None:
+    inner = _sender()
+
+    def send(spec: ApiRequestSpec, context: DispatchContext) -> RequestRow:
+        row = inner(spec, context)
+        return replace(row, client_output_tokens=10 + context.index)
+
+    run = _run(
+        tmp_path,
+        send,
+        points=build_points(concurrency=[1]),
+        warmup_requests=2,
+        pricing=SweepPricing(manifest_sha256="a" * 64, entry=None),
+    )
+    (point,) = run_points(run)
+    assert point["warmup"]["excluded_from"][-2:] == ["token_reconciliation", "cost"]
+    output = point["token_reconciliation"]["output"]
+    assert output["requests"] == 2
+    assert output["server_minus_client_total"] == -5
+    assert point["cost"]["status"] == "unresolved"
+    assert point["cost"]["requests_costed"] == 2
+
+
 def test_points_without_warmup_keep_their_shape(tmp_path: Path) -> None:
     (point,) = run_points(
         _run(tmp_path, _sender(), points=build_points(concurrency=[1]))
     )
     assert "warmup" not in point
+    assert "token_reconciliation" not in point
+    assert "cost" not in point
     assert "warmup" not in point["requests"][0]

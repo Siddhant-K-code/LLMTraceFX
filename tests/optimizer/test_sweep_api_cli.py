@@ -11,14 +11,17 @@ from typing import Any
 
 import pytest
 from _load_fakes import API_KEY, API_KEY_ENV, FakeOpenAIServer, fake_openai_server
+from _tokenizer_fakes import ByteLevel, fake_tokenizer
 
 from llmtracefx.optimizer import cli
 from llmtracefx.optimizer.compare.evidence import (
     CompareEvidenceError,
     load_comparison_evidence,
 )
+from llmtracefx.optimizer.compare.pricing import PRICING_MANIFEST_SCHEMA_VERSION
 from llmtracefx.optimizer.load.artifact import SWEEP_KIND, SWEEP_PLAN_KIND
 from llmtracefx.optimizer.load.cli import is_loopback_endpoint
+from llmtracefx.optimizer.replay import tokenizer as replay_tokenizer
 
 VLLM_METRICS = (
     "# TYPE vllm:request_success_total counter\n"
@@ -154,6 +157,144 @@ def test_warmup_requests_are_sent_and_excluded(
     (point,) = sweep["points"]
     assert point["counts"]["succeeded"] == 4
     assert point["latency"]["e2e_ms"]["count"] == 1
+
+
+def test_client_tokens_are_reconciled_and_cost_per_token_estimated(
+    tmp_path: Path, server: FakeOpenAIServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        replay_tokenizer,
+        "load_tokenizer",
+        lambda spec, revision=None: fake_tokenizer(ByteLevel(), name=spec),
+    )
+    manifest = tmp_path / "rates.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": PRICING_MANIFEST_SCHEMA_VERSION,
+                "currency": "USD",
+                "entries": [
+                    {
+                        "entry_id": "example",
+                        "provider": "openai-compatible",
+                        "model_id": "fake-model",
+                        "currency": "USD",
+                        "effective_at": "2026-01-01",
+                        "source": "illustrative example",
+                        "rates_are_illustrative": True,
+                        "input_per_million": 1.0,
+                        "cached_input_per_million": 0.5,
+                        "output_per_million": 3.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, out, err = run_main(
+        sweep_argv(
+            tmp_path,
+            server,
+            "--concurrency",
+            "1",
+            "--requests-per-point",
+            "2",
+            "--stream-include-usage",
+            "--client-tokenizer",
+            "org/model",
+            "--pricing",
+            str(manifest),
+        )
+    )
+    assert code == 0, err
+    assert "output tokens differ on 0/2 counted by both" in out
+    assert "est. 6 USD per 1M output tokens" in out
+    sweep = read_sweep(tmp_path)
+    assert "--client-tokenizer" in sweep["request_plan"]["command"]
+    assert sweep["workload"]["client_tokenizer"]["name"] == "org/model"
+    assert sweep["field_provenance"]["client_output_tokens"] == "tokenizer_exact"
+    assert (
+        sweep["pricing"]["manifest_sha256"]
+        == hashlib.sha256(manifest.read_bytes()).hexdigest()
+    )
+    assert sweep["pricing"]["entry"]["entry_id"] == "example"
+    (point,) = sweep["points"]
+    row = point["requests"][0]
+    assert (row["client_prompt_tokens"], row["prompt_tokens"]) == (1, 11)
+    assert (row["client_output_tokens"], row["output_tokens"]) == (3, 3)
+    prompt = point["token_reconciliation"]["prompt"]
+    assert prompt["server_minus_client_total"] == 20
+    cost = point["cost"]
+    assert cost["status"] == "resolved"
+    # Per request: 7 uncached input at 1/M, 4 cached at 0.5/M, 3 output at 3/M.
+    assert cost["total"] == pytest.approx(36e-6)
+    assert cost["per_million_output_tokens"] == pytest.approx(6.0)
+
+
+def test_cost_without_usage_is_unresolved_not_zero(
+    tmp_path: Path, server: FakeOpenAIServer
+) -> None:
+    manifest = tmp_path / "rates.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": PRICING_MANIFEST_SCHEMA_VERSION,
+                "currency": "USD",
+                "entries": [
+                    {
+                        "entry_id": "other",
+                        "provider": "openai-compatible",
+                        "model_id": "other-model",
+                        "currency": "USD",
+                        "effective_at": "2026-01-01",
+                        "source": "illustrative example",
+                        "rates_are_illustrative": True,
+                        "output_per_million": 3.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, out, err = run_main(
+        sweep_argv(
+            tmp_path,
+            server,
+            "--concurrency",
+            "1",
+            "--requests-per-point",
+            "1",
+            "--pricing",
+            str(manifest),
+        )
+    )
+    assert code == 0, err
+    assert "cost unresolved" in out
+    sweep = read_sweep(tmp_path)
+    assert sweep["pricing"]["entry"] is None
+    (point,) = sweep["points"]
+    assert point["cost"]["status"] == "unresolved"
+    assert "token_reconciliation" not in point
+
+
+def test_client_tokenizer_revision_needs_a_tokenizer(
+    tmp_path: Path, server: FakeOpenAIServer
+) -> None:
+    code, _out, err = run_main(
+        sweep_argv(
+            tmp_path,
+            server,
+            "--concurrency",
+            "1",
+            "--requests-per-point",
+            "1",
+            "--client-tokenizer-revision",
+            "main",
+        )
+    )
+    assert code == 1
+    assert "--client-tokenizer-revision needs --client-tokenizer" in err
+    assert server.bodies == []
 
 
 def test_constant_rate_sweep_records_target_and_achieved_rate(

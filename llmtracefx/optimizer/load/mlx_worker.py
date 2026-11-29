@@ -37,6 +37,7 @@ from ..collectors.mlx import MLXRuntime
 from ..collectors.openai_api import FAILURE_TIMEOUT
 from ..schema import MetricProvenance
 from .api_worker import (
+    CLIENT_FIELDS,
     ROW_FIELD_PROVENANCE,
     SERVER_REPORTED_ROW_FIELDS,
     ApiRequestSpec,
@@ -71,7 +72,9 @@ MLX_FIELD_PROVENANCE: dict[str, str] = {
     **{
         k: v
         for k, v in ROW_FIELD_PROVENANCE.items()
-        if k != "cached_prompt_tokens" and k not in SERVER_REPORTED_ROW_FIELDS
+        if k != "cached_prompt_tokens"
+        and k not in SERVER_REPORTED_ROW_FIELDS
+        and k not in CLIENT_FIELDS
     },
     "output_tokens": MetricProvenance.MEASURED_NATIVE.value,
     "prompt_tokens": MetricProvenance.MEASURED_NATIVE.value,

@@ -32,6 +32,7 @@ from ..collectors.openai_api import (
     redact_text_for_dry_run,
 )
 from ..collectors.server_reported import SGLANG_DETAILS_REQUEST_FIELDS
+from ..compare.pricing import PricingManifest
 from ..schema import utc_now_iso
 from ..server_metrics import (
     RUNTIME_CHOICES,
@@ -40,6 +41,7 @@ from ..server_metrics import (
     validate_metrics_url,
 )
 from .api_worker import (
+    CLIENT_TOKENIZER_FIELD_PROVENANCE,
     ROW_FIELD_PROVENANCE,
     ApiRequestSpec,
     RequestRow,
@@ -67,11 +69,13 @@ from .sweep import (
     SweepPoint,
     SweepRun,
     build_points,
+    file_sha256,
     point_specs,
     run_points,
     sweep_document,
     sweep_plan_document,
 )
+from .token_accounting import SweepPricing, resolve_pricing
 
 _LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain"})
 
@@ -367,10 +371,54 @@ def add_sweep_api_parser(subparsers: Any) -> argparse.ArgumentParser:
     add_api_client_arguments(parser)
     add_load_arguments(parser)
     add_server_metrics_arguments(parser)
+    add_token_accounting_arguments(parser)
     add_remote_load_argument(parser)
     add_dry_run_argument(parser)
     parser.set_defaults(func=cmd_sweep_api)
     return parser
+
+
+def add_token_accounting_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--client-tokenizer",
+        default=None,
+        help=(
+            "Also count each request's prompt and answer text with this "
+            "tokenizer (a Hugging Face repo id, a tokenizer.json file, or a "
+            "directory holding one) and reconcile the counts with the "
+            "provider's usage per point. Counts text only, not the chat "
+            "template. Needs the optional tokenizer extra."
+        ),
+    )
+    parser.add_argument(
+        "--client-tokenizer-revision",
+        default=None,
+        help="Branch, tag or commit for a --client-tokenizer repo id",
+    )
+    parser.add_argument(
+        "--pricing",
+        default=None,
+        help=(
+            "Pricing manifest (.json or .yaml) used to estimate each point's "
+            "cost and cost per token from provider-reported usage. A point "
+            "is marked unresolved, never zero, when the manifest has no "
+            "entry for this provider and model or usage is missing."
+        ),
+    )
+
+
+def pricing_from_args(args: argparse.Namespace) -> SweepPricing | None:
+    if args.pricing is None:
+        return None
+    path = Path(args.pricing)
+    manifest = PricingManifest.from_file(path)
+    return resolve_pricing(
+        manifest,
+        file_sha256(path),
+        provider=args.provider,
+        model_id=args.model_id,
+        model_revision=args.model_revision,
+    )
 
 
 def _sweep_argv(args: argparse.Namespace) -> tuple[str, ...]:
@@ -423,6 +471,9 @@ def _sweep_argv(args: argparse.Namespace) -> tuple[str, ...]:
             "--server-metrics-settle-timeout",
             args.server_metrics_settle_timeout if args.server_metrics_url else None,
         ),
+        ("--client-tokenizer", args.client_tokenizer),
+        ("--client-tokenizer-revision", args.client_tokenizer_revision),
+        ("--pricing", args.pricing),
     ):
         if value is not None:
             argv.extend((flag, str(value)))
@@ -481,6 +532,8 @@ def slo_from_args(args: argparse.Namespace) -> SloTargets | None:
 def _validate(args: argparse.Namespace) -> None:
     validate_load_args(args)
     refuse_remote_endpoint(args.endpoint, allowed=args.allow_remote_load)
+    if args.client_tokenizer_revision is not None and args.client_tokenizer is None:
+        raise ValueError("--client-tokenizer-revision needs --client-tokenizer")
 
 
 def refuse_remote_endpoint(endpoint: str, *, allowed: bool) -> None:
@@ -665,6 +718,22 @@ def _point_line(point: dict[str, Any]) -> str:
         parts.append(
             f"server metrics {metrics.get('attribution_status', metrics['status'])}"
         )
+    reconciliation = point.get("token_reconciliation")
+    if reconciliation is not None:
+        output = reconciliation["output"]
+        parts.append(
+            f"output tokens differ on {output['requests_differing']}/"
+            f"{output['both_counted']} counted by both"
+        )
+    cost = point.get("cost")
+    if cost is not None:
+        per_million = cost.get("per_million_output_tokens")
+        if cost["status"] == "resolved" and per_million is not None:
+            parts.append(
+                f"est. {per_million:.4g} {cost['currency']} per 1M output tokens"
+            )
+        else:
+            parts.append("cost unresolved")
     return "  " + "; ".join(parts)
 
 
@@ -707,6 +776,7 @@ def cmd_sweep_api(args: argparse.Namespace) -> int:
         first_config = request_config(base, specs_for(points[0])[0], 0)
         assert_credential_not_embedded(first_config, os.environ)
         request_plan = build_request_plan(first_config, environ=os.environ).to_dict()
+        pricing = pricing_from_args(args)
     except (
         OSError,
         UnicodeError,
@@ -727,17 +797,36 @@ def cmd_sweep_api(args: argparse.Namespace) -> int:
         points=points,
         requests_per_point=args.requests_per_point,
         credential=credential,
+        pricing=pricing,
     )
 
     if args.dry_run:
         extra: dict[str, Any] = {"credential_env_var_present": credential is not None}
         if metrics_url is not None:
             extra["server_metrics_url"] = metrics_url
+        if pricing is not None:
+            extra["pricing"] = pricing.to_dict()
+        if args.client_tokenizer is not None:
+            # Loading may download it, so a dry run only names it.
+            extra["client_tokenizer_requested"] = args.client_tokenizer
         return write_sweep_plan(output, extra, fail)
 
+    client_tokenizer = None
     try:
         for point in points:
             preflight(base, specs_for(point), environ=os.environ)
+        if args.client_tokenizer is not None:
+            from ..replay.tokenizer import load_tokenizer
+
+            loaded = load_tokenizer(
+                args.client_tokenizer, args.client_tokenizer_revision
+            )
+            client_tokenizer = loaded.encoder
+            output.workload["client_tokenizer"] = loaded.identity.to_dict()
+            output.field_provenance = {
+                **ROW_FIELD_PROVENANCE,
+                **CLIENT_TOKENIZER_FIELD_PROVENANCE,
+            }
         ensure_new_output_dir(output_dir)
     except (
         OSError,
@@ -750,7 +839,10 @@ def cmd_sweep_api(args: argparse.Namespace) -> int:
     return run_sweep(
         output,
         send=make_api_sender(
-            base, transport=UrllibStreamingTransport(), environ=os.environ
+            base,
+            transport=UrllibStreamingTransport(),
+            environ=os.environ,
+            client_tokenizer=client_tokenizer,
         ),
         specs_for=specs_for,
         cooldown_seconds=args.cooldown_seconds,
@@ -778,6 +870,7 @@ class SweepOutput:
     field_provenance: Mapping[str, str] = field(
         default_factory=lambda: ROW_FIELD_PROVENANCE
     )
+    pricing: SweepPricing | None = None
 
 
 Fail = Callable[[str, BaseException], int]
@@ -871,6 +964,7 @@ def run_sweep(
             started_at_utc=started,
             attribution=output.attribution,
             field_provenance=output.field_provenance,
+            pricing=output.pricing,
         )
 
     def on_point(point: dict[str, Any]) -> None:
@@ -891,6 +985,8 @@ def run_sweep(
         on_point=on_point,
         client_cpu_withheld_reason=client_cpu_withheld_reason,
         warmup_requests=output.load.get("warmup_requests", 0),
+        field_provenance=output.field_provenance,
+        pricing=output.pricing,
     )
     print(
         f"Sweeping {len(output.points)} points x {output.requests_per_point} "
@@ -958,6 +1054,7 @@ __all__ = [
     "add_remote_load_argument",
     "add_server_metrics_arguments",
     "add_sweep_api_parser",
+    "add_token_accounting_arguments",
     "add_server_reported_arguments",
     "base_api_config",
     "server_reported_extra_body",
@@ -968,6 +1065,7 @@ __all__ = [
     "load_settings",
     "metrics_pairing",
     "points_from_args",
+    "pricing_from_args",
     "read_prompts",
     "read_prompts_jsonl",
     "refuse_remote_endpoint",

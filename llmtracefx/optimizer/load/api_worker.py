@@ -27,6 +27,8 @@ from ..collectors.openai_api import (
     build_request_plan,
     stream_chat_completion,
 )
+from ..replay.artifact import TOKENIZER_EXACT
+from ..replay.tokenizer import Encoder
 from ..schema import MetricProvenance
 from .dispatcher import DispatchContext, DispatchOutcome, DispatchReport
 
@@ -72,6 +74,7 @@ ROW_FIELD_PROVENANCE: dict[str, str] = {
     "output_tokens": MetricProvenance.PROVIDER_REPORTED.value,
     "prompt_tokens": MetricProvenance.PROVIDER_REPORTED.value,
     "cached_prompt_tokens": MetricProvenance.PROVIDER_REPORTED.value,
+    "reasoning_tokens": MetricProvenance.PROVIDER_REPORTED.value,
     "tpot_ms": MetricProvenance.DERIVED.value,
     **dict.fromkeys(
         SERVER_REPORTED_ROW_FIELDS, MetricProvenance.PROVIDER_REPORTED.value
@@ -85,6 +88,24 @@ are observations, not metrics, and carry no provenance. ``tpot_ms`` is
 ``(e2e_ms - ttft_ms) / (output_tokens - 1)``, so it inherits the
 provider's token count. ``server_*`` values are the server's own numbers,
 present only when the server sent them."""
+
+CLIENT_TOKENIZER_FIELD_PROVENANCE: dict[str, str] = {
+    "client_prompt_tokens": TOKENIZER_EXACT,
+    "client_output_tokens": TOKENIZER_EXACT,
+}
+"""Added to ``ROW_FIELD_PROVENANCE`` when a sweep counts tokens with a
+client tokenizer. ``client_prompt_tokens`` is the sum over the system
+prompt, history turns and prompt, each encoded without special tokens and
+without the chat template. ``client_output_tokens`` is the streamed answer
+text encoded the same way; reasoning text is not counted."""
+
+CLIENT_FIELDS: tuple[str, ...] = (
+    "reasoning_tokens",
+    "client_prompt_tokens",
+    "client_output_tokens",
+)
+"""Row fields only the OpenAI-compatible HTTP worker fills. Other backends
+leave them out of their provenance maps unless they fill one."""
 
 
 @dataclass(frozen=True)
@@ -227,6 +248,14 @@ class RequestRow:
     server_draft_acceptance_rate: float | None = None
     server_mean_acceptance_length: float | None = None
     server_verify_steps: int | None = None
+    reasoning_tokens: int | None = None
+    reasoning_delta_count: int | None = None
+    client_prompt_tokens: int | None = None
+    """This client's own count of the prompt, or ``None`` when it counted
+    nothing. Kept beside ``prompt_tokens``, never in place of it."""
+    client_output_tokens: int | None = None
+    """This client's own count of the output, or ``None`` when it counted
+    nothing. Kept beside ``output_tokens``, never in place of it."""
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -313,13 +342,32 @@ def row_from_result(
         output_tokens=usage.completion_tokens,
         prompt_tokens=usage.prompt_tokens,
         cached_prompt_tokens=usage.cached_prompt_tokens,
+        reasoning_tokens=usage.reasoning_tokens,
         tpot_ms=tpot_ms,
         tpot_status=tpot_status,
         content_delta_count=evidence.statistics.content_delta_count,
+        reasoning_delta_count=evidence.statistics.reasoning_delta_count,
         prompt_sha256=sha256_text(prompt),
         workload_hash=evidence.plan.workload_hash,
         **_server_reported_fields(result),
     )
+
+
+def client_token_counts(
+    encoder: Encoder, spec: ApiRequestSpec, response_text: str
+) -> tuple[int, int]:
+    """Count one request's prompt messages and answer text with ``encoder``.
+
+    Returns ``(prompt_tokens, output_tokens)``. The prompt count is the sum
+    over the system prompt, the history and the prompt, each encoded alone.
+    """
+    messages = [
+        *([] if spec.system_prompt is None else [spec.system_prompt]),
+        *(content for _role, content in spec.history),
+        spec.prompt,
+    ]
+    encoded = encoder.encode_batch([*messages, response_text])
+    return sum(len(ids) for ids in encoded[:-1]), len(encoded[-1])
 
 
 def make_api_sender(
@@ -327,6 +375,7 @@ def make_api_sender(
     *,
     transport: StreamingTransport,
     environ: Mapping[str, str],
+    client_tokenizer: Encoder | None = None,
 ) -> Callable[[ApiRequestSpec, DispatchContext], RequestRow]:
     """A thread-safe ``send`` for ``dispatch`` that streams one chat completion.
 
@@ -334,6 +383,11 @@ def make_api_sender(
     the collector's latencies share one timeline. ``transport`` must be
     safe to use from several threads at once; ``UrllibStreamingTransport``
     is, since it opens a new connection per request.
+
+    With ``client_tokenizer`` the row also carries this client's own token
+    counts. They are taken after the response completed, so no latency
+    includes them, but the worker thread is busy for that long before it
+    can take the next request.
     """
 
     def send(spec: ApiRequestSpec, context: DispatchContext) -> RequestRow:
@@ -341,7 +395,17 @@ def make_api_sender(
         result = stream_chat_completion(
             config, transport=transport, environ=environ, clock=context.clock
         )
-        return row_from_result(result, context, spec.prompt)
+        row = row_from_result(result, context, spec.prompt)
+        if client_tokenizer is None:
+            return row
+        prompt_tokens, output_tokens = client_token_counts(
+            client_tokenizer, spec, result.response_text
+        )
+        return dataclasses.replace(
+            row,
+            client_prompt_tokens=prompt_tokens,
+            client_output_tokens=output_tokens,
+        )
 
     return send
 

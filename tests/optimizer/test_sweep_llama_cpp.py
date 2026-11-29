@@ -298,6 +298,9 @@ def test_sweep_records_server_accounting_and_goodput(
     assert row["http_status"] == 200
     assert row["ttft_source"] == "first_token_chunk"
     assert row["output_tokens"] == 3
+    reconciliation = point["token_reconciliation"]["output"]
+    assert reconciliation["client_provenance"] == "stream_token_ids_counted"
+    assert reconciliation["requests_differing"] == 0
     assert row["prompt_tokens"] == 5
     assert row["cached_prompt_tokens"] == 1
     assert row["content_delta_count"] == 3
@@ -526,6 +529,21 @@ def test_speculative_draft_counts_are_recorded_only_when_sent(
     assert row["ttft_ms"] is not None
     assert LLAMA_CPP_FIELD_PROVENANCE["server_draft_tokens"] == "provider_reported"
     assert "server_draft_acceptance_rate" not in LLAMA_CPP_FIELD_PROVENANCE
+
+
+def test_streamed_token_ids_are_counted_beside_tokens_predicted(
+    server: FakeLlamaServer,
+) -> None:
+    row = _one_row(server)
+    assert row["client_output_tokens"] == len(server.behaviour.pieces)
+    assert row["output_tokens"] == len(server.behaviour.pieces)
+    assert (
+        LLAMA_CPP_FIELD_PROVENANCE["client_output_tokens"] == "stream_token_ids_counted"
+    )
+    assert "client_prompt_tokens" not in LLAMA_CPP_FIELD_PROVENANCE
+    # Text without its token ids leaves the client count incomplete.
+    server.behaviour.send_tokens = False
+    assert _one_row(server)["client_output_tokens"] is None
 
 
 @pytest.mark.parametrize(
