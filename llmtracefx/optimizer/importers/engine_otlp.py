@@ -41,7 +41,7 @@ import json
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -112,7 +112,9 @@ class EngineLayout:
         lambda name, attributes: None
     )
     """A label for a span that is close to a request span but not mapped."""
-    sequences: Callable[[list[Mapping[str, Any]]], tuple[int, str, str]] | None = None
+    sequences: Callable[[Sequence[Mapping[str, Any]]], tuple[int, str, str]] | None = (
+        None
+    )
     """(How many spans are one of several sequences of a request, the run
     key that counts them, and why their prompt tokens are not summed)."""
     first_token_metrics: tuple[str, ...] = ()
@@ -261,7 +263,7 @@ def _loose_attributes(raw: Any) -> dict[str, Any]:
 
 
 def _model(layout: EngineLayout, spans: list[dict[str, Any]], model: str | None) -> str:
-    named = sorted(
+    named: list[str] = sorted(
         {
             attributes[layout.model_key]
             for attributes in spans
@@ -436,7 +438,7 @@ def import_engine_otlp(
             layout.failed_unresolved
             or f"the {layout.engine} request span does not say how it ended",
         )
-    if failed_why:
+    if failed_why or layout.failed_key is None:
         unresolved["failed_requests"] = "; ".join(failed_why)
     else:
         totals["failed_requests"] = ImportedTotal(
@@ -467,9 +469,9 @@ def import_engine_otlp(
         layout.input_tokens,
         layout.output_tokens,
     }
-    for key in (layout.failed_key, layout.model_key):
-        if key is not None:
-            mapped.add(key)
+    mapped.update(
+        key for key in (layout.failed_key, layout.model_key) if key is not None
+    )
     unmapped = sorted({key for attributes in spans for key in attributes} - mapped)
     run = {
         "engine": layout.engine,
@@ -561,7 +563,7 @@ def _vllm_timings(attributes: Mapping[str, Any]) -> dict[str, Timing]:
     }
 
 
-def _vllm_sequences(spans: list[Mapping[str, Any]]) -> tuple[int, str, str]:
+def _vllm_sequences(spans: Sequence[Mapping[str, Any]]) -> tuple[int, str, str]:
     ids = Counter(
         attributes[_VLLM_REQUEST_ID]
         for attributes in spans
