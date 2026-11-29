@@ -188,6 +188,12 @@ _EVENT_KIND_REASONING = "reasoning"
 _EVENT_KIND_METADATA = "metadata"
 _EVENT_KIND_ERROR = "error"
 _EVENT_KIND_DONE = "done"
+_EVENT_KIND_TOOL_CALL = "tool_call"
+
+#: OpenAI's documented function-name rule.
+_TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_TOOL_DEFINITIONS = 128
+_MAX_TOOL_CALLS = 64
 
 _MAX_ERROR_BODY_BYTES = 64 * 1024
 _MAX_STREAM_BODY_BYTES = 64 * 1024 * 1024
@@ -1410,6 +1416,14 @@ class APICollectionConfig:
     last one is ``assistant``. Like the prompt, only lengths and hashes of
     the contents are recorded. Empty by default, which leaves every
     existing request and hash unchanged."""
+    tools: tuple[Mapping[str, Any], ...] | None = None
+    """Function tools offered to the model, in the chat-completions form
+    ``{"type": "function", "function": {"name", "description",
+    "parameters"}}``. When set, the stream's ``delta.tool_calls`` are
+    assembled into :attr:`APICollectionResult.tool_calls` and recorded in
+    the evidence, and the definitions' digest joins the plan and the config
+    hash. ``None`` by default, which leaves every existing request and hash
+    unchanged."""
 
     def __post_init__(self) -> None:
         if not self.run_id:
@@ -1483,6 +1497,8 @@ class APICollectionConfig:
             raise OpenAIStreamCollectorError("stream_include_usage must be a boolean")
         if not isinstance(self.trtllm_return_metrics, bool):
             raise OpenAIStreamCollectorError("trtllm_return_metrics must be a boolean")
+        if self.tools is not None:
+            object.__setattr__(self, "tools", _validated_tools(self.tools))
         if self.extra_body is not None:
             object.__setattr__(self, "extra_body", _validated_extra_body(self))
         if not isinstance(self.extensions, ProviderExtensions):
@@ -1521,7 +1537,12 @@ def _validated_extra_body(config: APICollectionConfig) -> dict[str, Any]:
             raise OpenAIStreamCollectorError(
                 "extra_body keys must be non-empty strings"
             )
-    clashes = sorted(set(extra) & _RESERVED_BODY_FIELDS)
+    reserved = _RESERVED_BODY_FIELDS
+    if config.tools is not None:
+        # Only while the collector sends its own definitions, so a caller
+        # that already passes ``tools`` through ``extra_body`` keeps working.
+        reserved = reserved | {"tools"}
+    clashes = sorted(set(extra) & reserved)
     if clashes:
         raise OpenAIStreamCollectorError(
             "extra_body may not set fields the collector controls: "
@@ -1536,6 +1557,68 @@ def _validated_extra_body(config: APICollectionConfig) -> dict[str, Any]:
             f"extra_body must be finite JSON: {type(exc).__name__}"
         ) from None
     return cast(dict[str, Any], copied)
+
+
+def _validated_tools(
+    tools: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], ...]:
+    if isinstance(tools, (str, bytes, Mapping)) or not isinstance(tools, Sequence):
+        raise OpenAIStreamCollectorError("tools must be a sequence of tool objects")
+    if not tools or len(tools) > _MAX_TOOL_DEFINITIONS:
+        raise OpenAIStreamCollectorError(
+            f"tools must hold between 1 and {_MAX_TOOL_DEFINITIONS} definitions"
+        )
+    try:
+        copied = json.loads(json.dumps(list(tools), allow_nan=False))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise OpenAIStreamCollectorError(
+            f"tools must be finite JSON: {type(exc).__name__}"
+        ) from None
+    names: set[str] = set()
+    for index, tool in enumerate(copied):
+        where = f"tools[{index}]"
+        if not isinstance(tool, dict) or set(tool) != {"type", "function"}:
+            raise OpenAIStreamCollectorError(
+                f"{where} must be an object with exactly 'type' and 'function'"
+            )
+        if tool["type"] != "function":
+            raise OpenAIStreamCollectorError(f"{where}.type must be 'function'")
+        function = tool["function"]
+        if not isinstance(function, dict) or not set(function) <= {
+            "name",
+            "description",
+            "parameters",
+        }:
+            raise OpenAIStreamCollectorError(
+                f"{where}.function must be an object with only 'name', "
+                "'description' and 'parameters'"
+            )
+        name = function.get("name")
+        if not isinstance(name, str) or not _TOOL_NAME_PATTERN.match(name):
+            raise OpenAIStreamCollectorError(
+                f"{where}.function.name must match [A-Za-z0-9_-]{{1,64}}"
+            )
+        if name in names:
+            raise OpenAIStreamCollectorError(
+                f"{where}.function.name {name!r} is already defined"
+            )
+        names.add(name)
+        if "description" in function and not isinstance(function["description"], str):
+            raise OpenAIStreamCollectorError(
+                f"{where}.function.description must be a string"
+            )
+        if "parameters" in function and not isinstance(function["parameters"], dict):
+            raise OpenAIStreamCollectorError(
+                f"{where}.function.parameters must be a JSON object"
+            )
+    return tuple(copied)
+
+
+def _tools_sha256(tools: Sequence[Mapping[str, Any]]) -> str:
+    canonical = json.dumps(
+        list(tools), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _validate_optional_ratio(name: str, value: Any, *, maximum: float) -> None:
@@ -2370,6 +2453,10 @@ class RequestPlan:
     command: tuple[str, ...]
     config_hash: str
     workload_hash: str
+    tools: dict[str, Any] | None = None
+    """Count, names and canonical digest of the offered tool definitions,
+    or None when no tools were sent. Descriptions and parameter schemas
+    are not persisted, only their digest."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2395,6 +2482,7 @@ class RequestPlan:
             "command": list(self.command),
             "config_hash": self.config_hash,
             "workload_hash": self.workload_hash,
+            **({} if self.tools is None else {"tools": dict(self.tools)}),
         }
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -2470,6 +2558,8 @@ def _extension_fields(config: APICollectionConfig) -> dict[str, Any]:
 def _request_body(config: APICollectionConfig) -> dict[str, Any]:
     body = _core_request_parameters(config)
     body.update(_extension_fields(config))
+    if config.tools is not None:
+        body["tools"] = [dict(tool) for tool in config.tools]
     body["messages"] = _build_messages(config)
     return body
 
@@ -2539,6 +2629,11 @@ def _config_identity_hash(config: APICollectionConfig) -> str:
             ),
             # Only written when set, so existing config hashes are unchanged.
             **({"trtllm_return_metrics": True} if config.trtllm_return_metrics else {}),
+            **(
+                {}
+                if config.tools is None
+                else {"tools_sha256": _tools_sha256(config.tools)}
+            ),
         }
     )
     return identity
@@ -2686,6 +2781,15 @@ def build_request_plan(
         command=_sanitized_command(config, env_var_display=env_var_display),
         config_hash=_config_identity_hash(config),
         workload_hash=_workload_hash(config),
+        tools=(
+            None
+            if config.tools is None
+            else {
+                "count": len(config.tools),
+                "names": [tool["function"]["name"] for tool in config.tools],
+                "sha256": _tools_sha256(config.tools),
+            }
+        ),
     )
 
 
@@ -3005,6 +3109,23 @@ class APIFailure:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """One function call the model streamed, assembled and redacted.
+
+    ``arguments`` is the raw string the provider sent, not parsed: whether
+    it is valid JSON is a property of the model's answer for a grader to
+    judge, not a transport failure.
+    """
+
+    name: str
+    arguments: str
+    call_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.call_id, "name": self.name, "arguments": self.arguments}
+
+
+@dataclass(frozen=True)
 class APIEvidence:
     """Everything observed about one streaming call, safe to persist."""
 
@@ -3040,6 +3161,10 @@ class APIEvidence:
     (vLLM ``metrics``, SGLang ``sglext``, TensorRT-LLM perf metrics).
     ``provider_reported``, never merged into the client timeline, and
     absent from the persisted evidence when the server sent none."""
+    tool_calls: tuple[ToolCall, ...] | None = None
+    """The function calls the model streamed, or None when the request
+    offered no tools, in which case the field is absent from the persisted
+    evidence."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3068,6 +3193,11 @@ class APIEvidence:
                 if self.server_reported is None
                 else {"server_reported": self.server_reported.to_dict()}
             ),
+            **(
+                {}
+                if self.tool_calls is None
+                else {"tool_calls": [call.to_dict() for call in self.tool_calls]}
+            ),
         }
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -3089,9 +3219,22 @@ class APICollectionResult:
     http_status: int | None = None
     """The response status line, or None when no response headers arrived
     (a connection failure or a timeout before headers). Not persisted."""
+    tool_calls: tuple[ToolCall, ...] = ()
+    """The assembled function calls, empty when no tools were offered or
+    the model answered in text."""
 
 
 # --- Streaming accumulation --------------------------------------------------
+
+
+@dataclass
+class _ToolCallParts:
+    """Raw fragments of one streamed call, scrubbed only once assembled."""
+
+    index: int | None
+    call_id: str | None = None
+    name: list[str] = field(default_factory=list)
+    arguments: list[str] = field(default_factory=list)
 
 
 class _StreamAccumulator:
@@ -3105,10 +3248,15 @@ class _StreamAccumulator:
         redactor: _Redactor,
         finish_reasons: FinishReasonVocabulary | None = None,
         retained_event_limit: int = DEFAULT_RETAINED_EVENT_LIMIT,
+        tools_requested: bool = False,
     ) -> None:
         self._clock = clock
         self._started = started
         self._retained_event_limit = retained_event_limit
+        self._tools_requested = tools_requested
+        self._tool_calls: list[_ToolCallParts] = []
+        self.tool_call_delta_count = 0
+        self.tool_call_characters = 0
         self.finish_reasons = finish_reasons or FinishReasonVocabulary()
         self.response_headers_at: float | None = None
         self.first_body_chunk_at: float | None = None
@@ -3474,10 +3622,26 @@ class _StreamAccumulator:
                 message="stream chunk reasoning delta is not a string",
             )
 
+        tool_characters = 0
+        raw_tool_calls = delta.get("tool_calls")
+        # Read only when tools were offered, so a request without them keeps
+        # exactly the behaviour it always had.
+        if self._tools_requested and raw_tool_calls is not None:
+            absorbed = self._absorb_tool_calls(raw_tool_calls, content=content)
+            if isinstance(absorbed, APIFailure):
+                return absorbed
+            tool_characters = absorbed
+            self.tool_call_delta_count += 1
+            if tool_characters:
+                if self.first_generated_token_at is None:
+                    self.first_generated_token_at = now
+                    self.reasoning_observed_from_first_generated_event = bool(reasoning)
+                self.last_generated_token_at = now
+
         if content:
             if (
                 self.content_delta_count >= _MAX_CONTENT_DELTA_TIMINGS
-                or self.content_characters + len(content)
+                or self.content_characters + self.tool_call_characters + len(content)
                 > _MAX_RESPONSE_CONTENT_CHARACTERS
             ):
                 return APIFailure(
@@ -3519,8 +3683,128 @@ class _StreamAccumulator:
             self._record_event(_EVENT_KIND_REASONING, len(reasoning), now)
             return None
 
+        if tool_characters:
+            self._record_event(_EVENT_KIND_TOOL_CALL, tool_characters, now)
+            return None
+
         self._record_event(_EVENT_KIND_METADATA, 0, now)
         return None
+
+    def _absorb_tool_calls(self, raw: Any, *, content: str | None) -> APIFailure | int:
+        """Merge one ``delta.tool_calls`` array into the calls so far.
+
+        Fragments are merged by ``index`` and their ``name`` and
+        ``arguments`` strings concatenated, as the OpenAI SDK does. A
+        fragment without an index continues the last call unless it opens
+        a new one with an id or a name. Returns the characters added.
+        """
+
+        def malformed(detail: str) -> APIFailure:
+            return APIFailure(
+                category=FAILURE_STREAM_DECODE,
+                message=f"stream chunk 'delta.tool_calls' {detail}",
+            )
+
+        if not isinstance(raw, list):
+            return malformed("is not a JSON array")
+        added = 0
+        for item in raw:
+            if not isinstance(item, dict):
+                return malformed("holds an entry that is not a JSON object")
+            index = item.get("index")
+            if index is not None and (
+                isinstance(index, bool) or not isinstance(index, int) or index < 0
+            ):
+                return malformed("holds an index that is not a non-negative integer")
+            if item.get("type") not in (None, "function"):
+                return malformed("holds a call whose type is not 'function'")
+            call_id = item.get("id")
+            if call_id is not None and not isinstance(call_id, str):
+                return malformed("holds an id that is not a string")
+            function = item.get("function")
+            if function is None:
+                function = {}
+            if not isinstance(function, dict):
+                return malformed("holds a function that is not a JSON object")
+            name = function.get("name")
+            arguments = function.get("arguments")
+            for value in (name, arguments, call_id):
+                if value is None:
+                    continue
+                if not isinstance(value, str):
+                    return malformed("holds a name or arguments that is not a string")
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError:
+                    return malformed("contains an invalid Unicode scalar value")
+            parts = self._tool_call_parts(index, call_id=call_id or None, name=name)
+            if parts is None:
+                return malformed(
+                    f"opened more than {_MAX_TOOL_CALLS} calls in one response"
+                )
+            if call_id and parts.call_id is None:
+                parts.call_id = call_id
+            fragment = len(name or "") + len(arguments or "")
+            if (
+                self.content_characters
+                + self.tool_call_characters
+                + len(content or "")
+                + fragment
+                > _MAX_RESPONSE_CONTENT_CHARACTERS
+                or self.tool_call_delta_count >= _MAX_CONTENT_DELTA_TIMINGS
+            ):
+                return APIFailure(
+                    category=FAILURE_STREAM_DECODE,
+                    message=(
+                        "stream tool calls exceeded the collector's bounded "
+                        "response evidence limits"
+                    ),
+                )
+            if name:
+                parts.name.append(name)
+            if arguments:
+                parts.arguments.append(arguments)
+            self.tool_call_characters += fragment
+            added += fragment
+        return added
+
+    def _tool_call_parts(
+        self, index: int | None, *, call_id: str | None, name: str | None
+    ) -> _ToolCallParts | None:
+        last = self._tool_calls[-1] if self._tool_calls else None
+        if index is not None:
+            for parts in reversed(self._tool_calls):
+                if parts.index == index and not (
+                    call_id and parts.call_id and call_id != parts.call_id
+                ):
+                    return parts
+        elif last is not None and not (
+            (call_id and call_id != last.call_id)
+            or (call_id is None and name and last.name)
+        ):
+            return last
+        if len(self._tool_calls) >= _MAX_TOOL_CALLS:
+            return None
+        parts = _ToolCallParts(index=index)
+        self._tool_calls.append(parts)
+        return parts
+
+    def tool_calls(self, *, force_boundary: bool = False) -> tuple[ToolCall, ...]:
+        """The assembled calls, each string scrubbed whole like the answer."""
+        repair = force_boundary or not self.terminated_cleanly()
+
+        def scrub(value: str) -> str:
+            cleaned = self._redactor.text(value)
+            return self._redactor.boundary(cleaned) if repair else cleaned
+
+        return tuple(
+            ToolCall(
+                name=scrub("".join(parts.name)),
+                arguments=scrub("".join(parts.arguments)),
+                call_id=self._redactor.identifier(parts.call_id),
+            )
+            for parts in self._tool_calls
+        )
 
     def _absorb_identity(
         self, payload: Mapping[str, Any], *, redact: _Redactor
@@ -4024,6 +4308,16 @@ def _assert_credential_not_embedded(
     )
     if config.extra_body is not None:
         haystacks.append(("extra_body", json.dumps(config.extra_body, sort_keys=True)))
+    if config.tools is not None:
+        # Names are persisted verbatim in the plan; descriptions and
+        # parameters feed tools_sha256 and from there the binding hash.
+        haystacks.extend(
+            (
+                f"tools[{index}]",
+                json.dumps(tool, sort_keys=True, ensure_ascii=False),
+            )
+            for index, tool in enumerate(config.tools)
+        )
     if config.extensions.routing is not None:
         haystacks.extend(
             (f"provider_routing.order[{index}]", route)
@@ -4120,7 +4414,10 @@ def _read_error_body(response: StreamingResponse) -> bytes:
 
 
 def _terminal_condition_failure(
-    accumulator: _StreamAccumulator, response_text: str
+    accumulator: _StreamAccumulator,
+    response_text: str,
+    *,
+    tool_calls: Sequence[ToolCall] = (),
 ) -> APIFailure | None:
     """Decide whether a stream that raised nothing actually succeeded.
 
@@ -4152,7 +4449,7 @@ def _terminal_condition_failure(
             provider_error_code=None,
         )
 
-    if not response_text:
+    if not response_text and not tool_calls:
         return APIFailure(
             category=FAILURE_MISSING_CONTENT,
             message=(
@@ -4287,6 +4584,7 @@ def stream_chat_completion(
         redactor=redact,
         finish_reasons=config.finish_reasons,
         retained_event_limit=config.retained_event_limit,
+        tools_requested=config.tools is not None,
     )
     failure: APIFailure | None = None
     rate_limit_headers: dict[str, str] = {}
@@ -4337,9 +4635,12 @@ def stream_chat_completion(
         else accumulator.trailing_wait_started_at
     )
     response_text = accumulator.content_text(force_boundary=failure is not None)
+    tool_calls = accumulator.tool_calls(force_boundary=failure is not None)
 
     if failure is None:
-        failure = _terminal_condition_failure(accumulator, response_text)
+        failure = _terminal_condition_failure(
+            accumulator, response_text, tool_calls=tool_calls
+        )
 
     provider_request_id = header_request_id or accumulator.provider_request_id
 
@@ -4367,6 +4668,7 @@ def stream_chat_completion(
         reasoning_content_returned=accumulator.reasoning_delta_count > 0,
         failure=failure,
         server_reported=accumulator.server_reported.result(),
+        tool_calls=None if config.tools is None else tool_calls,
     )
 
     record = _build_record(
@@ -4388,6 +4690,7 @@ def stream_chat_completion(
         started_monotonic=started,
         completed_monotonic=completed,
         http_status=http_status,
+        tool_calls=tool_calls,
     )
 
 

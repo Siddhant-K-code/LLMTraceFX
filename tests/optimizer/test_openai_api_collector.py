@@ -6128,3 +6128,233 @@ def test_a_credential_in_the_history_is_refused(tmp_path: Path) -> None:
     with pytest.raises(OpenAIStreamCollectorError, match="history") as raised:
         assert_credential_not_embedded(config, {"ZAI_API_KEY": credential})
     assert credential not in str(raised.value)
+
+
+# --- Function tools ----------------------------------------------------------
+
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Current weather for a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+}
+
+
+def tool_stream(*fragments: dict[str, Any], finish: str = "tool_calls") -> list[bytes]:
+    chunks = [
+        sse(
+            {
+                "id": "chatcmpl-tool",
+                "choices": [{"index": 0, "delta": {"tool_calls": [fragment]}}],
+            }
+        )
+        for fragment in fragments
+    ]
+    chunks.append(
+        sse(
+            {
+                "id": "chatcmpl-tool",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+            }
+        )
+    )
+    chunks.append(b"data: [DONE]\n\n")
+    return chunks
+
+
+def test_tools_leave_requests_and_hashes_unchanged_when_unset(tmp_path: Path) -> None:
+    plain = make_config(tmp_path)
+    with_tools = make_config(tmp_path, tools=(WEATHER_TOOL,))
+
+    plain_plan = build_request_plan(plain, environ=ENVIRON)
+    tools_plan = build_request_plan(with_tools, environ=ENVIRON)
+
+    assert "tools" not in plain_plan.to_dict()
+    assert tools_plan.config_hash != plain_plan.config_hash
+    assert tools_plan.to_dict()["tools"]["names"] == ["get_weather"]
+    assert tools_plan.to_dict()["tools"]["count"] == 1
+    # Descriptions and schemas are digested, never persisted.
+    assert "Current weather" not in tools_plan.to_json()
+
+    result, transport = run(plain, glm_stream())
+    assert "tools" not in json.loads(transport.requests[0].body)
+    assert "tool_calls" not in result.evidence.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("tools", "match"),
+    [
+        ((), "between 1 and"),
+        ({"type": "function"}, "sequence of tool objects"),
+        (({"type": "function"},), "exactly 'type' and 'function'"),
+        (({"type": "retrieval", "function": {"name": "x"}},), "type must be"),
+        (({"type": "function", "function": {"name": "bad name"}},), "name must"),
+        (
+            (
+                {"type": "function", "function": {"name": "a"}},
+                {"type": "function", "function": {"name": "a"}},
+            ),
+            "already defined",
+        ),
+        (
+            ({"type": "function", "function": {"name": "a", "parameters": []}},),
+            "parameters must be a JSON object",
+        ),
+        (
+            ({"type": "function", "function": {"name": "a", "strict": True}},),
+            "only 'name'",
+        ),
+    ],
+)
+def test_invalid_tool_definitions_are_refused(
+    tmp_path: Path, tools: Any, match: str
+) -> None:
+    with pytest.raises(OpenAIStreamCollectorError, match=match):
+        make_config(tmp_path, tools=tools)
+
+
+def test_extra_body_tools_clash_only_when_the_collector_sends_tools(
+    tmp_path: Path,
+) -> None:
+    make_config(tmp_path, extra_body={"tools": [WEATHER_TOOL]})
+    with pytest.raises(OpenAIStreamCollectorError, match="tools"):
+        make_config(tmp_path, tools=(WEATHER_TOOL,), extra_body={"tools": []})
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        {"name": "abcd1234efgh5678"},
+        {"name": "lookup", "description": "key abcd1234efgh5678"},
+        {
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"abcd1234efgh5678": {"type": "string"}},
+            },
+        },
+    ],
+)
+def test_a_credential_inside_a_tool_definition_is_refused(
+    tmp_path: Path, function: dict[str, Any]
+) -> None:
+    credential = "abcd1234efgh5678"
+    config = make_config(
+        tmp_path,
+        credential_env_var="TEST_API_KEY",
+        tools=({"type": "function", "function": function},),
+    )
+
+    with pytest.raises(OpenAIStreamCollectorError, match=r"appears in tools\[0\]"):
+        build_request_plan(config, environ={"TEST_API_KEY": credential})
+
+
+def test_fragmented_tool_call_is_assembled_and_recorded(tmp_path: Path) -> None:
+    config = make_config(tmp_path, tools=(WEATHER_TOOL,))
+    result, transport = run(
+        config,
+        tool_stream(
+            {
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": ""},
+            },
+            {"index": 0, "function": {"arguments": '{"ci'}},
+            {"index": 0, "function": {"arguments": 'ty": "Oslo"}'}},
+        ),
+    )
+
+    assert json.loads(transport.requests[0].body)["tools"] == [WEATHER_TOOL]
+    assert result.evidence.success
+    assert result.response_text == ""
+    assert [(c.call_id, c.name, c.arguments) for c in result.tool_calls] == [
+        ("call_1", "get_weather", '{"city": "Oslo"}')
+    ]
+    persisted = json.loads((config.output_dir / "api_evidence.json").read_text())
+    assert persisted["tool_calls"] == [
+        {"id": "call_1", "name": "get_weather", "arguments": '{"city": "Oslo"}'}
+    ]
+    kinds = [event["kind"] for event in persisted["timeline"]["events"]]
+    assert kinds.count("tool_call") == 3
+
+
+def test_tool_calls_without_index_and_parallel_calls(tmp_path: Path) -> None:
+    config = make_config(tmp_path, tools=(WEATHER_TOOL,))
+    result, _ = run(
+        config,
+        tool_stream(
+            {"id": "a", "function": {"name": "get_weather", "arguments": '{"city"'}},
+            {"function": {"arguments": ': "Oslo"}'}},
+            {"id": "b", "function": {"name": "get_weather", "arguments": "{}"}},
+        ),
+    )
+    assert [(c.call_id, c.arguments) for c in result.tool_calls] == [
+        ("a", '{"city": "Oslo"}'),
+        ("b", "{}"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "not a list",
+        ["not an object"],
+        [{"index": -1, "function": {"name": "x"}}],
+        [{"index": 0, "type": "code", "function": {"name": "x"}}],
+        [{"index": 0, "function": {"name": 7}}],
+        [{"index": 0, "function": "get_weather"}],
+    ],
+)
+def test_malformed_tool_call_deltas_are_decode_failures(
+    tmp_path: Path, fragment: Any
+) -> None:
+    config = make_config(tmp_path, tools=(WEATHER_TOOL,))
+    chunks = [
+        sse({"choices": [{"index": 0, "delta": {"tool_calls": fragment}}]}),
+        b"data: [DONE]\n\n",
+    ]
+    result, _ = run(config, chunks)
+    assert result.evidence.failure is not None
+    assert result.evidence.failure.category == FAILURE_STREAM_DECODE
+
+
+def test_tool_call_deltas_are_ignored_when_no_tools_were_sent(
+    tmp_path: Path,
+) -> None:
+    result, _ = run(
+        make_config(tmp_path),
+        tool_stream({"index": 0, "function": {"name": "x", "arguments": "{}"}}),
+    )
+    assert result.evidence.failure is not None
+    assert result.evidence.failure.category == FAILURE_MISSING_CONTENT
+    assert result.tool_calls == ()
+
+
+def test_a_credential_split_across_argument_fragments_is_redacted(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path, tools=(WEATHER_TOOL,))
+    half = len(API_KEY) // 2
+    result, _ = run(
+        config,
+        tool_stream(
+            {
+                "index": 0,
+                "function": {"name": "get_weather", "arguments": API_KEY[:half]},
+            },
+            {"index": 0, "function": {"arguments": API_KEY[half:]}},
+        ),
+    )
+    assert API_KEY not in result.tool_calls[0].arguments
+    assert _REDACTED in result.tool_calls[0].arguments
+    assert (
+        API_KEY[:_MIN_LEAKED_PREFIX_CHARS]
+        not in (config.output_dir / "api_evidence.json").read_text()
+    )

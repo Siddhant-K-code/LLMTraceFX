@@ -2,7 +2,7 @@
   "schema_version": "1",
   "pack_id": "provider-audit",
   "pack_version": "1",
-  "description": "Example pack: check that a provider keeps the whole context and returns schema-valid JSON. A needle missed only at large context tiers points at truncation or a smaller context limit than advertised.",
+  "description": "Example pack: check that a provider keeps the whole context, returns schema-valid JSON and makes well-formed function calls. A needle missed only at large context tiers points at truncation or a smaller context limit than advertised. The tool_call workload runs only through workloads run-api.",
   "workloads": [
     {
       "workload_id": "needle-early",
@@ -49,6 +49,45 @@
             }
           }
         }
+      }
+    },
+    {
+      "workload_id": "refund-tool-call",
+      "version": "1",
+      "category": "tool_call",
+      "title": "Call the refund tool with the right arguments",
+      "base_prompt": "Ticket T-88213: the customer was charged twice for order O-5521, 4200 cents each time, and asks for the duplicate charge back. The order history confirms both charges. Use the tools available to resolve the ticket.\n",
+      "spec": {
+        "tools": [
+          {
+            "name": "issue_refund",
+            "description": "Refund an amount of an order to the original payment method.",
+            "parameters": {
+              "type": "object",
+              "required": ["order_id", "amount_cents"],
+              "additionalProperties": false,
+              "properties": {
+                "order_id": {"type": "string", "minLength": 1},
+                "amount_cents": {"type": "integer", "minimum": 1},
+                "note": {"type": "string", "maxLength": 200}
+              }
+            }
+          },
+          {
+            "name": "escalate_ticket",
+            "description": "Hand the ticket to a human agent.",
+            "parameters": {
+              "type": "object",
+              "required": ["ticket_id", "reason"],
+              "properties": {
+                "ticket_id": {"type": "string"},
+                "reason": {"type": "string"}
+              }
+            }
+          }
+        ],
+        "expected_tool": "issue_refund",
+        "expected_arguments": {"order_id": "O-5521", "amount_cents": 4200}
       }
     }
   ]

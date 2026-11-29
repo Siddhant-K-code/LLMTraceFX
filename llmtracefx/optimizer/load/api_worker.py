@@ -33,7 +33,7 @@ from ..schema import MetricProvenance
 from .dispatcher import DispatchContext, DispatchOutcome, DispatchReport
 
 _SUFFIX_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_OUTPUT_EVENT_KINDS = frozenset({"content", "reasoning"})
+_OUTPUT_EVENT_KINDS = frozenset({"content", "reasoning", "tool_call"})
 
 TPOT_DERIVED = "derived"
 TPOT_NOT_APPLICABLE = "not_applicable"

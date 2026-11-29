@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from llmtracefx.optimizer.collectors.openai_api import ToolCall
 from llmtracefx.optimizer.workloads import evaluators
 from llmtracefx.optimizer.workloads.catalog import (
     CODE_COMPLETION_PALINDROME,
@@ -21,6 +22,7 @@ from llmtracefx.optimizer.workloads.evaluators import (
     evaluate_needle_at_depth,
     evaluate_prose_reasoning,
     evaluate_structured_json,
+    evaluate_tool_call,
     evaluate_workload,
 )
 from llmtracefx.optimizer.workloads.json_schema_subset import (
@@ -32,6 +34,9 @@ from llmtracefx.optimizer.workloads.schema import (
     CodeCompletionSpec,
     JSONSchemaSpec,
     NeedleAtDepthSpec,
+    ToolCallSpec,
+    Workload,
+    WorkloadCategory,
 )
 
 # --- Code completion -----------------------------------------------------
@@ -633,3 +638,113 @@ def test_evaluate_workload_dispatches_by_category():
         PROSE_REASONING_TRAIN_PROBLEM, "3 hours until they meet."
     )
     assert outcome.quality_metric == "exact_answer_pattern_match"
+
+
+# --- Tool calls --------------------------------------------------------------
+
+_REFUND_SPEC = ToolCallSpec(
+    tools=(
+        {
+            "name": "refund_order",
+            "parameters": {
+                "type": "object",
+                "required": ["order_id"],
+                "properties": {
+                    "order_id": {"type": "string"},
+                    "full": {"type": "boolean"},
+                },
+            },
+        },
+        {"name": "lookup_order", "parameters": {"type": "object"}},
+    ),
+    expected_tool="refund_order",
+    expected_arguments={"order_id": "A-17", "full": True},
+)
+
+
+def _call(name: str, arguments: str) -> ToolCall:
+    return ToolCall(name=name, arguments=arguments)
+
+
+@pytest.mark.parametrize(
+    ("calls", "success", "note"),
+    [
+        ([_call("refund_order", '{"full": true, "order_id": "A-17"}')], True, None),
+        (
+            [
+                _call("refund_order", '{"order_id": "A-17", "full": true}'),
+                _call("lookup_order", "{}"),
+            ],
+            True,
+            "1 further call(s) were not graded",
+        ),
+        ([], False, "without calling a tool"),
+        ([_call("lookup_order", "{}")], False, "called 'lookup_order'"),
+        (
+            [
+                _call("lookup_order", "{}"),
+                _call("refund_order", '{"order_id": "A-17", "full": true}'),
+            ],
+            False,
+            "called 'lookup_order'",
+        ),
+        ([_call("refund_order", '{"order_id": "A-17"')], False, "not valid JSON"),
+        ([_call("refund_order", '["A-17"]')], False, "not a JSON object"),
+        (
+            [_call("refund_order", '{"order_id": "A-17", "full": NaN}')],
+            False,
+            "not valid JSON",
+        ),
+        ([_call("refund_order", '{"full": true}')], False, "'order_id' is missing"),
+        (
+            [_call("refund_order", '{"order_id": "A-18", "full": true}')],
+            False,
+            "'order_id' does not have the expected value",
+        ),
+        (
+            [_call("refund_order", '{"order_id": "A-17", "full": 1}')],
+            False,
+            "'full' does not have the expected value",
+        ),
+        ([_call("refund_order", '{"order_id": 17, "full": true}')], False, "string"),
+    ],
+)
+def test_tool_call_grading(calls, success, note):
+    outcome = evaluate_workload(
+        Workload(
+            workload_id="refund-call",
+            version="1",
+            category=WorkloadCategory.TOOL_CALL,
+            title="Refund",
+            base_prompt="Refund A-17.\n",
+            spec=_REFUND_SPEC,
+        ),
+        "",
+        tool_calls=calls,
+    )
+    assert outcome.success is success
+    assert outcome.quality_score == (1.0 if success else 0.0)
+    assert outcome.quality_metric == "tool_call_match"
+    if note is None:
+        assert outcome.notes is None
+    else:
+        assert note in (outcome.notes or "")
+
+
+def test_tool_call_without_arguments_reads_as_an_empty_object():
+    spec = ToolCallSpec(
+        tools=({"name": "ping", "parameters": {"type": "object"}},),
+        expected_tool="ping",
+        expected_arguments={},
+    )
+    assert evaluate_tool_call(spec, [_call("ping", "")]).success is True
+    assert evaluate_tool_call(spec, [_call("ping", "  ")]).success is True
+
+
+def test_text_workloads_ignore_tool_calls():
+    outcome = evaluate_workload(
+        STRUCTURED_JSON_PROFILE_EXTRACTION,
+        '{"name": "Priya", "age": 34, "is_active": true}',
+        tool_calls=[_call("anything", "{}")],
+    )
+    assert outcome.success is True

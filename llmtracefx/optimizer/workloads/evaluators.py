@@ -51,8 +51,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .._artifact_io import reject_non_finite_json_constant
 from ..schema import OutcomeInfo
@@ -63,8 +64,10 @@ from .schema import (
     NeedleAtDepthSpec,
     ProseReasoningSpec,
     StructuredJSONSpec,
+    ToolCallSpec,
     Workload,
     WorkloadCategory,
+    WorkloadSchemaError,
 )
 
 _CODE_FENCE_PATTERN = re.compile(
@@ -542,8 +545,87 @@ def evaluate_json_schema(spec: JSONSchemaSpec, response_text: str) -> OutcomeInf
     )
 
 
-def evaluate_workload(workload: Workload, response_text: str) -> OutcomeInfo:
-    """Dispatch to the evaluator matching ``workload.category``."""
+class ToolCallLike(Protocol):
+    """One function call the model made: a name and its raw arguments."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def arguments(self) -> str: ...
+
+
+def _tool_call_problems(spec: ToolCallSpec, call: ToolCallLike) -> list[str]:
+    if call.name != spec.expected_tool:
+        return [f"called {call.name!r}, expected {spec.expected_tool!r}"]
+    tool = spec.tool(spec.expected_tool)
+    assert tool is not None
+    # Some servers send an empty string for a call with no arguments.
+    text = call.arguments if call.arguments.strip() else "{}"
+    try:
+        arguments = _loads_or_decode_error(text, strict=True)
+    except json.JSONDecodeError as exc:
+        return [f"arguments are not valid JSON: {exc}"]
+    if not isinstance(arguments, dict):
+        return ["arguments are not a JSON object"]
+    try:
+        problems = json_schema_subset.validate(arguments, tool["parameters"])
+        for key, expected in spec.expected_arguments.items():
+            if key not in arguments:
+                problems.append(f"argument {key!r} is missing")
+            elif not json_schema_subset._json_equal(arguments[key], expected):
+                problems.append(f"argument {key!r} does not have the expected value")
+    except RecursionError:
+        problems = ["arguments nest too deeply to compare"]
+    return problems
+
+
+def evaluate_tool_call(
+    spec: ToolCallSpec, tool_calls: Sequence[ToolCallLike]
+) -> OutcomeInfo:
+    """The first call must name the expected tool with matching arguments.
+
+    Only the first call is graded: a task that asks for one call is
+    answered by the first one, and later calls neither rescue a wrong first
+    call nor spoil a right one. Their count is noted.
+    """
+    if not tool_calls:
+        problems = ["the model answered without calling a tool"]
+    else:
+        problems = _tool_call_problems(spec, tool_calls[0])
+    success = not problems
+    extra = len(tool_calls) - 1
+    if extra > 0:
+        problems.append(f"{extra} further call(s) were not graded")
+    return OutcomeInfo(
+        success=success,
+        quality_score=1.0 if success else 0.0,
+        quality_metric="tool_call_match",
+        notes="; ".join(problems)[:500] or None,
+    )
+
+
+def evaluate_workload(
+    workload: Workload,
+    response_text: str,
+    *,
+    tool_calls: Sequence[ToolCallLike] | None = None,
+) -> OutcomeInfo:
+    """Dispatch to the evaluator matching ``workload.category``.
+
+    ``tool_calls`` are the calls a ``tool_call`` workload is graded on. They
+    come from the API collector, so grading one without them is an error
+    rather than a silent failure.
+    """
+    if workload.category is WorkloadCategory.TOOL_CALL:
+        assert isinstance(workload.spec, ToolCallSpec)
+        if tool_calls is None:
+            raise WorkloadSchemaError(
+                f"workload '{workload.workload_id}' is a tool_call workload, "
+                "graded from the function calls the API collector records, not "
+                "from response text; run it with `workloads run-api`"
+            )
+        return evaluate_tool_call(workload.spec, tool_calls)
     if workload.category is WorkloadCategory.CODE_COMPLETION:
         assert isinstance(workload.spec, CodeCompletionSpec)
         return evaluate_code_completion(workload.spec, response_text)

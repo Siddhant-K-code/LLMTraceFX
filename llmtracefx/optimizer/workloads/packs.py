@@ -9,9 +9,9 @@ Three rules keep a pack as trustworthy as the catalog:
 * A pack is data and stays data. ``code_completion`` workloads are refused,
   because grading one runs the pack's ``test_code`` as a program. A pack, or a
   matrix manifest that embeds one, must never be a way to run code. Packs use
-  the four graders that only read the answer: JSON field checks, an answer
-  regex, a needle planted at a depth in the context filler, and a JSON Schema
-  subset.
+  the five graders that only read the answer: JSON field checks, an answer
+  regex, a needle planted at a depth in the context filler, a JSON Schema
+  subset, and a function call checked against the tools the pack offers.
 * Validation is strict. Unknown keys, unknown JSON type names, regexes that do
   not compile, schema keywords outside the supported subset, needle values the
   answer could find without the needle, duplicate ids, and ids that collide
@@ -46,13 +46,20 @@ from .._artifact_io import (
     reject_non_finite_json_constant,
 )
 from .catalog import WORKLOADS, workload_by_id
-from .json_schema_subset import JSONSchemaSubsetError, check_schema
+from .json_schema_subset import (
+    MAX_JSON_NESTING,
+    JSONSchemaSubsetError,
+    _nesting_exceeds,
+    check_schema,
+)
+from .json_schema_subset import validate as validate_json_schema
 from .materialize import longest_filler_text
 from .schema import (
     JSONSchemaSpec,
     NeedleAtDepthSpec,
     ProseReasoningSpec,
     StructuredJSONSpec,
+    ToolCallSpec,
     Workload,
     WorkloadCategory,
     WorkloadSpec,
@@ -84,7 +91,15 @@ _SPEC_KEYS: dict[WorkloadCategory, frozenset[str]] = {
     WorkloadCategory.PROSE_REASONING: frozenset({"expected_answer_pattern"}),
     WorkloadCategory.NEEDLE_AT_DEPTH: frozenset({"needle", "needle_value", "depth"}),
     WorkloadCategory.JSON_SCHEMA: frozenset({"schema"}),
+    WorkloadCategory.TOOL_CALL: frozenset(
+        {"tools", "expected_tool", "expected_arguments"}
+    ),
 }
+
+#: OpenAI's documented function-name rule, which the collector also applies.
+_TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_TOOL_KEYS = frozenset({"name", "description", "parameters"})
+_MAX_PACK_TOOLS = 32
 
 _CODE_COMPLETION_REFUSAL = (
     "code_completion workloads are not accepted in a pack: grading one runs "
@@ -263,6 +278,73 @@ def _json_schema_spec(data: Mapping[str, Any], *, context: str) -> WorkloadSpec:
     return JSONSchemaSpec(schema=schema)
 
 
+def _tool_call_spec(data: Mapping[str, Any], *, context: str) -> WorkloadSpec:
+    tools = data.get("tools")
+    if not isinstance(tools, list) or not 1 <= len(tools) <= _MAX_PACK_TOOLS:
+        raise WorkloadPackError(
+            f"{context}.tools must be a list of 1 to {_MAX_PACK_TOOLS} tool objects"
+        )
+    names: list[str] = []
+    for index, tool in enumerate(tools):
+        where = f"{context}.tools[{index}]"
+        if not isinstance(tool, dict):
+            raise WorkloadPackError(f"{where} must be an object")
+        _reject_unknown_keys(tool, _TOOL_KEYS, context=where)
+        name = tool.get("name")
+        if not isinstance(name, str) or not _TOOL_NAME_PATTERN.fullmatch(name):
+            raise WorkloadPackError(
+                f"{where}.name must match {_TOOL_NAME_PATTERN.pattern}"
+            )
+        if name in names:
+            raise WorkloadPackError(f"{where}.name {name!r} is already defined")
+        names.append(name)
+        if "description" in tool:
+            _require_string(tool, "description", context=where)
+        parameters = tool.get("parameters")
+        try:
+            check_schema(parameters, path=f"{where}.parameters")
+        except JSONSchemaSubsetError as exc:
+            raise WorkloadPackError(str(exc)) from None
+        assert isinstance(parameters, dict)
+        if parameters.get("type") != "object":
+            raise WorkloadPackError(
+                f'{where}.parameters must declare "type": "object"; function '
+                "arguments are always a JSON object"
+            )
+    expected_tool = data.get("expected_tool")
+    if expected_tool not in names:
+        raise WorkloadPackError(
+            f"{context}.expected_tool must name one of the tools {names}"
+        )
+    expected_arguments = data.get("expected_arguments", {})
+    if not isinstance(expected_arguments, dict):
+        raise WorkloadPackError(f"{context}.expected_arguments must be an object")
+    if _nesting_exceeds(expected_arguments, MAX_JSON_NESTING):
+        raise WorkloadPackError(
+            f"{context}.expected_arguments nests deeper than {MAX_JSON_NESTING} levels"
+        )
+    parameters = next(t for t in tools if t["name"] == expected_tool)["parameters"]
+    properties = parameters.get("properties", {})
+    for key, value in expected_arguments.items():
+        if key not in properties:
+            raise WorkloadPackError(
+                f"{context}.expected_arguments[{key!r}] is not a property of "
+                f"{expected_tool!r}, so no valid call could carry it"
+            )
+        problems = validate_json_schema(value, properties[key])
+        if problems:
+            raise WorkloadPackError(
+                f"{context}.expected_arguments[{key!r}] does not satisfy its own "
+                f"property schema, so no valid call could match it: "
+                + "; ".join(problems)
+            )
+    return ToolCallSpec(
+        tools=tuple(tools),
+        expected_tool=expected_tool,
+        expected_arguments=dict(expected_arguments),
+    )
+
+
 def _declared_workload(data: Any, *, index: int) -> Workload:
     context = f"workloads[{index}]"
     if not isinstance(data, dict):
@@ -318,6 +400,8 @@ def _declared_workload(data: Any, *, index: int) -> Workload:
         )
     elif category is WorkloadCategory.JSON_SCHEMA:
         spec = _json_schema_spec(spec_data, context=spec_context)
+    elif category is WorkloadCategory.TOOL_CALL:
+        spec = _tool_call_spec(spec_data, context=spec_context)
     else:
         spec = _prose_reasoning_spec(spec_data, context=spec_context)
 

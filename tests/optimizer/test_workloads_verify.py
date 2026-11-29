@@ -1175,3 +1175,68 @@ def test_pack_edited_after_generation_fails_as_version_drift(tmp_path):
     assert any("workload pack 'my-pack' has v1+" in b for b in plan.blockers)
     assert result.verification.status == RowStatus.FAILED
     assert "version drift" in (result.verification.reason or "")
+
+
+def test_a_tool_call_row_is_unsupported_locally_and_never_loads_a_model(tmp_path):
+    pack = WorkloadPack.from_dict(
+        {
+            "schema_version": "1",
+            "pack_id": "tools",
+            "pack_version": "1",
+            "workloads": [
+                {
+                    "workload_id": "ping-call",
+                    "version": "1",
+                    "category": "tool_call",
+                    "title": "Ping",
+                    "base_prompt": "Call ping.\n",
+                    "spec": {
+                        "tools": [{"name": "ping", "parameters": {"type": "object"}}],
+                        "expected_tool": "ping",
+                    },
+                }
+            ],
+        }
+    )
+    output_dir = tmp_path / "matrix"
+    write_matrix(
+        generate_matrix(
+            model_id="local/test-model",
+            model_family="qwen3_next",
+            output_dir=str(output_dir),
+            workload_pack=pack,
+            context_tiers=(ContextTier.TIER_2K,),
+            mtp_depths=(2,),
+        )
+    )
+    manifest = MatrixManifest.read_json(output_dir / "manifest.json")
+    entry = next(
+        e for e in manifest.entries if e.decode_mode == DECODE_MODE_AUTOREGRESSIVE
+    )
+    binding = RunBinding(target_model_path=make_target_model(tmp_path))
+
+    def _factory_that_must_not_be_called():
+        raise AssertionError("a tool_call row must never load a model")
+
+    plan = plan_row(
+        entry,
+        manifest_dir=output_dir,
+        output_dir=tmp_path / "results",
+        binding=binding,
+        workload_pack=manifest.workload_pack,
+    )
+    result = execute_row(
+        entry,
+        manifest_dir=output_dir,
+        output_dir=tmp_path / "results",
+        model_id=manifest.model_id,
+        binding=binding,
+        resume=True,
+        runtime_factory=_factory_that_must_not_be_called,
+        workload_pack=manifest.workload_pack,
+    )
+
+    assert plan.unsupported is True
+    assert "workloads run-api" in (plan.unsupported_reason or "")
+    assert result.verification.status == RowStatus.UNSUPPORTED
+    assert "workloads run-api" in (result.verification.reason or "")

@@ -633,3 +633,14 @@ def test_abandon_budget_request_cli(
     assert "this request is abandoned" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         _invoke_cli(argv[:-2])
+
+
+def test_input_bound_counts_function_tools() -> None:
+    tool = {"type": "function", "function": {"name": "ping", "description": "é"}}
+    plain = api_budget.conservative_input_token_upper_bound("hi", None)
+    with_tools = api_budget.conservative_input_token_upper_bound(
+        "hi", None, tools=(tool,)
+    )
+    compact = json.dumps([tool], ensure_ascii=False, separators=(",", ":"))
+
+    assert with_tools - plain == len(compact.encode("utf-8"))

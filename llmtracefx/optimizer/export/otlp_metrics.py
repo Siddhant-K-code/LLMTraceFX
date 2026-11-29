@@ -167,7 +167,7 @@ _BASE_ATTRIBUTES = (
     "server.port",
 )
 _TOOL_CALL_FINISH_REASONS = frozenset({"tool_calls", "function_call"})
-_OUTPUT_EVENT_KINDS = frozenset({"content", "reasoning"})
+_OUTPUT_EVENT_KINDS = frozenset({"content", "reasoning", "tool_call"})
 
 
 @dataclass(frozen=True)
