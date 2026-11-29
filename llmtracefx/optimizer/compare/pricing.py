@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ...extras import extra_install_hint
+
 PRICING_MANIFEST_SCHEMA_VERSION = "1"
 
 #: ISO 4217 alphabetic codes are exactly three uppercase letters. Anything
@@ -426,9 +428,9 @@ class PricingManifest:
                 import yaml  # type: ignore[import-untyped]
             except ImportError as exc:
                 raise PricingError(
-                    "YAML pricing manifest requires PyYAML to be installed "
-                    "(`uv add pyyaml`); use a .json manifest instead if it is "
-                    "unavailable"
+                    "YAML pricing manifest requires PyYAML from the optional "
+                    f"'yaml' extra. Install it with {extra_install_hint('yaml')}, "
+                    "or use a .json manifest, which needs nothing"
                 ) from exc
             try:
                 data = yaml.safe_load(text)

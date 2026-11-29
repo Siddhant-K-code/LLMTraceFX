@@ -24,6 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from ...extras import extra_install_hint
 from ..schema import MetricProvenance
 from ..workloads.verify import RowStatus
 
@@ -47,7 +48,7 @@ class TunePolicyError(ValueError):
     """Raised when a tuning policy is invalid or malformed."""
 
 
-class TuneObjective(str, Enum):
+class TuneObjective(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     """The single ranking objective for one tuning run.
 
     Exactly one objective is used per run; this project never blends
@@ -341,9 +342,9 @@ class TunePolicy:
                 import yaml  # type: ignore[import-untyped]
             except ImportError as exc:
                 raise TunePolicyError(
-                    "YAML tune policy requires PyYAML to be installed "
-                    "(`uv add pyyaml`); use a .json policy instead if it is "
-                    "unavailable"
+                    "YAML tune policy requires PyYAML from the optional 'yaml' "
+                    f"extra. Install it with {extra_install_hint('yaml')}, or use "
+                    "a .json policy, which needs nothing"
                 ) from exc
             data = yaml.safe_load(text)
         elif suffix == ".json":
