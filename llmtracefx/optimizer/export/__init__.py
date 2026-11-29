@@ -9,6 +9,11 @@ from .otlp_metrics import (
     render_otlp_metrics_json_line,
 )
 from .perfetto import render_chrome_trace, render_chrome_trace_json
+from .perfetto_proto import (
+    PerfettoProtoTrace,
+    render_perfetto_proto,
+    render_sweep_perfetto_proto,
+)
 from .trace_model import (
     ExportError,
     TraceModel,
@@ -23,6 +28,7 @@ __all__ = [
     "ExportError",
     "MetricsExport",
     "MetricsRun",
+    "PerfettoProtoTrace",
     "TraceModel",
     "TraceSpan",
     "build_otlp_metrics",
@@ -34,6 +40,8 @@ __all__ = [
     "render_otlp_json_line",
     "render_otlp_metrics_json_line",
     "render_otlp_traces",
+    "render_perfetto_proto",
+    "render_sweep_perfetto_proto",
     "span_id",
     "trace_id",
 ]

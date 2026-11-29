@@ -185,6 +185,48 @@ record phase durations, so their phases are laid out back to back and marked
 `llmtracefx.span.placement=sequential_from_durations`. That layout is an
 assumption, not a measurement.
 
+### `export perfetto-proto`
+
+`export perfetto-proto` writes a native Perfetto protobuf trace (`Trace` of
+`TracePacket`s carrying `TrackEvent`s), for one record or for a whole
+`sweep.json`. Chrome JSON `X` slices must nest, so overlapping requests and
+power cannot share one view there; the protobuf format has named tracks,
+counter tracks and flows.
+
+- One run: the spans nest on "spans" lanes, the SSE events are instants, the
+  cumulative output characters are a `UNIT_COUNT` counter (the same values as
+  the JSON `C` events), and each GPU in `--gpu-energy` gets a power counter in
+  watts.
+- A sweep: one slice per point, one slice per request on same-named sibling
+  lanes so overlapping requests stack, a flow from each request's
+  `scheduled_offset_s` to its dispatch, a first token instant, a derived
+  requests in flight counter, and the power counters. Request times are the
+  point's `load_context.started_at_utc` plus the row offsets.
+
+NVML samples (`offset_ms`, `power_mw`) and dcgm-exporter samples
+(`scrape_end_offset_ms`, `power_w`) are both read, but only when the evidence
+window holds the whole run or sweep; the alignment assumption is written into
+each power track's description. Timestamps are nanoseconds
+on `BOOTTIME`, and a `ClockSnapshot` maps 0 to the earliest wall clock time. Track
+UUIDs and flow IDs are hashed from the run ID or sweep start, so the output is
+deterministic.
+
+The wire encoder is a few small pure Python functions, so no dependency is
+added. The `perfetto` package's `trace_builder` needs `protobuf` at run time,
+which is not worth a required dependency for one exporter. Field numbers were checked
+against google/perfetto `1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d` (v59.1):
+[`trace.proto`](https://github.com/google/perfetto/blob/1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d/protos/perfetto/trace/trace.proto),
+[`trace_packet.proto`](https://github.com/google/perfetto/blob/1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d/protos/perfetto/trace/trace_packet.proto),
+[`clock_snapshot.proto`](https://github.com/google/perfetto/blob/1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d/protos/perfetto/trace/clock_snapshot.proto),
+[`track_event.proto`](https://github.com/google/perfetto/blob/1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d/protos/perfetto/trace/track_event/track_event.proto),
+[`track_descriptor.proto`](https://github.com/google/perfetto/blob/1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d/protos/perfetto/trace/track_event/track_descriptor.proto),
+[`counter_descriptor.proto`](https://github.com/google/perfetto/blob/1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d/protos/perfetto/trace/track_event/counter_descriptor.proto) and
+[`debug_annotation.proto`](https://github.com/google/perfetto/blob/1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d/protos/perfetto/trace/track_event/debug_annotation.proto). Flows use
+`flow_ids` (47) and `terminating_flow_ids` (48), not the deprecated 36 and 42.
+The output was also parsed with that release's `perfetto_trace_pb2` and loaded
+in `trace_processor` v59.1 with no import errors. `export perfetto` is
+unchanged and stays as the fallback.
+
 ### `export otlp-metrics`
 
 `export otlp-metrics` aggregates API runs into one OTLP/JSON `MetricsData`
@@ -827,7 +869,8 @@ ignores and `--format burstgpt-sessions` groups by.
   counter tracks, async slices, flows and debug annotations, written with the
   pure Python `perfetto.trace_builder` (PyPI `perfetto` 0.59.1)
   ([`converting.md`](https://github.com/google/perfetto/blob/1e9c61e9844affd7dccd3d42d9ea9f3a3d10cf6d/docs/getting-started/converting.md)).
-  `export perfetto` writes Chrome JSON, where `X` slices must nest.
+  `export perfetto` writes Chrome JSON, where `X` slices must nest. Now
+  covered by `export perfetto-proto` (see "Built from this refresh").
 
 #### GPU telemetry
 
@@ -879,6 +922,10 @@ ignores and `--format burstgpt-sessions` groups by.
   `Session ID` and times later turns from `Timestamp` plus `Elapsed time`
   (follow up 14, checked against the
   [README at `d895a53`](https://github.com/HPMLL/BurstGPT/blob/d895a53bb7b8ec137d0d2fe203b335835a78c10a/README.md#schema)).
+- `export perfetto-proto`: a native Perfetto protobuf trace of one run or a
+  load sweep, with power and in-flight counter tracks, overlapping request
+  slices and dispatch lag flows. See
+  [`export perfetto-proto`](#export-perfetto-proto).
 - GenAI cache and reasoning token attributes: `export otlp` writes
   `gen_ai.usage.cache_read.input_tokens`,
   `gen_ai.usage.cache_write.input_tokens` and
@@ -1041,9 +1088,10 @@ Ranked by value to the evidence model against cost:
 11. **Native Ollama collector (M).** Its `/api/*` responses carry load,
     prompt and eval durations and the new cached count, which the OpenAI
     route drops. **Built as `collect-ollama` and `sweep-ollama`.**
-12. **Perfetto protobuf export (M to L).** Counter tracks, async slices and
-    flows would show power, sweeps and requests together; JSON stays as the
-    fallback.
+12. **Perfetto protobuf export (M to L). Built** as `export perfetto-proto`.
+    Counter tracks, overlapping request slices and flows show power, sweeps
+    and requests together; JSON stays as the fallback. See
+    [`export perfetto-proto`](#export-perfetto-proto).
 13. **AMD energy through `amdsmi` (M). Built.** It has a timestamped energy
     counter and a process list, so it fits the existing attribution model.
     See "Built from this refresh".

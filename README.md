@@ -290,7 +290,10 @@ relabelled as measurements.
 GenAI semantic conventions (`gen_ai.*`). The Collector `otlp_json_file` receiver
 can read it, and it can be POSTed to any OTLP/HTTP `/v1/traces` endpoint, so
 Jaeger, Tempo, Phoenix, or Langfuse can show it. `export perfetto` writes a
-Chrome trace for [ui.perfetto.dev](https://ui.perfetto.dev). Both outputs are
+Chrome trace for [ui.perfetto.dev](https://ui.perfetto.dev).
+`export perfetto-proto` writes a native Perfetto protobuf trace of one run or a
+whole load sweep, with GPU power and in-flight counter tracks and flows from
+each request's scheduled time to its dispatch. All outputs are
 deterministic: IDs derive from the `run_id`, and every timing keeps its
 provenance as a `llmtracefx.*` attribute. With `--api-evidence`, provider
 reported cache reads, cache writes and reasoning tokens are written as
@@ -1123,6 +1126,40 @@ uv run llmtracefx-optimizer export perfetto \
 Open `trace.json` in [ui.perfetto.dev](https://ui.perfetto.dev). Swap
 `perfetto` for `otlp` to get OTLP/JSON instead.
 
+`export perfetto-proto` writes the same run as a native Perfetto protobuf
+trace (TracePacket and TrackEvent), which also holds tracks the Chrome JSON
+format cannot:
+
+```bash
+uv run llmtracefx-optimizer export perfetto-proto \
+  --record output/local-vllm/record.json \
+  --api-evidence output/local-vllm/api_evidence.json \
+  --gpu-energy output/local-vllm/gpu_energy_evidence.json \
+  --output output/local-vllm/trace.pftrace
+
+uv run llmtracefx-optimizer export perfetto-proto \
+  --sweep output/sweep/ --gpu-energy output/sweep/gpu_energy_evidence.json \
+  --output output/sweep/sweep.pftrace
+```
+
+- One run: the spans, the SSE events as instants, the cumulative output
+  characters as a counter, and one power counter in watts per GPU from the
+  `--gpu-energy` samples.
+- A sweep (`sweep.json` or its directory): one slice per point, one slice per
+  request on shared lanes so overlapping requests stay visible, a flow from
+  each request's scheduled time to its dispatch (so dispatch lag is a drawn
+  arrow), a first token instant, a derived requests in flight counter, and
+  the power counters on the same clock.
+
+Power is drawn only when the evidence window holds the whole run (its
+`started_at` to `ended_at`) or the whole sweep.
+Samples are placed by the evidence's alignment assumption, which is in each
+power track's description. Anything left out is listed as
+`Not exported: ...`. No dependency is added; the encoder is pure Python and
+was checked against the Perfetto protos and `trace_processor` v59.1. The JSON
+`export perfetto` stays as the fallback for tools that only read Chrome
+traces.
+
 #### Exporting GenAI metrics
 
 ```bash
@@ -1388,8 +1425,8 @@ unavailable.
 
 To attach the energy to a record, save the evidence as
 `gpu_energy_evidence.json` next to its `record.json`. `gate` and
-`export otlp-metrics` read it from there, and `export otlp` or `perfetto`
-take it with `--gpu-energy FILE`. The record file is never rewritten. Only an
+`export otlp-metrics` read it from there, and `export otlp`, `perfetto` or
+`perfetto-proto` take it with `--gpu-energy FILE`. The record file is never rewritten. Only an
 attributable window that exited 0 and contains the whole run fills
 `power.energy` (the counter delta) and `power.average_power`; anything else is
 refused with a reason in `power.source.refused_reason`. The sampled power

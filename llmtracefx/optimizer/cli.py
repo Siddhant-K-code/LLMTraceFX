@@ -60,7 +60,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any, NoReturn, Protocol, TypeVar, cast, overload
 
-from .collectors._shared import atomic_write_text
+from .collectors._shared import atomic_write_bytes, atomic_write_text
 from .collectors.mlx import (
     MLXCollectionConfig,
     MLXCollectorError,
@@ -102,6 +102,7 @@ from .compare.report_html import render_compare_report_html
 from .doctor.speculative import diagnose_speculative_regression
 from .export import (
     ExportError,
+    PerfettoProtoTrace,
     build_otlp_metrics,
     build_trace,
     load_metrics_runs,
@@ -109,10 +110,16 @@ from .export import (
     render_chrome_trace_json,
     render_otlp_json_line,
     render_otlp_metrics_json_line,
+    render_perfetto_proto,
+    render_sweep_perfetto_proto,
 )
 from .gate import GateInputError, evaluate_gate, load_gate_inputs
 from .gpu_energy.cli import add_gpu_energy_parser
-from .gpu_energy.record_power import GpuEnergyEvidenceError, apply_gpu_energy
+from .gpu_energy.record_power import (
+    GpuEnergyEvidenceError,
+    apply_gpu_energy,
+    read_gpu_energy_evidence,
+)
 from .importers import (
     AIPERF_TOOL,
     GUIDELLM_TOOL,
@@ -140,7 +147,12 @@ from .instruments.workflow import (
     plan_trace,
     record_trace,
 )
-from .load.artifact import find_sweep_artifact, sweep_refusal
+from .load.artifact import (
+    SWEEP_FILE_NAME,
+    SWEEP_KIND,
+    find_sweep_artifact,
+    sweep_refusal,
+)
 from .load.backend_cli import add_backend_sweep_parsers
 from .load.cli import (
     add_server_reported_arguments,
@@ -828,6 +840,8 @@ def _cmd_server_metrics_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
+    if args.export_command == "perfetto-proto" and args.sweep is not None:
+        return _cmd_export_sweep_proto(args)
     for given in (args.record, args.api_evidence, args.server_metrics, args.gpu_energy):
         sweep = None if given is None else find_sweep_artifact(Path(given))
         if sweep is not None:
@@ -853,11 +867,31 @@ def _cmd_export(args: argparse.Namespace) -> int:
             server_evidence=server_evidence,
             include_paths=args.include_paths,
         )
+        if args.export_command == "perfetto-proto":
+            trace = render_perfetto_proto(
+                model,
+                gpu_energy=(
+                    None
+                    if args.gpu_energy is None
+                    else read_gpu_energy_evidence(Path(args.gpu_energy))[0]
+                ),
+                run_window=(
+                    None
+                    if record.ended_at is None
+                    else (record.started_at, record.ended_at)
+                ),
+            )
     except (SchemaValidationError, ExportError, GpuEnergyEvidenceError) as exc:
         print(f"Cannot export {args.record}: {exc}", file=sys.stderr)
         return 1
     if record.power.source is not None and record.power.source.refused_reason:
         print(f"GPU energy not used: {record.power.source.refused_reason}")
+    if args.export_command == "perfetto-proto":
+        if not _write_proto_trace(args, trace):
+            return 1
+        if not args.include_paths:
+            print("Local model paths were reduced to basenames; see --include-paths.")
+        return 0
     if args.export_command == "otlp":
         text = render_otlp_json_line(model)
         label = "OTLP/JSON trace"
@@ -873,6 +907,50 @@ def _cmd_export(args: argparse.Namespace) -> int:
     if not args.include_paths:
         print("Local model paths were reduced to basenames; see --include-paths.")
     return 0
+
+
+def _write_proto_trace(args: argparse.Namespace, trace: PerfettoProtoTrace) -> bool:
+    for note in trace.notes:
+        print(f"Not exported: {note}")
+    try:
+        atomic_write_bytes(Path(args.output), trace.data)
+    except OSError as exc:
+        print(
+            f"Could not write Perfetto protobuf trace to {args.output}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+    print(
+        f"Perfetto protobuf trace with {trace.slices} slices, "
+        f"{trace.counter_tracks} counter tracks and {trace.flows} flows "
+        f"written to {args.output}"
+    )
+    return True
+
+
+def _cmd_export_sweep_proto(args: argparse.Namespace) -> int:
+    for flag, given in (
+        ("--api-evidence", args.api_evidence),
+        ("--server-metrics", args.server_metrics),
+    ):
+        if given is not None:
+            print(f"Cannot export: {flag} applies to --record", file=sys.stderr)
+            return 1
+    sweep_path = Path(args.sweep)
+    if sweep_path.is_dir():
+        sweep_path = sweep_path / SWEEP_FILE_NAME
+    try:
+        sweep = read_json_artifact(sweep_path, expected_kind=SWEEP_KIND)
+        gpu_energy = (
+            None
+            if args.gpu_energy is None
+            else read_gpu_energy_evidence(Path(args.gpu_energy))[0]
+        )
+        trace = render_sweep_perfetto_proto(sweep, gpu_energy=gpu_energy)
+    except (ExportError, GpuEnergyEvidenceError) as exc:
+        print(f"Cannot export {sweep_path}: {exc}", file=sys.stderr)
+        return 1
+    return 0 if _write_proto_trace(args, trace) else 1
 
 
 def _cmd_export_metrics(args: argparse.Namespace) -> int:
@@ -3570,7 +3648,8 @@ def build_parser() -> argparse.ArgumentParser:
         "export",
         help=(
             "Export one ExperimentRecord as OTLP/JSON spans or a Chrome/"
-            "Perfetto trace, or many as OTLP/JSON GenAI histograms. "
+            "Perfetto trace, one record or a load sweep as a Perfetto "
+            "protobuf trace, or many records as OTLP/JSON GenAI histograms. "
             "Deterministic: IDs derive from run_id."
         ),
     )
@@ -3617,6 +3696,47 @@ def build_parser() -> argparse.ArgumentParser:
             help="Keep local model paths instead of reducing them to basenames",
         )
         export_format_parser.set_defaults(func=_cmd_export)
+    proto_parser = export_subparsers.add_parser(
+        "perfetto-proto",
+        help=(
+            "Native Perfetto protobuf (.pftrace): one run, or a load sweep with "
+            "every request, dispatch lag flows, in-flight and GPU power counters"
+        ),
+    )
+    proto_source = proto_parser.add_mutually_exclusive_group(required=True)
+    proto_source.add_argument("--record", help="ExperimentRecord JSON (record.json)")
+    proto_source.add_argument(
+        "--sweep",
+        help=f"{SWEEP_FILE_NAME} from `load sweep`, or the directory holding it",
+    )
+    proto_parser.add_argument(
+        "--api-evidence",
+        default=None,
+        help="collect-api api_evidence.json for the same run (adds phases)",
+    )
+    proto_parser.add_argument(
+        "--server-metrics",
+        default=None,
+        help=(
+            f"{SERVER_METRICS_EVIDENCE_NAME} or `server-metrics diff` "
+            "output whose window brackets the run"
+        ),
+    )
+    proto_parser.add_argument(
+        "--gpu-energy",
+        default=None,
+        help=(
+            "`gpu-energy record` evidence; its power samples become counter "
+            "tracks when its window brackets the run or sweep"
+        ),
+    )
+    proto_parser.add_argument("--output", required=True)
+    proto_parser.add_argument(
+        "--include-paths",
+        action="store_true",
+        help="Keep local model paths instead of reducing them to basenames",
+    )
+    proto_parser.set_defaults(func=_cmd_export)
     export_metrics_parser = export_subparsers.add_parser(
         "otlp-metrics",
         help=(
