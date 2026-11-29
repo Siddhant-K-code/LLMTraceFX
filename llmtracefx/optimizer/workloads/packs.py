@@ -126,6 +126,30 @@ def _require_string(
     return value
 
 
+def _reject_unencodable_text(data: Any) -> None:
+    """Refuse strings that cannot be hashed as UTF-8.
+
+    ``json.loads`` turns an escaped lone surrogate such as ``"\\ud800"`` into a
+    ``str`` that UTF-8 cannot encode, so the content digest would fail later.
+    """
+    stack = [data]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            stack.extend(value)
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+        elif isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise WorkloadPackError(
+                    "workload pack has a string with an unpaired surrogate escape "
+                    "(\\ud800 to \\udfff), which is not valid Unicode text"
+                ) from None
+
+
 def _reject_unknown_keys(
     data: Mapping[str, Any], allowed: frozenset[str], *, context: str
 ) -> None:
@@ -159,7 +183,7 @@ def _structured_json_spec(data: Mapping[str, Any], *, context: str) -> WorkloadS
                 f"{context}.field_types names {name!r}, which is not in "
                 "required_fields, so it would never be checked"
             )
-        if type_name not in _JSON_TYPE_NAMES:
+        if not isinstance(type_name, str) or type_name not in _JSON_TYPE_NAMES:
             raise WorkloadPackError(
                 f"{context}.field_types[{name!r}] is {type_name!r}; use one of "
                 f"{sorted(_JSON_TYPE_NAMES)}"
@@ -291,6 +315,7 @@ class WorkloadPack:
     def from_dict(cls, data: Any) -> WorkloadPack:
         if not isinstance(data, dict):
             raise WorkloadPackError("a workload pack must be a JSON object")
+        _reject_unencodable_text(data)
         _reject_unknown_keys(data, _PACK_KEYS, context="pack")
         if data.get("schema_version") != WORKLOAD_PACK_SCHEMA_VERSION:
             raise WorkloadPackError(

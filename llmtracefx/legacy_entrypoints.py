@@ -3,19 +3,23 @@
 Their third-party dependencies live in the optional ``legacy`` extra so the
 current toolkit installs with the standard library only. Each entry point
 checks for the modules its legacy code imports before importing it, and exits
-with an install hint instead of a ``ModuleNotFoundError`` traceback.
+with an install hint instead of a ``ModuleNotFoundError`` traceback. A
+third-party module missing from those lists is caught while the legacy code is
+imported and gets the same hint.
 """
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 from collections.abc import Sequence
+from typing import NoReturn
 
 LEGACY_EXTRA_EXIT_CODE = 2
 
 _ANALYZER_MODULES = ("aiohttp", "plotly")
-_SERVE_MODULES = ("fastapi", "uvicorn")
+_SERVE_MODULES = ("fastapi", "uvicorn", "aiohttp", "plotly", "multipart")
 _DASHBOARD_MODULES = ("streamlit", "plotly", "pandas", "numpy", "requests")
 
 
@@ -27,8 +31,11 @@ def missing_modules(modules: Sequence[str]) -> list[str]:
 def require_legacy_extra(command: str, modules: Sequence[str]) -> None:
     """Exit with an install hint when a legacy dependency is missing."""
     missing = missing_modules(modules)
-    if not missing:
-        return
+    if missing:
+        _exit_with_install_hint(command, missing)
+
+
+def _exit_with_install_hint(command: str, missing: Sequence[str]) -> NoReturn:
     print(
         f"{command} is a legacy command and needs the optional 'legacy' extra "
         f"(missing: {', '.join(missing)}).\n"
@@ -41,25 +48,30 @@ def require_legacy_extra(command: str, modules: Sequence[str]) -> None:
     raise SystemExit(LEGACY_EXTRA_EXIT_CODE)
 
 
+def _run_legacy(command: str, modules: Sequence[str], legacy_module: str) -> None:
+    require_legacy_extra(command, modules)
+    try:
+        main = importlib.import_module(legacy_module).main
+    except ModuleNotFoundError as exc:
+        missing = (exc.name or "").partition(".")[0]
+        if not missing or missing == "llmtracefx":
+            raise
+        _exit_with_install_hint(command, [missing])
+    main()
+
+
 def analyzer() -> None:
     """Run the legacy token trace analyzer (``llmtracefx``)."""
-    require_legacy_extra("llmtracefx", _ANALYZER_MODULES)
-    from .main import main
-
-    main()
+    _run_legacy("llmtracefx", _ANALYZER_MODULES, "llmtracefx.main")
 
 
 def serve() -> None:
     """Run the legacy FastAPI surface (``llmtracefx-serve``)."""
-    require_legacy_extra("llmtracefx-serve", _SERVE_MODULES)
-    from .api.serve import main
-
-    main()
+    _run_legacy("llmtracefx-serve", _SERVE_MODULES, "llmtracefx.api.serve")
 
 
 def dashboard() -> None:
     """Run the legacy Streamlit dashboard (``llmtracefx-dashboard``)."""
-    require_legacy_extra("llmtracefx-dashboard", _DASHBOARD_MODULES)
-    from .realtime_dashboard import main
-
-    main()
+    _run_legacy(
+        "llmtracefx-dashboard", _DASHBOARD_MODULES, "llmtracefx.realtime_dashboard"
+    )

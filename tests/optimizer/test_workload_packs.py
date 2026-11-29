@@ -130,6 +130,14 @@ def test_editing_a_workload_without_a_version_bump_changes_its_version():
             "use one of",
         ),
         (
+            with_workload(
+                0,
+                spec={"required_fields": ["id"], "field_types": {"id": []}},
+            ),
+            "use one of",
+        ),
+        (with_workload(0, title="\ud800"), "unpaired surrogate"),
+        (
             with_workload(0, spec={"required_fields": [], "field_types": {}}),
             "non-empty list",
         ),
