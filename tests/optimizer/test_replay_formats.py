@@ -982,5 +982,6 @@ def test_bailian_refusals(
 def test_bailian_refuses_block_size_and_exclude_failed() -> None:
     with pytest.raises(TraceFormatError, match="16-token blocks"):
         parse_trace(BAILIAN, "bailian", block_size=32)
+    assert parse_trace(BAILIAN, "bailian", block_size=16).block_size == 16
     with pytest.raises(TraceFormatError, match="--exclude-failed applies"):
         parse_trace(BAILIAN, "bailian", exclude_failed=True)

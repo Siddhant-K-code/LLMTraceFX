@@ -1436,8 +1436,8 @@ the times the trace records. Eight formats are read, each named with
   prefix was seen earlier count as reusable. The trace records no request end
   and no cached tokens, so a later turn waits for the previous one and its
   own recorded start, and both are recorded as unresolved. `type` is counted,
-  not filtered. `--block-size` other than 16 is refused. The files are Git
-  LFS objects, so download them from `media.githubusercontent.com`, not
+  not filtered. Leave `--block-size` out or pass 16. The files are Git LFS
+  objects, so download them from `media.githubusercontent.com`, not
   `raw.githubusercontent.com`.
 
 ```bash

@@ -609,7 +609,11 @@ def parse_trace(
         raise TraceFormatError(
             f"unknown trace format {fmt!r}; expected one of {', '.join(TRACE_FORMATS)}"
         )
-    if fmt != MOONCAKE and block_size != MOONCAKE_BLOCK_SIZE:
+    if (
+        fmt != MOONCAKE
+        and block_size != MOONCAKE_BLOCK_SIZE
+        and not (fmt == BAILIAN and block_size == BAILIAN_BLOCK_SIZE)
+    ):
         raise TraceFormatError(
             "--block-size applies to the mooncake format only"
             + ("; a Weka trace declares its block_size" if fmt == WEKA else "")
