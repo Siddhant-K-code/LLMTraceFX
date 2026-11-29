@@ -1014,6 +1014,14 @@ def _cmd_export_benchmark_report(args: argparse.Namespace) -> int:
         print(f"Cannot export a Benchmark Report: {exc}", file=sys.stderr)
         return 1
     output_dir = Path(args.output_dir)
+    existing = sorted(output_dir.glob("benchmark_report_v0_2_p*.json"))
+    if existing:
+        print(
+            f"{output_dir} already holds Benchmark Reports ({existing[0].name}); "
+            "use a new --output-dir so reports from different sweeps do not mix",
+            file=sys.stderr,
+        )
+        return 1
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         for point in built.points:

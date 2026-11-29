@@ -244,6 +244,9 @@ def test_cli_writes_one_file_per_point(
     for name in files:
         _assert_valid(json.loads((out / name).read_text(encoding="utf-8")))
     assert "2 Benchmark Report v0.2 files" in capsys.readouterr().out
+    # A second export into the same directory would mix two sweeps' points.
+    assert args.func(args) == 1
+    assert "already holds Benchmark Reports" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

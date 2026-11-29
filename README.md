@@ -665,7 +665,8 @@ uv run llmtracefx-optimizer sweep-api --run-id sweep \
 
 Requests in a sweep overlap, so its numbers describe the server under that
 load, not any single request. A sweep writes `sweep.json` and no
-`record.json`, and `gate`, `compare` and `export` refuse it. Failed requests
+`record.json`. `gate`, `compare` and the single-request exports refuse it,
+and `export benchmark-report` reads it. Failed requests
 count against goodput, and a value that cannot be checked is withheld with a
 reason. Each percentile gets a distribution-free 95% confidence interval when
 there are enough requests (p95 needs 72, p99 needs 368), and

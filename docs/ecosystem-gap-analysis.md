@@ -547,9 +547,9 @@ withheld when any request lacks a provider token count.
 
 Requests in a sweep overlap, so a sweep is its own artifact kind,
 `llmtracefx.load_sweep`, with an `attribution` block that lists what it can
-and cannot claim. It writes no `record.json`, and `gate`, `compare` and
-`export` refuse sweep artifacts rather than mix them with single-request
-records. Values keep the existing provenance labels.
+and cannot claim. It writes no `record.json`, and `gate`, `compare` and the
+single-request exports refuse sweep artifacts rather than mix them with
+single-request records. Values keep the existing provenance labels.
 
 Each point also carries scheduling diagnostics (dispatch lag, closed loop slot
 refill, arrivals held by the in-flight cap, client CPU use) and is marked

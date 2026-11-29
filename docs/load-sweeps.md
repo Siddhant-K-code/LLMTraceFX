@@ -169,7 +169,7 @@ change the exit code.
 Three more commands run the same sweep through a backend's native interface
 instead of an OpenAI-compatible API. They use the same dispatcher, load flags, goodput, scheduling
 diagnostics and `sweep.json` layout as `sweep-api`, and `gate`, `compare`
-and `export` refuse their output in the same way. Each `attribution` block
+and the single-request exports refuse their output in the same way. Each `attribution` block
 gets a `backend` entry that names the backend, the pinned upstream commit,
 what the backend reported about itself and the in-flight limit it supports.
 
@@ -455,7 +455,8 @@ or degraded scheduling; the report keeps the point and scheduling status in
 
 `sweep_plan.json` and single-request `record.json` files are refused: a plan
 sent nothing, and a record has no shared offered load for a report to
-describe. The endpoint URL is not written.
+describe. The endpoint URL is not written. An output directory that already
+holds Benchmark Reports is refused, so points from two sweeps never mix.
 
 ## Definitions
 
