@@ -12,6 +12,10 @@ from typing import Any
 
 from ..collectors._shared import atomic_write_text
 from ..schema import utc_now_iso
+from .amd_capability import check_amdsmi_capability, probe_amdsmi_capability
+from .amd_evidence import build_amdsmi_evidence
+from .amd_smi import AmdsmiBackend, load_amdsmi_backend
+from .amd_window import record_amdsmi_window
 from .capability import (
     capability_exit_code,
     check_capability,
@@ -40,15 +44,18 @@ backend_factory: Callable[[], NvmlBackend] = load_backend
 run_window: Callable[..., Any] = record_window
 scraper_factory: Callable[[str], Scraper] = http_scraper
 run_dcgm_window: Callable[..., Any] = record_dcgm_window
+amdsmi_backend_factory: Callable[[], AmdsmiBackend] = load_amdsmi_backend
+run_amdsmi_window: Callable[..., Any] = record_amdsmi_window
 
 EXIT_INTERRUPTED = 130
 
 NVML = "nvml"
 DCGM_EXPORTER = "dcgm-exporter"
-SOURCES = (NVML, DCGM_EXPORTER)
+AMDSMI = "amdsmi"
+SOURCES = (NVML, DCGM_EXPORTER, AMDSMI)
 
-#: ``record`` flags that only one source uses, as ``(dest, flag)``.
-_NVML_ONLY = (
+#: ``record`` flags only the sources that poll this host use, as ``(dest, flag)``.
+_LOCAL_ONLY = (
     ("power_sample_interval_ms", "--power-sample-interval-ms"),
     ("gpu_pid", "--gpu-pid"),
 )
@@ -100,8 +107,13 @@ def _cmd_capability(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        capability = check_capability(backend_factory)
-        code = capability_exit_code(capability)
+        if args.source == AMDSMI:
+            label = "amdsmi"
+            capability = check_amdsmi_capability(amdsmi_backend_factory)
+            code = 0 if capability.is_supported else 3
+        else:
+            capability = check_capability(backend_factory)
+            code = capability_exit_code(capability)
     text = json.dumps(capability.as_dict(), indent=2) + "\n"
     if args.output:
         try:
@@ -155,7 +167,7 @@ def _summary(evidence: dict[str, Any]) -> list[str]:
 def _misplaced_flags(args: argparse.Namespace) -> str | None:
     flags: tuple[tuple[str, str], ...]
     if args.source == DCGM_EXPORTER:
-        flags, owner = _NVML_ONLY, NVML
+        flags, owner = _LOCAL_ONLY, f"{NVML} or --source {AMDSMI}"
     else:
         flags, owner = _DCGM_ONLY, DCGM_EXPORTER
     used = [flag for dest, flag in flags if getattr(args, dest) not in (None, [])]
@@ -194,6 +206,8 @@ def _cmd_record(args: argparse.Namespace) -> int:
     if any(pid <= 0 for pid in args.gpu_pid):
         print("--gpu-pid must be a positive process id", file=sys.stderr)
         return 1
+    if args.source == AMDSMI:
+        return _record_amdsmi(args, command, output)
 
     try:
         backend = backend_factory()
@@ -240,6 +254,64 @@ def _cmd_record(args: argparse.Namespace) -> int:
         backend.shutdown()
 
     evidence = build_evidence(
+        record,
+        [known[index] for index in selected],
+        versions=capability.versions,
+        argv=command,
+        started_at=started_at,
+        ended_at=ended_at,
+        assume_isolated=args.assume_isolated,
+        gpu_pids=args.gpu_pid,
+    )
+    return _finish(output, evidence, record.exit_code)
+
+
+def _record_amdsmi(args: argparse.Namespace, command: list[str], output: Path) -> int:
+    try:
+        backend = amdsmi_backend_factory()
+        backend.init()
+    except NvmlUnavailable as exc:
+        print(f"amdsmi unavailable ({exc.state}): {exc}", file=sys.stderr)
+        return 3
+    try:
+        capability = probe_amdsmi_capability(backend)
+        if not capability.is_supported:
+            print(
+                f"amdsmi unavailable ({capability.state}): {capability.message}",
+                file=sys.stderr,
+            )
+            return 3
+        known = {device.index: device for device in capability.devices}
+        selected = sorted(set(args.device)) if args.device else sorted(known)
+        unknown = [index for index in selected if index not in known]
+        if unknown:
+            print(
+                f"no GPU with index {', '.join(map(str, unknown))}. "
+                f"amdsmi lists {len(known)} GPU(s)",
+                file=sys.stderr,
+            )
+            return 1
+        started_at = utc_now_iso()
+        try:
+            record = run_amdsmi_window(
+                backend,
+                selected,
+                command,
+                interval_ms=args.power_sample_interval_ms,
+                max_samples=args.max_samples,
+                gpu_pids=args.gpu_pid,
+            )
+        except OSError as exc:
+            print(f"Failed to start {command[0]}: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("Interrupted. No evidence was written.", file=sys.stderr)
+            return EXIT_INTERRUPTED
+        ended_at = utc_now_iso()
+    finally:
+        backend.shutdown()
+
+    evidence = build_amdsmi_evidence(
         record,
         [known[index] for index in selected],
         versions=capability.versions,
@@ -354,8 +426,9 @@ def _add_source(parser: argparse.ArgumentParser) -> None:
         choices=SOURCES,
         default=NVML,
         help=(
-            "Where readings come from: NVML on this host, or an NVIDIA "
-            "dcgm-exporter /metrics endpoint (default: %(default)s)"
+            "Where readings come from: NVML on this host, an NVIDIA "
+            "dcgm-exporter /metrics endpoint, or AMD SMI (amdsmi) on this "
+            "host (default: %(default)s)"
         ),
     )
     parser.add_argument(
@@ -369,7 +442,7 @@ def add_gpu_energy_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser(
         "gpu-energy",
         help=(
-            "NVIDIA GPU energy and power through NVML or dcgm-exporter: "
+            "GPU energy and power through NVML, dcgm-exporter or AMD SMI: "
             "capability report and a measured window around one command"
         ),
     )
@@ -408,23 +481,27 @@ def add_gpu_energy_parser(subparsers: Any) -> None:
         action="append",
         default=[],
         help=(
-            "GPU index to measure (NVML index, or the exporter's gpu label). "
-            "Repeatable. Default: every GPU."
+            "GPU index to measure (NVML or amdsmi index, or the exporter's "
+            "gpu label). Repeatable. Default: every GPU."
         ),
     )
     record.add_argument(
         "--power-sample-interval-ms",
         type=float,
         default=None,
-        help=f"NVML power polling interval (default: {DEFAULT_INTERVAL_MS})",
+        help=(
+            "NVML power polling interval, or the amdsmi energy counter "
+            f"polling interval (default: {DEFAULT_INTERVAL_MS})"
+        ),
     )
     record.add_argument(
         "--max-samples",
         type=int,
         default=DEFAULT_MAX_SAMPLES,
         help=(
-            "Power samples kept per device. Reaching it refuses the sampled "
-            "values (default: %(default)s)"
+            "Power samples, or amdsmi energy polls, kept per device. Reaching "
+            "it refuses the sampled values, or the amdsmi energy "
+            "(default: %(default)s)"
         ),
     )
     record.add_argument(

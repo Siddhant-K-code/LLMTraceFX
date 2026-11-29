@@ -183,6 +183,32 @@ class WindowRecord:
 _RANK = {ALLOWED: 3, FOREIGN: 2, NOT_VISIBLE: 1, ANCESTRY_UNKNOWN: 0}
 
 
+def observe_process(
+    checks: ProcessChecks,
+    process_table: ProcessTable,
+    roots: frozenset[int],
+    *,
+    pid: int,
+    device: int,
+    seen_by: str,
+    offset_ms: float,
+) -> None:
+    """Classify one GPU process sighting and merge it into ``checks``."""
+    classification = process_table.classify(pid, roots)
+    seen = checks.processes.get(pid)
+    if seen is None:
+        checks.processes[pid] = ObservedProcess(
+            pid, classification, {device}, offset_ms, {seen_by}
+        )
+        return
+    seen.devices.add(device)
+    seen.seen_by.add(seen_by)
+    # A process seen once as a descendant of the command stays
+    # attributed even if it is orphaned before a later check.
+    if _RANK[classification] > _RANK[seen.classification]:
+        seen.classification = classification
+
+
 class _Recorder:
     def __init__(
         self,
@@ -257,19 +283,15 @@ class _Recorder:
         device.samples.append((self.offset_ms(), milliwatts))
 
     def _observe(self, pid: int, device: int, seen_by: str) -> None:
-        classification = self.process_table.classify(pid, self.roots)
-        seen = self.processes.processes.get(pid)
-        if seen is None:
-            self.processes.processes[pid] = ObservedProcess(
-                pid, classification, {device}, self.offset_ms(), {seen_by}
-            )
-            return
-        seen.devices.add(device)
-        seen.seen_by.add(seen_by)
-        # A process seen once as a descendant of the command stays
-        # attributed even if it is orphaned before a later check.
-        if _RANK[classification] > _RANK[seen.classification]:
-            seen.classification = classification
+        observe_process(
+            self.processes,
+            self.process_table,
+            self.roots,
+            pid=pid,
+            device=device,
+            seen_by=seen_by,
+            offset_ms=self.offset_ms(),
+        )
 
     def _utilization(self, device: DeviceReadings) -> None:
         if device.utilization_unavailable is not None:

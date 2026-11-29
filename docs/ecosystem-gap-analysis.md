@@ -848,7 +848,7 @@ ignores and `--format burstgpt-sessions` groups by.
 - AMD: `amdsmi_get_energy_count` returns the energy accumulator with its own
   timestamp, and `amdsmi_get_gpu_process_list` gives a process list
   ([`amdsmi_interface.py`](https://github.com/ROCm/amdsmi/blob/1e91f3c1527617066f50c22f9ec4368fe82e1a3c/py-interface/amdsmi_interface.py#L4269-L4288)).
-  `gpu-energy` is NVIDIA only.
+  Now built as `gpu-energy --source amdsmi`, see "Built from this refresh".
 
 #### Not gaps
 
@@ -923,6 +923,28 @@ ignores and `--format burstgpt-sessions` groups by.
   classifies PIDs seen only there, so a process between polls contaminates
   the window instead of being missed (follow up 4, checked against
   [nvidia-ml-py 13.615.71](https://pypi.org/project/nvidia-ml-py/13.615.71/)).
+- AMD energy through amdsmi (follow up 13): `gpu-energy capability` and
+  `record` take `--source amdsmi`. `record` polls `amdsmi_get_energy_count`
+  and keeps every accumulator read with its driver timestamp. `energy` is
+  the sum of the deltas times the reported `counter_resolution`
+  (`measured_native`) and `average_power` divides it by the driver timestamp
+  span. A backward step counts as one 32 bit wrap only when the implied
+  power stays under twice the power cap; otherwise it is refused as
+  `counter_reset`, and a step that could hide a whole wrap is refused as
+  `step_could_hide_wrap`. `amdsmi_get_gpu_process_list` feeds the same
+  attribution as NVML, and compute partitioning other than SPX makes the
+  window `unverifiable`. Checked against amdsmi `1e91f3c` (rocm-7.2.4):
+  [`amdsmi_get_energy_count`](https://github.com/ROCm/amdsmi/blob/1e91f3c1527617066f50c22f9ec4368fe82e1a3c/py-interface/amdsmi_interface.py#L4269-L4288),
+  [`amdsmi_get_gpu_process_list`](https://github.com/ROCm/amdsmi/blob/1e91f3c1527617066f50c22f9ec4368fe82e1a3c/py-interface/amdsmi_interface.py#L2964-L3004),
+  the unit and timestamp docs in
+  [`amdsmi.h`](https://github.com/ROCm/amdsmi/blob/1e91f3c1527617066f50c22f9ec4368fe82e1a3c/include/amd_smi/amdsmi.h#L3266-L3299),
+  the 15.3 uJ resolution in
+  [`rocm_smi.cc`](https://github.com/ROCm/amdsmi/blob/1e91f3c1527617066f50c22f9ec4368fe82e1a3c/rocm_smi/src/rocm_smi.cc#L65)
+  and the joule conversion in
+  [`amdsmi_commands.py`](https://github.com/ROCm/amdsmi/blob/1e91f3c1527617066f50c22f9ec4368fe82e1a3c/amdsmi_cli/amdsmi_commands.py#L2540-L2542).
+  The 32 bit counter and the 2^-16 J unit come from Linux v6.12
+  [`kgd_pp_interface.h`](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/drivers/gpu/drm/amd/include/kgd_pp_interface.h#L500),
+  so the evidence notes the energy can read about 0.27% high.
 - dcgm-exporter collect interval: `power_sampling.collect_interval` records
   the interval and its basis, and each bracket states
   `expected_max_overhead_ms` and `min_command_ms_for_required_share`
@@ -1006,8 +1028,9 @@ Ranked by value to the evidence model against cost:
 12. **Perfetto protobuf export (M to L).** Counter tracks, async slices and
     flows would show power, sweeps and requests together; JSON stays as the
     fallback.
-13. **AMD energy through `amdsmi` (M).** It has a timestamped energy counter
-    and a process list, so it fits the existing attribution model.
+13. **AMD energy through `amdsmi` (M). Built.** It has a timestamped energy
+    counter and a process list, so it fits the existing attribution model.
+    See "Built from this refresh".
 14. **Azure Copilot agent traces, Bailian traces and BurstGPT sessions in
     `replay` (M, M, S).** These are the newest public traces with sessions
     and cached token counts. **BurstGPT sessions built** as

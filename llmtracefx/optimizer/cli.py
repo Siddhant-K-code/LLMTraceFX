@@ -19,8 +19,9 @@ Subcommands:
     gate             CI performance gate: compare candidate runs with
                      baseline runs; exit 0 pass, 1 regression, 2 inconclusive.
     native-mtp       Native Qwen MTP capability report / evidence collection.
-    gpu-energy       NVIDIA GPU energy and power through NVML (optional
-                     `nvml` extra): capability report and a measured window.
+    gpu-energy       GPU energy and power through NVML (optional `nvml`
+                     extra), dcgm-exporter, or AMD amdsmi: capability
+                     report and a measured window.
     instruments      Apple Instruments (xctrace) capability report, dry-run
                      plan, Metal trace recording, and trace import.
     parse-llama-cpp  Convert llama.cpp text output into a canonical ExperimentRecord.
