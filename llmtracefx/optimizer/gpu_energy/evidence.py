@@ -37,6 +37,7 @@ from .window import (
     SEEN_BY_PROCESS_LIST,
     DeviceReadings,
     ObservedProcess,
+    ProcessChecks,
     WindowRecord,
 )
 
@@ -378,7 +379,42 @@ def _attribution(
     assume_isolated: bool,
     gpu_pids: Sequence[int],
 ) -> dict[str, Any]:
-    checks = record.processes
+    mig = [device.index for device in devices if device.mig_enabled]
+    shared = None
+    if mig:
+        shared = (
+            f"MIG is enabled on GPU {', '.join(map(str, mig))}, so other "
+            "instances share the device wide readings"
+        )
+    return attribute_processes(
+        record.processes,
+        record.allowed_roots,
+        lister="NVML",
+        shared_devices=shared,
+        utilization_source=UTILIZATION_SOURCE,
+        utilization_gap=_utilization_gap(record),
+        assume_isolated=assume_isolated,
+        gpu_pids=gpu_pids,
+    )
+
+
+def attribute_processes(
+    checks: ProcessChecks,
+    allowed_roots: frozenset[int],
+    *,
+    lister: str,
+    shared_devices: str | None,
+    utilization_source: str | None,
+    utilization_gap: str | None,
+    assume_isolated: bool,
+    gpu_pids: Sequence[int],
+) -> dict[str, Any]:
+    """Decide whether a window's GPU work belongs to the command.
+
+    ``lister`` names the library that listed GPU processes, and
+    ``shared_devices`` says why other work could share the device wide
+    readings unseen (MIG, a compute partition), or is ``None``.
+    """
     observed = sorted(checks.processes.values(), key=lambda p: p.pid)
     by_class: dict[str, list[int]] = {}
     for process in observed:
@@ -391,7 +427,6 @@ def _attribution(
     listed_not_visible = [
         pid for pid in by_class.get(NOT_VISIBLE, []) if pid not in vanished
     ]
-    utilization_gap = _utilization_gap(record)
 
     status: str
     if by_class.get(FOREIGN):
@@ -411,7 +446,7 @@ def _attribution(
         problems: list[str] = []
         if checks.listing_errors:
             errors = ", ".join(sorted(checks.listing_errors))
-            problems.append(f"NVML process listing failed ({errors})")
+            problems.append(f"{lister} process listing failed ({errors})")
         if listed_not_visible:
             problems.append(
                 f"{_plural(len(listed_not_visible), 'listed process')} "
@@ -426,16 +461,12 @@ def _attribution(
             )
         if by_class.get(ANCESTRY_UNKNOWN):
             problems.append("process ancestry cannot be read on this platform")
-        mig = [device.index for device in devices if device.mig_enabled]
-        if mig:
-            problems.append(
-                f"MIG is enabled on GPU {', '.join(map(str, mig))}, so other "
-                "instances share the device wide readings"
-            )
+        if shared_devices is not None:
+            problems.append(shared_devices)
         if not by_class.get(ALLOWED):
             problems.append(
-                "NVML never listed the command, its children or a --gpu-pid "
-                "as a GPU process"
+                f"{lister} never listed the command, its children or a "
+                "--gpu-pid as a GPU process"
             )
         if problems:
             status = OPERATOR_ASSERTED if assume_isolated else UNVERIFIABLE
@@ -456,7 +487,7 @@ def _attribution(
         "reason": reason,
         "process_checks": checks.checks,
         "listing_errors": dict(sorted(checks.listing_errors.items())),
-        "allowed_roots": sorted(record.allowed_roots),
+        "allowed_roots": sorted(allowed_roots),
         "gpu_pids": sorted(gpu_pids),
         "assume_isolated": assume_isolated,
         "processes": [
@@ -470,8 +501,8 @@ def _attribution(
             for process in observed
         ],
         "utilization": {
-            "source": UTILIZATION_SOURCE,
-            "complete": utilization_gap is None,
+            "source": utilization_source,
+            "complete": utilization_source is not None and utilization_gap is None,
             "gap": utilization_gap,
             "seen_only_by_utilization": [
                 process.pid for process in observed if _utilization_only(process)

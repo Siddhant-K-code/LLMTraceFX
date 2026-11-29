@@ -259,7 +259,8 @@ relabelled as measurements.
 - **NVIDIA GPU energy (NVML):** run one command and record device wide GPU
   energy from the driver's energy counter, plus sampled power. Totals are only
   highlighted when no other process used the GPU during the window. A running
-  dcgm-exporter can be read instead with `--source dcgm-exporter`.
+  dcgm-exporter can be read instead with `--source dcgm-exporter`, and AMD
+  GPUs with `--source amdsmi`.
 - **Native Qwen MTP:** emit a capability report and an explicit unsupported
   record when the installed stack cannot produce trustworthy native-MTP
   evidence.
@@ -910,6 +911,7 @@ uv run llmtracefx-optimizer optimize \
 | Local MLX collection | macOS on arm64, MLX, MLX-LM, and an existing local model directory | `uv sync --locked --extra mlx` |
 | Metal and `xctrace` | macOS, full Xcode command-line tools, and a locally available Instruments template | `uv run llmtracefx-optimizer instruments capability` |
 | NVIDIA GPU energy | Linux or Windows with an NVIDIA driver, and the optional `nvml` extra | `uv sync --locked --extra nvml`, then `uv run llmtracefx-optimizer gpu-energy capability` |
+| AMD GPU energy | Linux bare metal with ROCm and its `amdsmi` Python package | `uv pip install /opt/rocm/share/amd_smi`, then `uv run llmtracefx-optimizer gpu-energy capability --source amdsmi` |
 | Hosted API collection | An HTTPS OpenAI-compatible endpoint and a provider key stored in an environment variable | Use `collect-api --dry-run` before making a request |
 | Modal planning | No Modal account or SDK is required | `uv run llmtracefx-deploy plan --help` |
 | Modal execution | An approved plan, current price inputs, Modal account and auth, optional `modal` extra, proxy auth token, pinned model revision, and pinned serving image | `uv sync --locked --extra modal` (the constraint is still `>=1.0.5`, but the lock now resolves `modal==1.6.4`) |
@@ -1415,6 +1417,44 @@ long the command would have to run. Power is
 listed per scrape but not integrated, and the window is `unverifiable`
 because the exporter has no process list. In a record, its evidence fills
 only `power.energy`, and only with `--assume-isolated`.
+
+### AMD GPU energy (amdsmi)
+
+On Linux bare metal with ROCm, pass `--source amdsmi` to `capability` or
+`record`. Install the `amdsmi` package that ships with ROCm, or the PyPI
+release that matches your ROCm version:
+
+```bash
+uv pip install /opt/rocm/share/amd_smi
+uv run llmtracefx-optimizer gpu-energy capability --source amdsmi
+
+uv run llmtracefx-optimizer gpu-energy record --source amdsmi \
+  --output output/gpu-energy.json \
+  -- python my_inference.py
+```
+
+`record` reads `amdsmi_get_energy_count` on each GPU before the command,
+every `--power-sample-interval-ms` while it runs, and after it exits.
+`energy` is the sum of the accumulator deltas times the
+`counter_resolution` the library reports, labelled `measured_native`, and
+`average_power` divides it by the span of the driver timestamps. Every read
+is kept in `energy_counter`. ROCm SMI reports 15.3 uJ per count while the
+kernel documents 2^-16 J, so the energy can read about 0.27% high.
+
+Some GPUs keep a 32 bit counter. A step that goes backwards counts as one
+wrap only when the power it implies stays under twice the power cap (3000 W
+when the cap is unknown); otherwise `energy` is refused as `counter_reset`.
+An interval long enough to hide a whole wrap is refused as
+`step_could_hide_wrap`. There are no power samples, so
+`sampled_power_integral` is always `null`.
+
+Each tick also reads `amdsmi_get_gpu_process_list`, and a process that is
+not the command or one of its children makes the window `contaminated`.
+amdsmi has no per process samples between lists, so a short process that
+starts and exits between two ticks is not seen, and the attribution reason
+says so. With compute partitioning (anything but SPX) the window is
+`unverifiable`. The evidence fills a record the same way as NVML evidence.
+Exit codes match NVML, with 3 when amdsmi is unavailable.
 
 ## Verify, tune, and optimize
 
