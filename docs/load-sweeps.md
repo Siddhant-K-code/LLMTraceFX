@@ -120,6 +120,9 @@ Options worth knowing:
   (default 10).
 - `--stream-include-usage` asks the server for token usage in the stream.
   Without token counts, TPOT and token goodput are not available.
+- `--client-tokenizer` and `--pricing` add token reconciliation and cost per
+  token to each point. See
+  [Token reconciliation and cost per token](#token-reconciliation-and-cost-per-token).
 
 Remote endpoints are refused unless you pass `--allow-remote-load`. Only
 `localhost`, `*.localhost` and loopback addresses count as local. A sweep
@@ -142,7 +145,10 @@ is false and `summary.interrupted` is true). Each point has:
   server's own numbers (see [Per-request server numbers](#per-request-server-numbers));
 - `warmup`, only with `--warmup-requests`: how many requests were warmup,
   how many succeeded, and which summaries leave them out. Each request row
-  then has a `warmup` flag.
+  then has a `warmup` flag;
+- `token_reconciliation`, only when a client token count exists, and
+  `cost`, only with `--pricing`. See
+  [Token reconciliation and cost per token](#token-reconciliation-and-cost-per-token).
 
 Every latency distribution carries `confidence_intervals` for p50, p90, p95
 and p99. See [Confidence intervals](#confidence-intervals).
@@ -583,6 +589,62 @@ TensorRT-LLM sends its event after `[DONE]`. The client's completion time is
 taken at `[DONE]`, so waiting for the event does not add to `e2e_ms`. The
 wait is capped at 5 seconds and 256 KiB, and a broken or missing event
 leaves the request successful with no TensorRT-LLM values.
+
+## Token reconciliation and cost per token
+
+A request row can hold two counts of the same tokens: the server's or
+provider's (`prompt_tokens`, `output_tokens`, labelled `provider_reported`)
+and this client's own (`client_prompt_tokens`, `client_output_tokens`).
+
+- `sweep-api --client-tokenizer ID_OR_PATH` counts each request's messages
+  and answer text with a Hugging Face tokenizer (needs the `tokenizer`
+  extra, same loader as `replay --tokenizer`). These counts are labelled
+  `tokenizer_exact`, and the tokenizer's identity and file hash go in
+  `workload.client_tokenizer`. Counting runs after each response, outside
+  every latency.
+- `sweep-llama-cpp` always counts the token ids llama.cpp streams with
+  `return_tokens`, labelled `stream_token_ids_counted`. A stream where any
+  chunk sent text without its ids has no count.
+
+When a point has any client count, its `token_reconciliation` block holds,
+for `prompt` and `output`: both provenance labels, how many succeeded
+measured requests had both counts, one count or neither, both totals over
+the requests that had both, `server_minus_client_total`,
+`requests_differing`, and the per-request difference (min, median, max,
+mean). Neither count replaces the other, and a missing count is never
+filled in from the other side.
+
+What a difference means:
+
+- Prompt: the client counts text only, without the chat template or special
+  tokens, so the server count is expected to be higher. The difference is
+  that overhead.
+- Output: requests that streamed reasoning, or whose usage reported
+  reasoning tokens, are counted as `not_comparable`, because the server
+  count includes reasoning and the client's does not.
+  On llama.cpp a stop token the server counted but did not stream shows up
+  as a difference of one.
+
+inference-perf also keeps both counts, but falls back to the client count
+when the server sent none and has a switch for which one its per-token
+metrics use
+([`metrics.md`](https://github.com/kubernetes-sigs/inference-perf/blob/c34e9562620e24581b77641d4a76ee3ada4eb1ec/docs/metrics.md)).
+There is no fallback and no switch here.
+
+`sweep-api --pricing rates.json` takes a pricing manifest (the format
+`compare --pricing` uses) and resolves the entry for `--provider`,
+`--model-id` and `--model-revision`. `sweep.json` records the manifest
+sha256 and the entry in `pricing`. Each point's `cost` block prices its
+succeeded measured requests from provider-reported usage only, never client
+counts, and gives `total`, `per_request`, `per_output_token`,
+`per_million_output_tokens` and `per_million_total_tokens`. Per token values
+divide the whole cost, input included, by the token count named. The block
+is `unresolved`, with reasons and how many requests each applies to, when
+the manifest has no matching entry, any request lacks usage, or usage
+includes cached or reasoning tokens the entry has no rate for. It is never
+zero by default. Failed requests are not costed, though a provider may bill
+them. Accelerator-time cost, which inference-perf uses for self-hosted
+servers, is not computed.
 
 ## Pairing server metrics
 

@@ -57,6 +57,7 @@ from ..collectors.server_reported import SOURCE_LLAMA_CPP
 from ..collectors.sse import SSEDecodeError, SSEDecoder
 from ..schema import MetricProvenance
 from .api_worker import (
+    CLIENT_FIELDS,
     ROW_FIELD_PROVENANCE,
     SERVER_REPORTED_ROW_FIELDS,
     ApiRequestSpec,
@@ -88,12 +89,23 @@ _MAX_BUILD_INFO_CHARS = 200
 
 _LLAMA_CPP_SERVER_REPORTED = ("server_draft_tokens", "server_accepted_draft_tokens")
 
+STREAM_TOKEN_IDS_COUNTED = "stream_token_ids_counted"
+"""``client_output_tokens`` is the number of token ids this client received
+in the stream's ``tokens`` lists. Each partial chunk carries the id of the
+token whose text it sends (``tools/server/server-context.cpp`` L2317 at
+``LLAMA_CPP_COMMIT``) and the final chunk of a stream carries none
+(L2369-2371), so a token the server counted in ``tokens_predicted`` but
+never streamed, such as a stop token, shows up as a difference. A stream
+where any chunk sent text without its token ids has no count."""
+
 LLAMA_CPP_FIELD_PROVENANCE: dict[str, str] = {
     **{
         k: v
         for k, v in ROW_FIELD_PROVENANCE.items()
-        if k not in SERVER_REPORTED_ROW_FIELDS or k in _LLAMA_CPP_SERVER_REPORTED
+        if (k not in SERVER_REPORTED_ROW_FIELDS or k in _LLAMA_CPP_SERVER_REPORTED)
+        and k not in CLIENT_FIELDS
     },
+    "client_output_tokens": STREAM_TOKEN_IDS_COUNTED,
     "server_prompt_n": MetricProvenance.PROVIDER_REPORTED.value,
     "server_prompt_ms": MetricProvenance.MEASURED_NATIVE.value,
     "server_predicted_ms": MetricProvenance.MEASURED_NATIVE.value,
@@ -109,7 +121,8 @@ labels ``measured_native``. ``server_draft_tokens`` and
 decoding drafted at least one token (``server_slot_stats::to_json`` in
 ``tools/server/server-common.cpp`` L146-167 at ``LLAMA_CPP_COMMIT``). The
 other ``server_*`` fields of the HTTP worker are never filled here and
-carry no label."""
+carry no label. ``client_output_tokens`` is labelled
+``STREAM_TOKEN_IDS_COUNTED``."""
 
 
 class LlamaCppLoadError(ValueError):
@@ -450,6 +463,8 @@ class _Stream:
     first_token_at: float | None = None
     first_content_at: float | None = None
     content_chunks: int = 0
+    token_ids: int = 0
+    content_without_ids: int = 0
     final: dict[str, Any] | None = None
     final_at: float | None = None
     failure: str | None = None
@@ -469,11 +484,17 @@ class _Stream:
             self.failure = FAILURE_PROVIDER_ERROR
             return
         tokens = chunk.get("tokens")
-        if isinstance(tokens, list) and tokens and self.first_token_at is None:
-            self.first_token_at = now
+        has_ids = False
+        if isinstance(tokens, list) and tokens:
+            has_ids = True
+            self.token_ids += len(tokens)
+            if self.first_token_at is None:
+                self.first_token_at = now
         content = chunk.get("content")
         if isinstance(content, str) and content:
             self.content_chunks += 1
+            if not has_ids:
+                self.content_without_ids += 1
             if self.first_content_at is None:
                 self.first_content_at = now
         if chunk.get("stop") is True:
@@ -629,6 +650,11 @@ def _row(
         tpot_ms=tpot_ms,
         tpot_status=tpot_status,
         content_delta_count=stream.content_chunks,
+        client_output_tokens=(
+            stream.token_ids
+            if final is not None and not stream.content_without_ids
+            else None
+        ),
         prompt_sha256=sha256_text(prompt),
         workload_hash=workload_hash,
         truncated=truncated if isinstance(truncated, bool) else None,

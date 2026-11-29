@@ -37,6 +37,7 @@ from ..collectors.openai_api import StreamingTransport
 from ..collectors.server_reported import SOURCE_OLLAMA
 from ..schema import MetricProvenance
 from .api_worker import (
+    CLIENT_FIELDS,
     ROW_FIELD_PROVENANCE,
     SERVER_REPORTED_ROW_FIELDS,
     ApiRequestSpec,
@@ -50,7 +51,8 @@ OLLAMA_FIELD_PROVENANCE: dict[str, str] = {
     **{
         k: v
         for k, v in ROW_FIELD_PROVENANCE.items()
-        if k not in SERVER_REPORTED_ROW_FIELDS or k == "server_e2e_ms"
+        if (k not in SERVER_REPORTED_ROW_FIELDS or k == "server_e2e_ms")
+        and k not in CLIENT_FIELDS
     },
     "server_load_ms": MetricProvenance.PROVIDER_REPORTED.value,
     "server_prompt_eval_ms": MetricProvenance.PROVIDER_REPORTED.value,

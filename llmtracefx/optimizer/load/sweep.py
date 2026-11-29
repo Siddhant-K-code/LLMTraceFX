@@ -54,6 +54,12 @@ from .dispatcher import (
     planned_offsets,
 )
 from .goodput import SloTargets, measured_window_seconds, summarize_goodput
+from .token_accounting import (
+    SweepPricing,
+    cost_summary,
+    has_client_counts,
+    token_reconciliation,
+)
 
 MODE_CONCURRENCY = "concurrency"
 MODE_REQUEST_RATE = "request_rate"
@@ -97,9 +103,11 @@ ATTRIBUTION: dict[str, Any] = {
         ),
     ],
     "provenance_note": (
-        "Every value keeps an existing MetricProvenance label. What separates "
-        "a sweep from single-request evidence is the artifact kind and the "
-        "load_context on each point, not a new provenance value."
+        "Every value keeps an existing MetricProvenance label, except a "
+        "client's own token counts, which are labelled tokenizer_exact or "
+        "stream_token_ids_counted. What separates a sweep from single-request "
+        "evidence is the artifact kind and the load_context on each point, "
+        "not a new provenance value."
     ),
 }
 
@@ -446,15 +454,28 @@ def summarize_point(
     *,
     slo: SloTargets | None,
     warmup_requests: int = 0,
+    field_provenance: Mapping[str, str] = ROW_FIELD_PROVENANCE,
+    pricing: SweepPricing | None = None,
 ) -> dict[str, Any]:
     """Summarise one point.
 
     The first ``warmup_requests`` requests in dispatch order are sent and
-    kept in ``requests`` and ``counts``, but left out of latency,
-    server-reported, throughput and goodput summaries.
+    kept in ``requests`` and ``counts``, but left out of every summary:
+    latency, server-reported, throughput, goodput and, when present, token
+    reconciliation and cost.
+
+    ``token_reconciliation`` is present when any row carries a client token
+    count; ``cost`` is present when ``pricing`` is given.
     """
     rows = request_rows(report)
     measured = [row for row in rows if row.index >= warmup_requests]
+    accounting: dict[str, Any] = {}
+    if has_client_counts(rows):
+        accounting["token_reconciliation"] = token_reconciliation(
+            measured, field_provenance
+        )
+    if pricing is not None:
+        accounting["cost"] = cost_summary(measured, pricing)
     sent = [row for row in rows if row.sent]
     failed = [row for row in sent if not _succeeded(row)]
     unsent = len(rows) - len(sent)
@@ -485,7 +506,7 @@ def summarize_point(
             "sent": len(warmup_sent),
             "succeeded": sum(1 for row in warmup_sent if _succeeded(row)),
             "selection": "the first requests of the point in dispatch order",
-            "excluded_from": list(WARMUP_EXCLUDED_FROM),
+            "excluded_from": [*WARMUP_EXCLUDED_FROM, *accounting],
         }
     return {
         **point.to_dict(),
@@ -518,6 +539,7 @@ def summarize_point(
         "goodput": (
             None if slo is None else summarize_goodput(measured, slo).to_dict()
         ),
+        **accounting,
         "scheduling": scheduling,
         "dispatch": dispatch_dict,
         "requests": [
@@ -631,6 +653,10 @@ class SweepRun:
     on_point: Callable[[dict[str, Any]], None] | None = None
     client_cpu_withheld_reason: str | None = None
     warmup_requests: int = 0
+    field_provenance: Mapping[str, str] = field(
+        default_factory=lambda: ROW_FIELD_PROVENANCE
+    )
+    pricing: SweepPricing | None = None
 
 
 def run_points(run: SweepRun) -> list[dict[str, Any]]:
@@ -661,7 +687,12 @@ def run_points(run: SweepRun) -> list[dict[str, Any]]:
             client_cpu_withheld_reason=run.client_cpu_withheld_reason,
         )
         summary = summarize_point(
-            point, report, slo=run.slo, warmup_requests=run.warmup_requests
+            point,
+            report,
+            slo=run.slo,
+            warmup_requests=run.warmup_requests,
+            field_provenance=run.field_provenance,
+            pricing=run.pricing,
         )
         if run.server_metrics is not None:
             summary["server_metrics"] = _close_metrics(
@@ -729,12 +760,14 @@ def sweep_document(
     started_at_utc: str,
     attribution: Mapping[str, Any] = ATTRIBUTION,
     field_provenance: Mapping[str, str] = ROW_FIELD_PROVENANCE,
+    pricing: SweepPricing | None = None,
 ) -> dict[str, Any]:
     """The ``sweep.json`` document.
 
     ``attribution`` and ``field_provenance`` default to the OpenAI-compatible
     HTTP worker's. A backend whose rows differ (another provenance for token
-    counts, a concurrency limit) passes its own.
+    counts, a concurrency limit) passes its own. ``pricing`` is recorded
+    only when the sweep priced its points.
     """
     summary = sweep_summary(points)
     summary["planned_points"] = planned_points
@@ -761,6 +794,7 @@ def sweep_document(
         "workload": dict(workload),
         "request_plan": dict(request_plan),
         "field_provenance": dict(field_provenance),
+        **({} if pricing is None else {"pricing": pricing.to_dict()}),
         "summary": summary,
         "points": list(points),
     }

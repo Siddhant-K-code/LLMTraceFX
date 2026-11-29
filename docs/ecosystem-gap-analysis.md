@@ -764,6 +764,7 @@ values, not diffed.
 - inference-perf separates server `usage` from client tokenization and counts
   mismatches, and reports price per million tokens
   ([`metrics.md`](https://github.com/kubernetes-sigs/inference-perf/blob/c34e9562620e24581b77641d4a76ee3ada4eb1ec/docs/metrics.md)).
+  Now built for sweeps (follow up 16), see "Built from this refresh".
 - llm-d's Benchmark Report v0.2.1 is the closest thing to a shared result
   format, with converters from GuideLLM, inference-perf, vLLM bench and AIPerf
   ([`schema.py`](https://github.com/llm-d/llm-d-benchmark/blob/0fb187fbd34d571ee97c2383375a2e3b2491aa40/benchmark-report/llmd_benchmark_report/artifacts/benchmark_report/v0_2/schema.py)).
@@ -983,6 +984,21 @@ ignores and `--format burstgpt-sessions` groups by.
   metrics
   ([catalog](https://github.com/ai-dynamo/dynamo/blob/8c7ca7b348c26c2d012c5767972690588dea7f52/docs/fern/pages/reference/observability/metrics-catalog.mdx#L37-L56)), which the
   worker window diffs as if an engine had produced them.
+- Client and server token reconciliation, and cost per token, in sweeps
+  (follow up 16). `sweep-api --client-tokenizer` counts each request's
+  prompt messages and answer text, and `sweep-llama-cpp` counts the streamed
+  token ids. Each point's `token_reconciliation` block puts both counts side
+  by side with their provenance and the server minus client difference.
+  inference-perf keeps both counts too, but its `prompt_tokens` and
+  `output_tokens` fall back to the client count when the server sent none,
+  and `use_server_output_tokens` picks which one its per-token metrics use
+  ([`metrics.md`](https://github.com/kubernetes-sigs/inference-perf/blob/c34e9562620e24581b77641d4a76ee3ada4eb1ec/docs/metrics.md)).
+  Here there is no fallback and no switch. `sweep-api --pricing` adds a
+  `cost` block per point with cost per request, per output token and per
+  million output and total tokens, from provider-reported usage only, and
+  marks it `unresolved` with reasons when usage or a pricing entry is
+  missing. inference-perf's price per million output tokens comes from
+  accelerator time; that is not built.
 
 ## Follow ups not built here
 
@@ -1038,8 +1054,8 @@ Ranked by value to the evidence model against cost:
 15. **Benchmark Report v0.2 export (M).** llm-d uses it to compare harnesses,
     so it is a route into that tooling.
 16. **Client and server token reconciliation, and cost per token in sweeps
-    (S to M).** inference-perf reports both; LLMTraceFX has provider usage
-    and pricing data but does not join them.
+    (S to M). Built.** See "Built from this refresh" and
+    [`docs/load-sweeps.md`](load-sweeps.md#token-reconciliation-and-cost-per-token).
 17. **Mark the TGI profile as legacy (S). Built.** TGI is archived. See
     "Built from this refresh".
 18. **Import engine OTLP traces from vLLM, SGLang and TensorRT-LLM (L).**
