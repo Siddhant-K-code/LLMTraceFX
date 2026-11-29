@@ -856,12 +856,8 @@ def _parse_burstgpt(
     extra["sessions"] = len(groups)
     extra["details"] = {
         "session_key": "Session ID",
-        "rows_without_session_id": sum(
-            1 for key in groups if isinstance(key, int)
-        ),
-        "request_end": (
-            None if elapsed_at is None else "Timestamp plus Elapsed time"
-        ),
+        "rows_without_session_id": sum(1 for key in groups if isinstance(key, int)),
+        "request_end": (None if elapsed_at is None else "Timestamp plus Elapsed time"),
         "later_requests": timing,
         "unresolved": unresolved,
     }
