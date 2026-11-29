@@ -4308,6 +4308,16 @@ def _assert_credential_not_embedded(
     )
     if config.extra_body is not None:
         haystacks.append(("extra_body", json.dumps(config.extra_body, sort_keys=True)))
+    if config.tools is not None:
+        # Names are persisted verbatim in the plan; descriptions and
+        # parameters feed tools_sha256 and from there the binding hash.
+        haystacks.extend(
+            (
+                f"tools[{index}]",
+                json.dumps(tool, sort_keys=True, ensure_ascii=False),
+            )
+            for index, tool in enumerate(config.tools)
+        )
     if config.extensions.routing is not None:
         haystacks.extend(
             (f"provider_routing.order[{index}]", route)

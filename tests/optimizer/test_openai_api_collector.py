@@ -6227,6 +6227,34 @@ def test_extra_body_tools_clash_only_when_the_collector_sends_tools(
         make_config(tmp_path, tools=(WEATHER_TOOL,), extra_body={"tools": []})
 
 
+@pytest.mark.parametrize(
+    "function",
+    [
+        {"name": "abcd1234efgh5678"},
+        {"name": "lookup", "description": "key abcd1234efgh5678"},
+        {
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"abcd1234efgh5678": {"type": "string"}},
+            },
+        },
+    ],
+)
+def test_a_credential_inside_a_tool_definition_is_refused(
+    tmp_path: Path, function: dict[str, Any]
+) -> None:
+    credential = "abcd1234efgh5678"
+    config = make_config(
+        tmp_path,
+        credential_env_var="TEST_API_KEY",
+        tools=({"type": "function", "function": function},),
+    )
+
+    with pytest.raises(OpenAIStreamCollectorError, match=r"appears in tools\[0\]"):
+        build_request_plan(config, environ={"TEST_API_KEY": credential})
+
+
 def test_fragmented_tool_call_is_assembled_and_recorded(tmp_path: Path) -> None:
     config = make_config(tmp_path, tools=(WEATHER_TOOL,))
     result, transport = run(
