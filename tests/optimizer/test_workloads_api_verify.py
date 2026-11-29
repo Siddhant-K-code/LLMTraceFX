@@ -802,7 +802,7 @@ def test_dry_run_and_a_real_run_agree_about_an_embedded_credential(tmp_path):
 
 
 def test_evaluator_error_is_inconclusive_with_evidence_preserved(tmp_path, monkeypatch):
-    def exploding_evaluator(workload, response_text):
+    def exploding_evaluator(workload, response_text, **_kwargs):
         raise RuntimeError("sandbox unavailable")
 
     monkeypatch.setattr(api_verify, "evaluate_workload", exploding_evaluator)
@@ -1343,7 +1343,7 @@ def test_a_code_workload_is_unsupported_and_never_sent(tmp_path):
 def test_a_code_workload_never_reaches_the_evaluator(tmp_path, monkeypatch):
     """Belt and braces: the evaluator must not be invoked at all."""
 
-    def forbidden(workload, response_text):
+    def forbidden(workload, response_text, **_kwargs):
         raise AssertionError("the evaluator must never run for an API code row")
 
     monkeypatch.setattr(api_verify, "evaluate_workload", forbidden)
@@ -2067,3 +2067,125 @@ def test_pack_workload_is_planned_and_graded_from_the_manifest_alone(tmp_path):
     assert [r.verification.status for r in results] == [RowStatus.COMPLETED]
     assert results[0].verification.outcome_success is True
     assert results[0].entry.workload_version == pack.workloads[0].version
+
+
+# --- tool_call workloads -------------------------------------------------------
+
+REFUND_TOOL_PACK: dict[str, Any] = {
+    "schema_version": "1",
+    "pack_id": "tools",
+    "pack_version": "1",
+    "workloads": [
+        {
+            "workload_id": "refund-call",
+            "version": "1",
+            "category": "tool_call",
+            "title": "Refund",
+            "base_prompt": "Refund order A-17. Use a tool.\n",
+            "spec": {
+                "tools": [
+                    {
+                        "name": "refund_order",
+                        "description": "Refund an order.",
+                        "parameters": {
+                            "type": "object",
+                            "required": ["order_id"],
+                            "properties": {"order_id": {"type": "string"}},
+                        },
+                    }
+                ],
+                "expected_tool": "refund_order",
+                "expected_arguments": {"order_id": "A-17"},
+            },
+        }
+    ],
+}
+
+
+def tool_call_stream(name: str, arguments: str) -> list[bytes]:
+    half = len(arguments) // 2
+    fragments = [
+        {
+            "index": 0,
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": name, "arguments": arguments[:half]},
+        },
+        {"index": 0, "function": {"arguments": arguments[half:]}},
+    ]
+    return [
+        *(
+            sse({"choices": [{"index": 0, "delta": {"tool_calls": [fragment]}}]})
+            for fragment in fragments
+        ),
+        sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        b"data: [DONE]\n\n",
+    ]
+
+
+def run_tool_pack(tmp_path: Path, stream: list[bytes]) -> tuple[Any, Any, Any]:
+    output_dir = tmp_path / "matrix"
+    write_matrix(
+        generate_matrix(
+            model_id="local/test-model",
+            model_family="qwen3_next",
+            output_dir=str(output_dir),
+            workload_pack=WorkloadPack.from_dict(REFUND_TOOL_PACK),
+            context_tiers=(ContextTier.TIER_2K,),
+            mtp_depths=(2,),
+        )
+    )
+    matrix_path = output_dir / "manifest.json"
+    manifest = MatrixManifest.read_json(matrix_path)
+    entry = autoregressive_entry(manifest)
+    common: dict[str, Any] = {
+        "manifest_dir": output_dir,
+        "matrix_path": matrix_path,
+        "output_dir": tmp_path / "results",
+        "binding": make_binding(),
+        "environ": ENVIRON,
+        "workload_pack": manifest.workload_pack,
+    }
+    transport = FakeTransport(FakeResponse(stream))
+    plan = plan_api_row(entry, **common)
+    result = execute_api_row(
+        entry, resume=False, transport_factory=lambda: transport, **common
+    )
+    return plan, result, transport
+
+
+def test_a_tool_call_row_sends_the_tools_and_grades_the_call(tmp_path):
+    plan, result, transport = run_tool_pack(
+        tmp_path, tool_call_stream("refund_order", '{"order_id": "A-17"}')
+    )
+
+    body = json.loads(transport.requests[0].body)
+    assert [tool["function"]["name"] for tool in body["tools"]] == ["refund_order"]
+    assert plan.ready is True
+    assert plan.request_plan.to_dict()["tools"]["names"] == ["refund_order"]
+    assert result.verification.status == RowStatus.COMPLETED
+    assert result.verification.outcome_success is True
+    assert result.final_record.outcome.quality_metric == "tool_call_match"
+    evidence = json.loads(
+        (Path(result.verification.collection_dir) / "api_evidence.json").read_text()
+    )
+    assert evidence["tool_calls"] == [
+        {"id": "call_1", "name": "refund_order", "arguments": '{"order_id": "A-17"}'}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("stream", "note"),
+    [
+        (tool_call_stream("refund_order", '{"order_id": "A-18"}'), "expected value"),
+        (answer_stream("I have refunded order A-17."), "without calling a tool"),
+    ],
+)
+def test_a_wrong_or_missing_tool_call_is_a_completed_quality_failure(
+    tmp_path, stream, note
+):
+    _, result, _ = run_tool_pack(tmp_path, stream)
+
+    assert result.verification.status == RowStatus.COMPLETED
+    assert result.verification.outcome_success is False
+    assert note in (result.final_record.outcome.notes or "")

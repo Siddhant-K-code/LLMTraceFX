@@ -1753,7 +1753,8 @@ like your traffic, write a JSON workload pack and pass it to
 [`examples/optimizer/workload-pack-support-triage.json`](examples/optimizer/workload-pack-support-triage.json),
 or from
 [`examples/optimizer/workload-pack-provider-audit.json`](examples/optimizer/workload-pack-provider-audit.json)
-to check that a provider keeps the whole context and returns schema-valid JSON:
+to check that a provider keeps the whole context, returns schema-valid JSON
+and makes well-formed function calls:
 
 ```bash
 uv run llmtracefx-optimizer workloads validate-pack my-pack.json
@@ -1765,7 +1766,7 @@ uv run llmtracefx-optimizer workloads generate-matrix \
   --output-dir output/matrix
 ```
 
-Each workload uses one of four graders, all of which only read the answer:
+Each workload uses one of five graders, all of which only read the answer:
 
 - `structured_json`: the answer must contain a JSON object with every
   `required_fields` key, and each key named in `field_types` must have that
@@ -1787,6 +1788,15 @@ Each workload uses one of four graders, all of which only read the answer:
   `minimum`/`maximum`, plus the annotations `title`, `description`,
   `examples`, `default`, `$schema` and `$comment`. `integer` accepts `2.0`, and
   `true` is never a number or equal to `1`.
+- `tool_call`: the model is offered `tools` (each a `name`, an optional
+  `description` and `parameters`, an object schema in the same subset) and
+  must call one. The first call must name `expected_tool`, its arguments must
+  be a JSON object that satisfies that tool's `parameters`, and each key in
+  `expected_arguments` must have that exact value. Further calls are noted but
+  not graded. The calls come from the streamed `tool_calls` deltas, so these
+  workloads run only through `workloads run-api`; `workloads run` reports them
+  as unsupported. The tool definitions count toward the budget gate's input
+  bound, and `api_evidence.json` records the calls with credentials redacted.
 
 The rules are strict on purpose:
 

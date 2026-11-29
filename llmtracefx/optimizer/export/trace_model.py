@@ -43,7 +43,7 @@ PLACEMENT_SEQUENTIAL = "sequential_from_durations"
 API_RUNTIME_NAME = "openai-compatible-api"
 SERVER_EVIDENCE_KIND = "llmtracefx.server_metrics.evidence"
 _PHASES = ("model_load", "tokenize", "prefill", "decode")
-_OUTPUT_EVENT_KINDS = frozenset({"content", "reasoning"})
+_OUTPUT_EVENT_KINDS = frozenset({"content", "reasoning", "tool_call"})
 _WINDOWS_PATH = re.compile(r"^[A-Za-z]:[\\/]")
 
 

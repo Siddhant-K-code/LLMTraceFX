@@ -132,7 +132,7 @@ from .api_budget import (
 from .evaluators import evaluate_workload
 from .matrix import DECODE_MODE_NATIVE_MTP, MatrixEntry, MatrixManifest
 from .packs import WorkloadPack, resolve_workload, workload_origin, workload_source
-from .schema import Workload, WorkloadCategory, WorkloadSchemaError
+from .schema import ToolCallSpec, Workload, WorkloadCategory, WorkloadSchemaError
 from .verify import (
     BACKEND_OPENAI_API,
     VERIFICATION_SCHEMA_VERSION,
@@ -328,6 +328,13 @@ _UNSUPPORTED_EXECUTING_EVALUATOR_REASON = (
     "with `workloads run`, where the answer comes from a checkpoint on "
     "this machine."
 )
+
+
+def _workload_tools(workload: Workload) -> tuple[dict[str, Any], ...] | None:
+    """The function tools a ``tool_call`` workload sends, else ``None``."""
+    if isinstance(workload.spec, ToolCallSpec):
+        return workload.spec.openai_tools()
+    return None
 
 
 def _executes_the_answer(workload: Workload) -> bool:
@@ -536,12 +543,14 @@ class APIBinding:
         prompt: str,
         output_dir: Path,
         command_argv: tuple[str, ...],
+        tools: tuple[dict[str, Any], ...] | None = None,
     ) -> APICollectionConfig:
         """Build the collector config for one matrix row.
 
         Every validation rule lives in ``APICollectionConfig.__post_init__``
         and is reached from here, so an invalid binding is reported by the
-        component that defines what valid means.
+        component that defines what valid means. ``tools`` are the function
+        tools a ``tool_call`` workload offers the model.
         """
         return APICollectionConfig(
             run_id=entry.run_id,
@@ -561,6 +570,7 @@ class APIBinding:
             extensions=self.extensions,
             finish_reasons=self.finish_reasons,
             model_revision=self.model_revision,
+            tools=tools,
         )
 
     def validate(self) -> None:
@@ -873,6 +883,7 @@ def plan_api_row(
                 )
 
     workload_version: str | None = None
+    tools: tuple[dict[str, Any], ...] | None = None
     try:
         workload = resolve_workload(entry.workload_id, workload_pack)
     except KeyError:
@@ -900,6 +911,7 @@ def plan_api_row(
                 credential_env_var_present=credential_present,
             )
         workload_version = workload.version
+        tools = _workload_tools(workload)
         if workload.version != entry.workload_version:
             workload_version = None
             blockers.append(
@@ -934,6 +946,7 @@ def plan_api_row(
                 command_argv=_command_argv(
                     entry, binding=binding, matrix_path=matrix_path
                 ),
+                tools=tools,
             )
             # The same pre-flight the real run enforces, and it has to come
             # before the plan is built rather than after. A credential
@@ -1281,6 +1294,7 @@ def execute_api_row(
             prompt=prompt_text,
             output_dir=collection_dir,
             command_argv=_command_argv(entry, binding=binding, matrix_path=matrix_path),
+            tools=_workload_tools(workload),
         )
         # Before the plan, not after. ``build_request_plan`` folds an
         # endpoint query *value* into ``config_hash`` as its sha256, and
@@ -1401,7 +1415,7 @@ def execute_api_row(
                 ),
                 reasoning_effort=binding.extensions.reasoning_effort,
                 input_token_upper_bound=conservative_input_token_upper_bound(
-                    prompt_text, binding.system_prompt
+                    prompt_text, binding.system_prompt, tools=config.tools
                 ),
                 max_output_tokens=entry.max_tokens,
             )
@@ -1527,9 +1541,16 @@ def execute_api_row(
         )
 
     # 7. Grade the final answer only. ``response_text`` is the assembled
-    #    content stream; reasoning deltas are not part of it.
+    #    content stream; reasoning deltas are not part of it. A
+    #    ``tool_call`` workload is graded on the calls instead.
     try:
-        evaluated_outcome = evaluate_workload(workload, collection_result.response_text)
+        evaluated_outcome = evaluate_workload(
+            workload,
+            collection_result.response_text,
+            tool_calls=(
+                collection_result.tool_calls if config.tools is not None else None
+            ),
+        )
     except (WorkloadSchemaError, OSError, RuntimeError) as exc:
         inconclusive_record = dataclasses.replace(
             collected_record,

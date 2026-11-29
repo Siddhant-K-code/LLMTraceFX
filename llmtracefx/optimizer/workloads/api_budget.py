@@ -24,7 +24,7 @@ import fcntl
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -337,17 +337,32 @@ class BudgetPlan:
         return plan
 
 
-def conservative_input_token_upper_bound(prompt: str, system_prompt: str | None) -> int:
+def conservative_input_token_upper_bound(
+    prompt: str,
+    system_prompt: str | None,
+    *,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+) -> int:
     """Return the experiment's tokenizer-independent input ceiling check.
 
     UTF-8 bytes bound non-empty byte-token encodings. The fixed 4,096-token
     reserve covers provider chat framing and special tokens, which are not
-    exposed by OpenRouter's catalog for tokenizer ``Other``.
+    exposed by OpenRouter's catalog for tokenizer ``Other``. Function
+    ``tools`` are billed as input too; providers render them into the
+    prompt, so their compact JSON bytes are counted on top of the reserve.
     """
 
+    tools_bytes = 0
+    if tools:
+        tools_bytes = len(
+            json.dumps(list(tools), ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        )
     return (
         len(prompt.encode("utf-8"))
         + (0 if system_prompt is None else len(system_prompt.encode("utf-8")))
+        + tools_bytes
         + 4096
     )
 

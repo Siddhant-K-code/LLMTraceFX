@@ -90,7 +90,7 @@ from ..schema import ExperimentRecord, OutcomeInfo, SchemaValidationError, utc_n
 from .evaluators import evaluate_workload
 from .matrix import DECODE_MODE_NATIVE_MTP, MatrixEntry, MatrixManifest
 from .packs import WorkloadPack, resolve_workload, workload_origin, workload_source
-from .schema import WorkloadSchemaError
+from .schema import WorkloadCategory, WorkloadSchemaError
 
 VERIFICATION_SCHEMA_VERSION = "2"
 """Schema version for ``verification.json``.
@@ -194,6 +194,13 @@ class RowStatus(str, Enum):  # noqa: UP042 (str() must stay unchanged)
 
 
 _TRUSTABLE_RESUME_STATUSES = (RowStatus.COMPLETED, RowStatus.SKIPPED)
+
+_UNSUPPORTED_TOOL_CALL_REASON = (
+    "tool_call workloads are graded from the function calls the model makes, "
+    "and the local MLX collector returns text only, with no tools offered; "
+    "run this row with `workloads run-api` against an endpoint that supports "
+    "function tools"
+)
 
 
 @dataclass(frozen=True)
@@ -598,6 +605,22 @@ def plan_row(
             verification_path=run_dir / "verification.json",
         )
 
+    def unsupported_tool_call() -> RowPlan:
+        return RowPlan(
+            entry=entry,
+            unsupported=True,
+            unsupported_reason=_UNSUPPORTED_TOOL_CALL_REASON,
+            ready=False,
+            blockers=(),
+            prompt_path=prompt_path,
+            collection_dir=run_dir / "collection",
+            final_record_path=run_dir / "final_record.json",
+            verification_path=run_dir / "verification.json",
+        )
+
+    if entry.category == WorkloadCategory.TOOL_CALL.value:
+        return unsupported_tool_call()
+
     blockers: list[str] = []
     if binding is None:
         blockers.append("no --model-path binding was provided")
@@ -626,6 +649,10 @@ def plan_row(
             f"{entry.workload_id!r}"
         )
     else:
+        # The resolved workload decides the evaluator, so it decides this
+        # too: a manifest that mislabels a tool_call row is still refused.
+        if workload.category is WorkloadCategory.TOOL_CALL:
+            return unsupported_tool_call()
         if workload.version != entry.workload_version:
             blockers.append(
                 f"workload '{entry.workload_id}' version drift: matrix "
@@ -816,6 +843,8 @@ def execute_row(
             "draft-model speculation"
         )
         return _finish(RowStatus.UNSUPPORTED, reason)
+    if entry.category == WorkloadCategory.TOOL_CALL.value:
+        return _finish(RowStatus.UNSUPPORTED, _UNSUPPORTED_TOOL_CALL_REASON)
 
     # 2. Verify the fully materialized prompt against the matrix metadata.
     prompt_path = _resolve_path(entry.prompt_path, base_dir=manifest_dir)
@@ -844,6 +873,12 @@ def execute_row(
             RowStatus.FAILED,
             f"unknown workload_id in {workload_source(workload_pack)}: "
             f"{entry.workload_id!r}",
+            verified_hash=verified_hash,
+        )
+    if workload.category is WorkloadCategory.TOOL_CALL:
+        return _finish(
+            RowStatus.UNSUPPORTED,
+            _UNSUPPORTED_TOOL_CALL_REASON,
             verified_hash=verified_hash,
         )
     if workload.version != entry.workload_version:

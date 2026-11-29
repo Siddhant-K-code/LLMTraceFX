@@ -24,8 +24,8 @@ class WorkloadSchemaError(ValueError):
 class WorkloadCategory(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     """The workload categories this matrix covers.
 
-    The built-in catalog uses the first three. ``needle_at_depth`` and
-    ``json_schema`` exist for workload packs.
+    The built-in catalog uses the first three. ``needle_at_depth``,
+    ``json_schema`` and ``tool_call`` exist for workload packs.
     """
 
     CODE_COMPLETION = "code_completion"
@@ -33,6 +33,7 @@ class WorkloadCategory(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     PROSE_REASONING = "prose_reasoning"
     NEEDLE_AT_DEPTH = "needle_at_depth"
     JSON_SCHEMA = "json_schema"
+    TOOL_CALL = "tool_call"
 
 
 class ContextTier(str, Enum):  # noqa: UP042 (str() must stay unchanged)
@@ -184,12 +185,62 @@ class JSONSchemaSpec:
             ) from exc
 
 
+@dataclass(frozen=True)
+class ToolCallSpec:
+    """Function tools offered to the model, and the call it should make.
+
+    Each tool is ``{"name", "description"?, "parameters"}``, where
+    ``parameters`` is an object schema in the ``json_schema_subset``
+    subset. The answer passes when the model's first call names
+    ``expected_tool``, its arguments are a JSON object that satisfies that
+    tool's ``parameters``, and every key in ``expected_arguments`` has the
+    expected value.
+    """
+
+    tools: tuple[dict[str, Any], ...]
+    expected_tool: str
+    expected_arguments: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tools": copy.deepcopy(list(self.tools)),
+            "expected_tool": self.expected_tool,
+            "expected_arguments": copy.deepcopy(self.expected_arguments),
+        }
+
+    def tool(self, name: str) -> dict[str, Any] | None:
+        for tool in self.tools:
+            if tool["name"] == name:
+                return tool
+        return None
+
+    def openai_tools(self) -> tuple[dict[str, Any], ...]:
+        """The tools in the chat-completions ``tools`` request form."""
+        return tuple(
+            {"type": "function", "function": copy.deepcopy(tool)} for tool in self.tools
+        )
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ToolCallSpec:
+        try:
+            return cls(
+                tools=tuple(copy.deepcopy(data["tools"])),
+                expected_tool=data["expected_tool"],
+                expected_arguments=copy.deepcopy(data.get("expected_arguments", {})),
+            )
+        except KeyError as exc:
+            raise WorkloadSchemaError(
+                f"ToolCallSpec is missing required field: {exc}"
+            ) from exc
+
+
 WorkloadSpec = (
     CodeCompletionSpec
     | StructuredJSONSpec
     | ProseReasoningSpec
     | NeedleAtDepthSpec
     | JSONSchemaSpec
+    | ToolCallSpec
 )
 
 _SPEC_TYPES_BY_CATEGORY: dict[WorkloadCategory, type[WorkloadSpec]] = {
@@ -198,6 +249,7 @@ _SPEC_TYPES_BY_CATEGORY: dict[WorkloadCategory, type[WorkloadSpec]] = {
     WorkloadCategory.PROSE_REASONING: ProseReasoningSpec,
     WorkloadCategory.NEEDLE_AT_DEPTH: NeedleAtDepthSpec,
     WorkloadCategory.JSON_SCHEMA: JSONSchemaSpec,
+    WorkloadCategory.TOOL_CALL: ToolCallSpec,
 }
 
 

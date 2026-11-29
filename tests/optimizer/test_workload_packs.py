@@ -23,7 +23,7 @@ from llmtracefx.optimizer.workloads.packs import (
     WorkloadPackError,
     load_workload_pack,
 )
-from llmtracefx.optimizer.workloads.schema import ContextTier
+from llmtracefx.optimizer.workloads.schema import ContextTier, WorkloadSchemaError
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "optimizer"
 EXAMPLE_PACK = EXAMPLES / "workload-pack-support-triage.json"
@@ -357,3 +357,88 @@ def test_an_embedded_code_completion_workload_is_refused(tmp_path):
     )
     with pytest.raises(MatrixSchemaError, match="must never be a way to run code"):
         MatrixManifest.from_dict(data)
+
+
+# --- tool_call workloads -------------------------------------------------------
+
+TOOL_WORKLOAD: dict[str, Any] = {
+    "workload_id": "refund-call",
+    "version": "1",
+    "category": "tool_call",
+    "title": "Refund call",
+    "base_prompt": "Refund order A-17 in full. Use a tool.\n",
+    "spec": {
+        "tools": [
+            {
+                "name": "refund_order",
+                "description": "Refund an order.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["order_id", "full"],
+                    "properties": {
+                        "order_id": {"type": "string"},
+                        "full": {"type": "boolean"},
+                    },
+                },
+            },
+            {"name": "lookup_order", "parameters": {"type": "object"}},
+        ],
+        "expected_tool": "refund_order",
+        "expected_arguments": {"order_id": "A-17", "full": True},
+    },
+}
+
+
+def with_tool_spec(**changes: Any) -> dict[str, Any]:
+    workload = copy.deepcopy(TOOL_WORKLOAD)
+    workload["spec"].update(changes)
+    return pack_dict(workloads=[workload])
+
+
+def with_first_tool(**changes: Any) -> dict[str, Any]:
+    data = with_tool_spec()
+    data["workloads"][0]["spec"]["tools"][0].update(changes)
+    return data
+
+
+def test_tool_call_workload_round_trips_and_needs_recorded_calls():
+    pack = WorkloadPack.from_dict(pack_dict(workloads=[copy.deepcopy(TOOL_WORKLOAD)]))
+    (workload,) = pack.workloads
+
+    assert WorkloadPack.from_dict(pack.to_dict()) == pack
+    assert [t["function"]["name"] for t in workload.spec.openai_tools()] == [
+        "refund_order",
+        "lookup_order",
+    ]
+    with pytest.raises(WorkloadSchemaError, match="workloads run-api"):
+        evaluate_workload(workload, "I refunded it.")
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (with_tool_spec(tools=[]), "list of 1 to 32"),
+        (with_tool_spec(tools={"name": "x"}), "list of 1 to 32"),
+        (with_first_tool(name="refund order"), "name must match"),
+        (with_first_tool(strict=True), "unknown key"),
+        (with_first_tool(description=3), "description"),
+        (with_first_tool(parameters=None), "must be a schema object"),
+        (with_first_tool(parameters={"type": "string"}), '"type": "object"'),
+        (with_first_tool(parameters={"$ref": "#/a"}), "outside the supported"),
+        (with_first_tool(name="lookup_order"), "already defined"),
+        (with_tool_spec(expected_tool="delete_order"), "must name one of"),
+        (with_tool_spec(expected_arguments=["A-17"]), "must be an object"),
+        (with_tool_spec(expected_arguments={"reason": "x"}), "not a property"),
+        (with_tool_spec(expected_arguments={"full": "yes"}), "own property schema"),
+        (
+            with_tool_spec(
+                expected_arguments={"order_id": json.loads("[" * 120 + "]" * 120)}
+            ),
+            "deeper than 100 levels",
+        ),
+        (with_tool_spec(tool_choice="required"), "unknown key"),
+    ],
+)
+def test_invalid_tool_call_specs_are_refused(data, message):
+    with pytest.raises(WorkloadPackError, match=message):
+        WorkloadPack.from_dict(data)
