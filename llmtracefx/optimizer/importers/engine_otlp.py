@@ -379,6 +379,7 @@ def import_engine_otlp(
 
     ids = Counter(request_id(attributes) for attributes in spans)
     for attributes in spans:
+        reason: str | None
         key = request_id(attributes)
         if key is not None and ids[key] > 1:
             kind, reason = SKIPPED, layout.shared_id_why
