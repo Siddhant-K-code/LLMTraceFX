@@ -1402,7 +1402,7 @@ Three structural problems held adoption back:
 | --- | --- | --- | --- |
 | N1 | Slim install: the base package has no dependencies; the legacy scripts need the `legacy` extra and exit 2 with an install hint without it | S | **Built** |
 | N2 | Workload packs: `workloads generate-matrix --workload-pack` with content-bound versions, embedded in the manifest | M | **Built** for `structured_json`, `prose_reasoning`, `needle_at_depth`, `json_schema` and `tool_call` |
-| N3 | A Quickstart that runs against a local Ollama, llama.cpp or mlx-lm server and ends in a real verdict | S | Planned, [#218](https://github.com/Siddhant-K-code/LLMTraceFX/issues/218) |
+| N3 | A Quickstart that runs against a local Ollama, llama.cpp or mlx-lm server and ends in a real verdict | S | **Built**: tested with Ollama and `mlx_lm.server`, and a test runs the README commands against a fake server |
 | N4 | A docs site with a generated CLI reference, so the README can be short | S to M | Planned, [#219](https://github.com/Siddhant-K-code/LLMTraceFX/issues/219) |
 | N5 | Batched releases on a weekly or milestone cadence | S | Planned, [#216](https://github.com/Siddhant-K-code/LLMTraceFX/issues/216) |
 

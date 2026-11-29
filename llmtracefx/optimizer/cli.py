@@ -1677,6 +1677,22 @@ def _optional_run_binding(args: argparse.Namespace) -> RunBinding | None:
         return None
 
 
+def _task_verdict(status: RowStatus, record: ExperimentRecord | None) -> str:
+    """`` (task pass: metric=1.00)`` for a graded row, otherwise empty.
+
+    Grader notes stay in final_record.json: they can quote the model's
+    answer, which does not belong on stdout.
+    """
+    if status != RowStatus.COMPLETED or record is None:
+        return ""
+    outcome = record.outcome
+    if outcome.quality_metric is None:
+        return ""
+    verdict = "pass" if outcome.success else "fail"
+    score = "" if outcome.quality_score is None else f"={outcome.quality_score:.2f}"
+    return f" (task {verdict}: {outcome.quality_metric}{score})"
+
+
 def _cmd_workloads_run(args: argparse.Namespace) -> int:
     matrix_path = Path(args.matrix)
     try:
@@ -1758,8 +1774,9 @@ def _cmd_workloads_run(args: argparse.Namespace) -> int:
 
     for result in results:
         status = result.verification.status.value.upper()
+        verdict = _task_verdict(result.verification.status, result.final_record)
         suffix = f": {result.verification.reason}" if result.verification.reason else ""
-        print(f"[{status}] {result.entry.run_id}{suffix}")
+        print(f"[{status}] {result.entry.run_id}{verdict}{suffix}")
 
     failed = sum(1 for r in results if r.verification.status == RowStatus.FAILED)
     inconclusive = sum(
@@ -2050,12 +2067,13 @@ def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
 
     for result in results:
         status = result.verification.status.value.upper()
+        verdict = _task_verdict(result.verification.status, result.final_record)
         suffix = f": {result.verification.reason}" if result.verification.reason else ""
         # The verification's run_id, not the row's. A row refused for
         # carrying the credential in its path reports "[REJECTED]"
         # there; printing the row's own value would put the key on
         # stdout, which is the thing the refusal exists to prevent.
-        print(f"[{status}] {result.verification.run_id}{suffix}")
+        print(f"[{status}] {result.verification.run_id}{verdict}{suffix}")
 
     failed = sum(1 for r in results if r.verification.status == RowStatus.FAILED)
     inconclusive = sum(
@@ -2611,8 +2629,9 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
 
     for result in results:
         status = result.verification.status.value.upper()
+        verdict = _task_verdict(result.verification.status, result.final_record)
         suffix = f": {result.verification.reason}" if result.verification.reason else ""
-        print(f"[{status}] {result.entry.run_id}{suffix}")
+        print(f"[{status}] {result.entry.run_id}{verdict}{suffix}")
     print(f"Artifacts written to {output_dir}")
 
     counts = RowStatusCounts(
