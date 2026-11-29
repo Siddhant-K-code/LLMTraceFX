@@ -316,6 +316,11 @@ metric. Energy is also written as the OpenTelemetry hardware metric
 `hw.energy`, one point per GPU, so backends that know the hardware conventions
 can chart it with no mapping.
 
+`export benchmark-report` writes each point of a load sweep as an llm-d
+Benchmark Report v0.2 file, the format llm-d-benchmark uses to compare
+harnesses. Fields the sweep did not measure are left out. See
+[Benchmark Report v0.2 export](docs/load-sweeps.md#benchmark-report-v02-export).
+
 A Collector config that reads both outputs. The receiver was renamed from
 `otlpjsonfile` to `otlp_json_file` in opentelemetry-collector-contrib
 v0.154.0; the old name still works as a deprecated alias and logs a warning.
