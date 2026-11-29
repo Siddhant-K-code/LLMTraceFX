@@ -523,6 +523,32 @@ or two settings on the same test. The file does not record warmup, `--numa`,
 `--prio` or `--delay`. Checked against llama.cpp
 [`f8caa5e`](https://github.com/ggml-org/llama.cpp/tree/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d) (b12535).
 
+`vllm-otlp` reads the OTLP/JSON trace file the OpenTelemetry Collector file
+exporter writes when vLLM runs with `--otlp-traces-endpoint`:
+
+```bash
+uv run llmtracefx-optimizer import vllm-otlp traces.jsonl \
+  --model meta-llama/Llama-3.1-8B-Instruct --output runs/base-0.json
+```
+
+It maps the `llm_request` spans (instrumentation scope `vllm.tracing.otel`)
+that vLLM writes once per finished sequence, checked against
+[`output_processor.py`](https://github.com/vllm-project/vllm/blob/1ae1b64807ff6be2a0d3f942dbad0a59a663a02a/vllm/v1/engine/output_processor.py#L944-L1004)
+at v0.34.0. The `gen_ai.latency.*` seconds become `ttft_ms`, `e2e_ms`,
+`queue_time_ms`, `prefill_time_ms`, `decode_time_ms` and `inference_time_ms`
+with mean, min, nearest-rank p50 to p99 and max, labelled `derived` with
+`sample_provenance: measured_native`, because vLLM timed each value. Other
+spans are counted and ignored. A request whose value is missing, negative, not
+a number, or a 0 that vLLM also writes when it recorded nothing is left out of
+that metric, and `unresolved` says why. A span with no output token, such as
+an engine abort or error, keeps only its `e2e_ms` and `queue_time_ms`, because
+vLLM then times its first token at the abort or error. With `n > 1` vLLM writes
+one span per sequence under the same `gen_ai.request.id`, so
+`completed_requests` counts sequences and the input token total is left
+unresolved. The span does not name the model, so
+`--model` is required, and it does not record the finish reason, so the failed
+count stays unresolved and `gate` does not use these files.
+
 Imported artifacts work with `gate` only. Gate N baseline imports against N
 candidate imports from the same tool, model, endpoint and load, naming a metric
 and statistic:

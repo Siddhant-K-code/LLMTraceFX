@@ -15,8 +15,9 @@ the groups, because they are usually what the pull request changed.
 The gate also accepts imported benchmark artifacts written by
 ``llmtracefx-optimizer import``. Their values are summary statistics that
 vLLM bench, AIPerf, GuideLLM, SGLang bench_serving, trtllm-bench or
-llama-bench computed, or that
-LLMTraceFX computed from AIPerf's per-request records, so the metric names one statistic
+llama-bench computed, or that LLMTraceFX computed from AIPerf's per-request
+records or from the request spans an engine wrote to its own OTLP trace, so
+the metric names one statistic
 (``ttft_ms.p99``), each imported file counts as one run, and imported
 artifacts are never mixed with records or with another tool's imports.
 """
@@ -50,6 +51,7 @@ from .importers.aiperf import looks_like_aiperf_profile
 from .importers.aiperf_records import looks_like_aiperf_records
 from .importers.artifact import (
     AIPERF_RECORDS_TOOL,
+    ENGINE_OTLP_TOOLS,
     HIGHER_IS_BETTER,
     IMPORTED_BENCHMARK_KIND,
     LLAMA_BENCH_TOOL,
@@ -172,6 +174,29 @@ class GateReport:
             path, json.dumps(self.to_dict(), indent=2, allow_nan=False) + "\n"
         )
 
+    def _imported_basis(self) -> str:
+        tool = self.source_tool or ""
+        if tool == AIPERF_RECORDS_TOOL:
+            return (
+                "Values were computed by LLMTraceFX from AIPerf's per-request "
+                "records; LLMTraceFX did not send the requests."
+            )
+        if tool in ENGINE_OTLP_TOOLS:
+            return (
+                "Values were computed by LLMTraceFX from the per-request timings "
+                f"`{tool}` read from the engine's own OTLP trace spans; "
+                "LLMTraceFX did not measure them."
+            )
+        if self.metric.partition(".")[0] in SERVER_METRICS.get(tool, ()):
+            return (
+                "Values were computed by LLMTraceFX from per-request timings the "
+                f"server reported to `{tool}`; LLMTraceFX did not measure them."
+            )
+        return (
+            f"Values were computed by `{tool}` and imported; LLMTraceFX did not "
+            "measure them."
+        )
+
     def to_markdown(self) -> str:
         icon = {
             GateVerdict.PASS: "✅",
@@ -216,21 +241,7 @@ class GateReport:
         if self.input_kind == IMPORTED_INPUT:
             lines += [
                 "",
-                (
-                    "Values were computed by LLMTraceFX from AIPerf's per-request "
-                    "records; LLMTraceFX did not send the requests."
-                    if self.source_tool == AIPERF_RECORDS_TOOL
-                    else (
-                        "Values were computed by LLMTraceFX from per-request "
-                        f"timings the server reported to `{self.source_tool}`; "
-                        "LLMTraceFX did not measure them."
-                        if self.metric.partition(".")[0]
-                        in SERVER_METRICS.get(self.source_tool or "", ())
-                        else f"Values were computed by `{self.source_tool}` and "
-                        "imported; LLMTraceFX did not measure them."
-                    )
-                )
-                + " Each imported file counts as one run.",
+                self._imported_basis() + " Each imported file counts as one run.",
             ]
         if self.excluded:
             lines += ["", "Excluded runs:", ""]
@@ -488,6 +499,7 @@ _EXAMPLE_METRIC = {
     SGLANG_BENCH_TOOL: "ttft_ms.p99 or request_throughput.value",
     TRTLLM_BENCH_TOOL: "request_latency_ms.p99 or output_throughput.value",
     LLAMA_BENCH_TOOL: "tokens_per_second.mean or repetition_time_ms.mean",
+    **dict.fromkeys(ENGINE_OTLP_TOOLS, "ttft_ms.p99 or e2e_ms.p50"),
 }
 # Failed requests count as missed SLOs in goodput, so a run with failures
 # still has a faithful goodput value.
@@ -510,7 +522,10 @@ def _imported_sample(item: ImportedBenchmark, name: str, stat: str) -> _Sample |
     server = name in SERVER_METRICS.get(item.source.tool, ())
     failed = item.totals.get("failed_requests")
     if failed is None:
-        return "the source does not state how many requests failed"
+        reason = item.unresolved.get("failed_requests")
+        return "the source does not state how many requests failed" + (
+            f" ({reason})" if reason else ""
+        )
     if failed.value > 0 and not (
         item.source.tool == AIPERF_RECORDS_TOOL and name in _COUNTS_FAILURES
     ):
@@ -533,8 +548,13 @@ def _imported_sample(item: ImportedBenchmark, name: str, stat: str) -> _Sample |
     if server:
         completed = item.totals.get("completed_requests")
         if completed is None or metric.sample_count != completed.value:
+            reporter = (
+                "the engine trace has"
+                if item.source.tool in ENGINE_OTLP_TOOLS
+                else "the server reported"
+            )
             return (
-                f"the server reported {name} for {metric.sample_count} of "
+                f"{reporter} {name} for {metric.sample_count} of "
                 f"{'?' if completed is None else f'{completed.value:g}'} completed "
                 "requests, so it does not cover the run"
             )

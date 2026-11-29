@@ -22,9 +22,11 @@ from llmtracefx.optimizer.importers import (
     SGLANG_BENCH_TOOL,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
+    VLLM_OTLP_TOOL,
     ImportedBenchmark,
     import_aiperf_records_file,
     import_benchmark_file,
+    import_engine_otlp_file,
     read_imported_benchmark,
 )
 from llmtracefx.optimizer.schema import (
@@ -391,6 +393,52 @@ def test_imported_server_ttft_needs_every_completed_request(tmp_path):
     )
     assert missing.verdict is GateVerdict.INCONCLUSIVE
     assert any("no server_ttft_ms" in reason for reason in missing.excluded)
+
+
+def engine_imported(prefix, edit=None):
+    source = FIXTURES.parent / "importers" / "vllm_otlp.jsonl"
+    template = import_engine_otlp_file(source, VLLM_OTLP_TOOL, model="m").to_dict()
+    items = []
+    for index in range(3):
+        data = json.loads(json.dumps(template))
+        data["source"]["filename"] = f"{prefix}-{index}.jsonl"
+        data["source"]["sha256"] = f"{prefix}{index}".encode().hex().ljust(64, "0")
+        if edit is not None:
+            edit(data)
+        items.append(ImportedBenchmark.from_dict(data))
+    return items
+
+
+def test_imported_engine_trace_needs_a_failed_count_and_full_coverage():
+    refused = evaluate_gate(
+        engine_imported("b"), engine_imported("c"), metric="e2e_ms.p99"
+    )
+    assert refused.verdict is GateVerdict.INCONCLUSIVE
+    assert any("does not record the finish reason" in r for r in refused.excluded)
+
+    def no_failures(data):
+        del data["unresolved"]["failed_requests"]
+        data["totals"]["failed_requests"] = {
+            "value": 0,
+            "unit": "requests",
+            "provenance": "derived",
+            "source_key": "test",
+        }
+
+    ok = evaluate_gate(
+        engine_imported("b", no_failures),
+        engine_imported("c", no_failures),
+        metric="e2e_ms.p99",
+    )
+    assert ok.verdict is GateVerdict.PASS
+    assert ok.provenance == "derived"
+    assert "engine's own OTLP trace spans" in ok.to_markdown()
+    partial = evaluate_gate(
+        engine_imported("b", no_failures),
+        engine_imported("c", no_failures),
+        metric="ttft_ms.p99",
+    )
+    assert any("engine trace has ttft_ms for 3 of 4" in r for r in partial.excluded)
 
 
 def test_imported_refuses_mixing_with_records():

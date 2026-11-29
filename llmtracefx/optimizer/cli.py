@@ -122,15 +122,18 @@ from .gpu_energy.record_power import (
 )
 from .importers import (
     AIPERF_TOOL,
+    ENGINE_OTLP_TOOLS,
     GUIDELLM_TOOL,
     LLAMA_BENCH_TOOL,
     SGLANG_BENCH_TOOL,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
+    VLLM_OTLP_TOOL,
     BenchmarkImportError,
     ImportedBenchmark,
     import_aiperf_records_file,
     import_benchmark_file,
+    import_engine_otlp_file,
 )
 from .instruments import (
     METAL_SYSTEM_TRACE_TEMPLATE,
@@ -1037,6 +1040,8 @@ def _import_summary(imported: ImportedBenchmark) -> str:
             "  load settings unresolved (the gate will not use this file): "
             + ", ".join(imported.load_unresolved)
         )
+    for name, reason in imported.unresolved.items():
+        lines.append(f"  {name} unresolved: {reason}")
     if "failed_requests" not in imported.totals:
         lines.append("  failed request count unknown (the gate will not use this file)")
     if imported.unmapped_keys:
@@ -1052,6 +1057,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         "sglang-bench": SGLANG_BENCH_TOOL,
         "trtllm-bench": TRTLLM_BENCH_TOOL,
         "llama-bench": LLAMA_BENCH_TOOL,
+        "vllm-otlp": VLLM_OTLP_TOOL,
     }[args.import_command]
     source = Path(args.source)
     records = getattr(args, "records", None)
@@ -1071,7 +1077,11 @@ def _cmd_import(args: argparse.Namespace) -> int:
             Path(args.output).resolve() == path.resolve() for path in inputs
         ):
             raise BenchmarkImportError("--output must not overwrite an input file")
-        if records is None:
+        if tool in ENGINE_OTLP_TOOLS:
+            imported = import_engine_otlp_file(
+                source, tool, model=getattr(args, "model", None)
+            )
+        elif records is None:
             imported = import_benchmark_file(
                 source,
                 tool,
@@ -3581,9 +3591,9 @@ def build_parser() -> argparse.ArgumentParser:
         "import",
         help=(
             "Convert a saved vLLM bench serve, AIPerf, GuideLLM, SGLang "
-            "bench_serving, trtllm-bench or llama-bench result into an "
-            "imported benchmark artifact that "
-            "`gate` accepts. Values keep "
+            "bench_serving, trtllm-bench or llama-bench result, or the request "
+            "spans an engine wrote to its OTLP trace, into an imported "
+            "benchmark artifact that `gate` accepts. Values keep "
             "the source tool's provenance; nothing is measured or guessed."
         ),
     )
@@ -3597,6 +3607,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("sglang-bench", "a SGLang bench_serving --output-file JSONL file"),
         ("trtllm-bench", "a trtllm-bench --report_json file"),
         ("llama-bench", "a llama.cpp llama-bench -o json or -o jsonl file"),
+        (
+            "vllm-otlp",
+            "an OTLP/JSON trace file (Collector file exporter) holding vLLM "
+            "llm_request spans",
+        ),
     ):
         import_tool_parser = import_subparsers.add_parser(
             name,
@@ -3677,6 +3692,12 @@ def build_parser() -> argparse.ArgumentParser:
                     "more than one (llama-bench writes one per setting, for "
                     "example pp512 and tg128)"
                 ),
+            )
+        if name == "vllm-otlp":
+            import_tool_parser.add_argument(
+                "--model",
+                required=True,
+                help="Served model id; vLLM's llm_request span does not name it",
             )
         import_tool_parser.set_defaults(func=_cmd_import)
 

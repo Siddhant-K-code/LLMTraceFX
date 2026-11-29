@@ -15,15 +15,18 @@ from llmtracefx.optimizer.importers import (
     IMPORTED_DERIVED,
     IMPORTED_REPORTED,
     LLAMA_BENCH_TOOL,
+    MEASURED_NATIVE,
     SERVER_REPORTED,
     SGLANG_BENCH_TOOL,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
+    VLLM_OTLP_TOOL,
     BenchmarkImportError,
     ImportedArtifactError,
     ImportedBenchmark,
     import_aiperf_records_file,
     import_benchmark_file,
+    import_engine_otlp_file,
     read_imported_benchmark,
 )
 
@@ -1654,3 +1657,228 @@ def test_artifact_reader_refuses_relabelled_server_metrics():
             bad["metrics"]["server_ttft_ms"][field] = value
         with pytest.raises(ImportedArtifactError, match="server_ttft_ms"):
             ImportedBenchmark.from_dict(bad)
+
+
+VLLM_OTLP = FIXTURES / "vllm_otlp.jsonl"
+
+
+def otlp_span(
+    attributes, *, name="llm_request", scope="vllm.tracing.otel", span_id="b1"
+):
+    return {
+        "resourceSpans": [
+            {
+                "scopeSpans": [
+                    {
+                        "scope": {"name": scope},
+                        "spans": [
+                            {
+                                "traceId": "t1",
+                                "spanId": span_id,
+                                "name": name,
+                                "attributes": [
+                                    {"key": key, "value": value}
+                                    for key, value in attributes.items()
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+        ]
+    }
+
+
+def vllm_attributes(**overrides):
+    attributes = {
+        f"gen_ai.latency.{key}": {"doubleValue": value}
+        for key, value in (
+            ("time_to_first_token", 0.05),
+            ("e2e", 1.0),
+            ("time_in_queue", 0.01),
+            ("time_in_model_prefill", 0.04),
+            ("time_in_model_decode", 0.9),
+            ("time_in_model_inference", 0.94),
+        )
+    }
+    attributes["gen_ai.usage.prompt_tokens"] = {"intValue": "10"}
+    attributes["gen_ai.usage.completion_tokens"] = {"intValue": "5"}
+    attributes.update(overrides)
+    return {key: value for key, value in attributes.items() if value is not None}
+
+
+def test_vllm_otlp_maps_request_spans_as_measured_native():
+    imported = import_engine_otlp_file(VLLM_OTLP, VLLM_OTLP_TOOL, model="m")
+
+    assert imported.source.tool == VLLM_OTLP_TOOL
+    assert imported.source.sha256 == hashlib.sha256(VLLM_OTLP.read_bytes()).hexdigest()
+    assert imported.model_id == "m"
+    assert imported.totals["completed_requests"].value == 4
+    assert imported.totals["total_input_tokens"].value == 360
+    assert imported.totals["total_output_tokens"].value == 135
+    assert "failed_requests" not in imported.totals
+    assert "finish reason" in imported.unresolved["failed_requests"]
+    assert imported.run["ignored_spans"] == "2"
+    assert imported.run["span_layout"].startswith("vllm-project/vllm@1ae1b64")
+    assert imported.totals["completed_requests"].unit == "requests"
+    assert "spans_sharing_a_request_id" not in imported.run
+    assert imported.unmapped_keys == (
+        "gen_ai.request.max_tokens",
+        "gen_ai.request.top_p",
+    )
+
+    ttft = imported.metrics["ttft_ms"]
+    assert ttft.provenance == DERIVED
+    assert ttft.sample_provenance == MEASURED_NATIVE
+    assert ttft.sample_count == 3
+    assert ttft.stats["min"].value == 50.0
+    assert ttft.stats["max"].value == 100.0
+    assert ttft.stats["p50"].source_key == "gen_ai.latency.time_to_first_token"
+    assert "completion_tokens is 0; vLLM then times the first engine output" in (
+        imported.unresolved["ttft_ms"]
+    )
+    assert imported.metrics["e2e_ms"].sample_count == 4
+    assert "e2e_ms" not in imported.unresolved
+    assert "time_in_queue is missing (1)" in imported.unresolved["queue_time_ms"]
+    # The span with no output token and the missing queue time each leave out
+    # a dependent value.
+    assert imported.metrics["prefill_time_ms"].stats["max"].value == 60.0
+    assert imported.metrics["inference_time_ms"].sample_count == 2
+    assert "decode is negative (1)" in imported.unresolved["decode_time_ms"]
+
+    round_trip = ImportedBenchmark.from_dict(json.loads(imported.to_json()))
+    assert round_trip.unresolved == imported.unresolved
+    assert round_trip.metrics["ttft_ms"].sample_provenance == MEASURED_NATIVE
+
+
+def test_vllm_otlp_zero_queue_time_leaves_out_prefill_and_inference(tmp_path):
+    source = write(
+        tmp_path,
+        otlp_span(
+            vllm_attributes(**{"gen_ai.latency.time_in_queue": {"doubleValue": 0}})
+        ),
+    )
+    imported = import_engine_otlp_file(source, VLLM_OTLP_TOOL, model="m")
+    assert set(imported.metrics) == {"ttft_ms", "e2e_ms", "decode_time_ms"}
+    assert "no queue event was recorded" in imported.unresolved["queue_time_ms"]
+    assert "needs the scheduled time" in imported.unresolved["prefill_time_ms"]
+
+
+def test_vllm_otlp_span_without_an_output_token_keeps_only_e2e_and_queue(tmp_path):
+    # An engine core abort or error with no token still sets first_token_ts,
+    # so vLLM writes a positive TTFT and a 0 decode time for it.
+    attributes = vllm_attributes(
+        **{
+            "gen_ai.usage.completion_tokens": {"intValue": "0"},
+            "gen_ai.latency.time_in_model_decode": {"doubleValue": 0.0},
+        }
+    )
+    imported = import_engine_otlp_file(
+        write(tmp_path, otlp_span(attributes)), VLLM_OTLP_TOOL, model="m"
+    )
+    assert set(imported.metrics) == {"e2e_ms", "queue_time_ms"}
+    for name in ("ttft_ms", "prefill_time_ms", "decode_time_ms", "inference_time_ms"):
+        assert "completion_tokens is 0" in imported.unresolved[name]
+    assert imported.totals["total_output_tokens"].value == 0
+
+
+def test_vllm_otlp_spans_sharing_a_request_id_count_sequences(tmp_path):
+    # With n > 1 vLLM writes one span per sequence, each with the full prompt.
+    lines = [
+        otlp_span(
+            vllm_attributes(**{"gen_ai.request.id": {"stringValue": request}}),
+            span_id=span_id,
+        )
+        for request, span_id in (("cmpl-a", "b1"), ("cmpl-a", "b2"), ("cmpl-b", "b3"))
+    ]
+    source = tmp_path / "traces.jsonl"
+    source.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    imported = import_engine_otlp_file(source, VLLM_OTLP_TOOL, model="m")
+    assert imported.totals["completed_requests"].value == 3
+    assert imported.totals["completed_requests"].unit == "sequences"
+    assert imported.run["spans_sharing_a_request_id"] == "2"
+    assert "total_input_tokens" not in imported.totals
+    assert "2 of 3 request spans share a gen_ai.request.id" in (
+        imported.unresolved["total_input_tokens"]
+    )
+    assert imported.totals["total_output_tokens"].value == 15
+
+
+def test_vllm_otlp_unusable_token_count_withholds_the_total(tmp_path):
+    source = write(
+        tmp_path,
+        otlp_span(
+            vllm_attributes(**{"gen_ai.usage.completion_tokens": {"intValue": "five"}})
+        ),
+    )
+    imported = import_engine_otlp_file(source, VLLM_OTLP_TOOL, model="m")
+    assert imported.totals["total_input_tokens"].value == 10
+    assert "total_output_tokens" not in imported.totals
+    assert "is not a count (1)" in imported.unresolved["total_output_tokens"]
+
+
+@pytest.mark.parametrize(
+    ("data", "model", "match"),
+    [
+        ("", "m", "holds no OTLP trace data"),
+        ({"benchmarks": []}, "m", "no resourceSpans list"),
+        (otlp_span(vllm_attributes(), scope="trt.llm"), "m", "with scope 'trt.llm'"),
+        (otlp_span(vllm_attributes()), None, "does not name the model; pass --model"),
+        (otlp_span(vllm_attributes()), " ", "pass --model"),
+        (
+            otlp_span({"gen_ai.latency.e2e": {"doubleValue": "NaN"}}),
+            "m",
+            "carries a usable timing",
+        ),
+    ],
+)
+def test_vllm_otlp_refusals(tmp_path, data, model, match):
+    with pytest.raises(BenchmarkImportError, match=match):
+        import_engine_otlp_file(write(tmp_path, data), VLLM_OTLP_TOOL, model=model)
+
+
+def test_vllm_otlp_refuses_repeated_spans_and_attributes(tmp_path):
+    line = json.dumps(otlp_span(vllm_attributes()))
+    with pytest.raises(BenchmarkImportError, match="appears more than once"):
+        import_engine_otlp_file(
+            write(tmp_path, f"{line}\n{line}\n"), VLLM_OTLP_TOOL, model="m"
+        )
+    data = otlp_span(vllm_attributes())
+    spans = data["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    spans[0]["attributes"].append(spans[0]["attributes"][0])
+    with pytest.raises(BenchmarkImportError, match="is repeated"):
+        import_engine_otlp_file(write(tmp_path, data), VLLM_OTLP_TOOL, model="m")
+
+
+def test_benchmark_import_points_otlp_traces_at_engine_import():
+    with pytest.raises(BenchmarkImportError, match="import vllm-otlp"):
+        import_benchmark_file(VLLM_OTLP, VLLM_BENCH_TOOL)
+
+
+def test_cli_import_vllm_otlp(tmp_path, capsys):
+    out = tmp_path / "artifact.json"
+    argv = ["import", "vllm-otlp", str(VLLM_OTLP), "--output", str(out)]
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*argv, "--model", "meta-llama/Llama-3.1-8B-Instruct"])
+    assert exc.value.code == 0
+    assert read_imported_benchmark(out).source.tool == VLLM_OTLP_TOOL
+    printed = capsys.readouterr().out
+    assert "ttft_ms [ms]" in printed
+    assert "queue_time_ms unresolved: left out 1 of 4" in printed
+    assert "failed request count unknown" in printed
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
+
+
+def test_unresolved_is_only_for_engine_traces_and_known_names():
+    data = import_benchmark_file(
+        FIXTURES / "vllm_default.json", VLLM_BENCH_TOOL
+    ).to_dict()
+    data["unresolved"] = {"ttft_ms": "reason"}
+    with pytest.raises(ImportedArtifactError, match="unresolved"):
+        ImportedBenchmark.from_dict(data)
+    engine = import_engine_otlp_file(VLLM_OTLP, VLLM_OTLP_TOOL, model="m").to_dict()
+    engine["unresolved"]["server_ttft_ms"] = "reason"
+    with pytest.raises(ImportedArtifactError, match="server_ttft_ms"):
+        ImportedBenchmark.from_dict(engine)
