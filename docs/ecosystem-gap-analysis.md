@@ -79,12 +79,15 @@ research pass and are less thoroughly verified.
 
 Importers for `vllm bench serve --save-result` JSON, AIPerf
 `profile_export_aiperf.json`, GuideLLM `benchmarks.json`, SGLang
-`bench_serving` JSONL and `trtllm-bench --report_json` let users bring existing
-results into LLMTraceFX without rerunning. All five formats carry percentile
-fields (`p99_ttft_ms`, per metric `avg`, `p50`, `p99`, or `percentiles.p99`). These are statistics another tool computed, so they feed
+`bench_serving` JSONL, `trtllm-bench --report_json` and `llama-bench -o json`
+or `-o jsonl` let users bring existing results into LLMTraceFX without
+rerunning. The first five formats carry percentile fields (`p99_ttft_ms`, per
+metric `avg`, `p50`, `p99`, or `percentiles.p99`), and llama-bench carries the
+mean and standard deviation over repetitions. These are statistics another tool computed, so they feed
 the perf gate rather than `compare`, and they carry their own provenance
 labels. See "`import vllm-bench`, `import aiperf` and `import guidellm`"
-below, and `import sglang-bench` and `import trtllm-bench` after it.
+below, and `import sglang-bench`, `import trtllm-bench` and
+`import llama-bench` after it.
 
 ## What LLMTraceFX already does that others do not
 
@@ -407,6 +410,43 @@ fewer completed requests than `dataset.num_requests` has an unresolved
 duration. The `latency` subcommand writes the same shape and cannot be told
 apart from `throughput`. Engine dtype, quantization, parallel sizes, batch
 limits and the GPU name are run metadata, not part of the gate key.
+
+`llmtracefx-optimizer import llama-bench <file> [--benchmark INDEX]` reads
+the file llama.cpp `llama-bench -o json` or `-o jsonl` writes, checked against
+llama.cpp `f8caa5e` (b12535). `-o json` is one array of test objects and
+`-o jsonl` one object per line, with the same keys
+([`llama-bench.cpp`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L1802-L1851));
+the closing `]` is written after the last test, so an interrupted `-o json`
+run is refused as unterminated. A test is one combination of settings
+repeated `-r` times on a single sequence
+([`llama-bench.cpp`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L1326-L1475)),
+and `--benchmark` picks one. Each repetition times `n_prompt` prompt tokens
+then `n_gen` generated tokens. Warmup and the `n_depth` context fill run
+before the timer starts
+([`llama-bench.cpp`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L2434-L2534)).
+`samples_ns` holds the time of each repetition in nanoseconds and
+`samples_ts` the rate `1e9 * (n_prompt + n_gen) / ns`. `avg_ts` and
+`stddev_ts` are the mean and the `n - 1` standard deviation of those rates,
+and `avg_ns` is the integer mean of the times
+([`llama-bench.cpp`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L102-L118),
+[`L1563-L1577`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L1563-L1577)).
+The importer recomputes all three from `samples_ns` and refuses a file where
+they disagree, so a build that redefines them is not compared silently.
+`tokens_per_second` (mean, and std from 2 repetitions) and
+`repetition_time_ms` (`avg_ns` / 1e6) are `imported_derived`. `stddev_ns`
+is skipped because it is computed in `uint64_t` and wraps for repetitions
+longer than about 1.9 s at 5 repetitions. A failed prompt or generation
+step exits before the test is written
+([`llama-bench.cpp`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L2508-L2534)),
+so `failed_requests` is 0 and labelled `derived`; repetitions are the
+completed requests and the token totals are `n_prompt` and `n_gen` times
+the repetition count. The load is `n_prompt`, `n_gen`, `n_depth` and the
+repetition count. The model id is the GGUF file name without its directory
+plus `model_type`. The llama.cpp build is the engine under test, so it is
+run metadata with the thread, batch, offload, KV cache and flash attention
+settings and the CPU and GPU names, and `gate` can compare two builds on the
+same test. Warmup, `--numa`, `--prio` and `--delay` are not in the file and
+are listed under `run.not_recorded`.
 
 Imported artifacts go to `gate`, not `compare`. `compare` reads sealed
 `workloads run` directories and only compares systems that ran the identical
@@ -849,8 +889,9 @@ values, not diffed.
   GuideLLM `benchmarks.json` is version 2
   ([`report.py`](https://github.com/vllm-project/guidellm/blob/c3204f37c5dbd51b5a4f3154c79894d5d2470d21/src/guidellm/benchmark/schemas/report.py#L35-L45))
   and is now read by `import guidellm`; SGLang's JSONL is read by
-  `import sglang-bench` and the `trtllm-bench --report_json` file by
-  `import trtllm-bench`. `llama-bench -o jsonl` has its own JSON report.
+  `import sglang-bench`, the `trtllm-bench --report_json` file by
+  `import trtllm-bench` and `llama-bench -o json` or `-o jsonl` by
+  `import llama-bench`.
 
 #### Trace replay formats
 
@@ -975,6 +1016,10 @@ ignores and `--format burstgpt-sessions` groups by.
 - trtllm-bench import: `import trtllm-bench` reads a `--report_json` file,
   takes the concurrency the report omits from `--concurrency` and gates on
   the copied statistics (follow up 10).
+- llama-bench import: `import llama-bench` reads one test from a
+  `-o json` or `-o jsonl` file, checks the means against the per-repetition
+  samples and gates on tokens per second and repetition time, with the
+  llama.cpp build as run metadata so builds can be compared (follow up 10).
 - vLLM bench server timings: `import vllm-bench` reads the per-request
   `server_ttfts` and `server_queue_times` lists that `--save-detailed` writes
   when the server runs with `--enable-per-request-metrics`, and summarises
@@ -1119,7 +1164,8 @@ Ranked by value to the evidence model against cost:
     **GuideLLM built as `import guidellm`** (summary statistics; reading its
     per-request lists is a follow-up). **SGLang bench built as
     `import sglang-bench`.** **`trtllm-bench` built as
-    `import trtllm-bench`.**
+    `import trtllm-bench`.** **`llama-bench` built as `import llama-bench`.**
+    **Complete.**
 11. **Native Ollama collector (M).** Its `/api/*` responses carry load,
     prompt and eval durations and the new cached count, which the OpenAI
     route drops. **Built as `collect-ollama` and `sweep-ollama`.**

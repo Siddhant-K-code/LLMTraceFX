@@ -123,6 +123,7 @@ from .gpu_energy.record_power import (
 from .importers import (
     AIPERF_TOOL,
     GUIDELLM_TOOL,
+    LLAMA_BENCH_TOOL,
     SGLANG_BENCH_TOOL,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
@@ -1050,6 +1051,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         "guidellm": GUIDELLM_TOOL,
         "sglang-bench": SGLANG_BENCH_TOOL,
         "trtllm-bench": TRTLLM_BENCH_TOOL,
+        "llama-bench": LLAMA_BENCH_TOOL,
     }[args.import_command]
     source = Path(args.source)
     records = getattr(args, "records", None)
@@ -3579,7 +3581,8 @@ def build_parser() -> argparse.ArgumentParser:
         "import",
         help=(
             "Convert a saved vLLM bench serve, AIPerf, GuideLLM, SGLang "
-            "bench_serving or trtllm-bench result into an imported benchmark artifact that "
+            "bench_serving, trtllm-bench or llama-bench result into an "
+            "imported benchmark artifact that "
             "`gate` accepts. Values keep "
             "the source tool's provenance; nothing is measured or guessed."
         ),
@@ -3593,6 +3596,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("guidellm", "a GuideLLM benchmarks.json report"),
         ("sglang-bench", "a SGLang bench_serving --output-file JSONL file"),
         ("trtllm-bench", "a trtllm-bench --report_json file"),
+        ("llama-bench", "a llama.cpp llama-bench -o json or -o jsonl file"),
     ):
         import_tool_parser = import_subparsers.add_parser(
             name,
@@ -3660,6 +3664,18 @@ def build_parser() -> argparse.ArgumentParser:
                     "it, pass 0 for throughput and 1 for latency, the "
                     "trtllm-bench defaults. Without it the gate will not use "
                     "the file."
+                ),
+            )
+        if name == "llama-bench":
+            import_tool_parser.add_argument(
+                "--benchmark",
+                type=int,
+                default=None,
+                metavar="INDEX",
+                help=(
+                    "Which test to import, counted from 0, when the file holds "
+                    "more than one (llama-bench writes one per setting, for "
+                    "example pp512 and tg128)"
                 ),
             )
         import_tool_parser.set_defaults(func=_cmd_import)

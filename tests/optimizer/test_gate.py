@@ -18,6 +18,7 @@ from llmtracefx.optimizer.gate import (
 from llmtracefx.optimizer.importers import (
     AIPERF_TOOL,
     GUIDELLM_TOOL,
+    LLAMA_BENCH_TOOL,
     SGLANG_BENCH_TOOL,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
@@ -627,6 +628,59 @@ def test_trtllm_imports_gate_and_refuse_unmatched_or_undeclared_runs():
 
     raw = Path(__file__).parent / "fixtures" / "importers" / "trtllm_bench.json"
     with pytest.raises(GateInputError, match="import trtllm-bench"):
+        load_gate_inputs([raw])
+
+
+def llama_runs(prefix: str, rates: list[float], build="f8caa5e", edit=None):
+    source = Path(__file__).parent / "fixtures" / "importers" / "llama_bench.jsonl"
+    template = import_benchmark_file(source, LLAMA_BENCH_TOOL, benchmark=1)
+    items = []
+    for index, rate in enumerate(rates):
+        data = template.to_dict()
+        data["source"]["filename"] = f"{prefix}-{index}.jsonl"
+        data["source"]["sha256"] = f"{prefix}{index}".encode().hex().ljust(64, "0")
+        data["metrics"]["tokens_per_second"]["stats"]["mean"]["value"] = rate
+        data["run"]["build_commit"] = build
+        if edit is not None:
+            edit(data)
+        items.append(ImportedBenchmark.from_dict(data))
+    return items
+
+
+def test_llama_bench_gates_builds_and_refuses_other_tests():
+    # Comparing two llama.cpp builds on the same test is the point of the gate.
+    report = evaluate_gate(
+        llama_runs("b", [122.9, 122.7, 123.0]),
+        llama_runs("c", [101.2, 101.0, 101.4], build="0123abc"),
+        metric="tokens_per_second.mean",
+    )
+    assert report.verdict is GateVerdict.REGRESSION
+    assert report.source_tool == LLAMA_BENCH_TOOL
+    assert report.unit == "tokens/s"
+
+    deeper = evaluate_gate(
+        llama_runs("b", [122.9, 122.7, 123.0]),
+        llama_runs(
+            "c", [122.9, 122.7, 123.0], edit=lambda d: d["load"].update(n_depth=4096)
+        ),
+        metric="tokens_per_second.mean",
+    )
+    assert deeper.verdict is GateVerdict.INCONCLUSIVE
+    assert "load settings" in deeper.reason
+
+    other_model = evaluate_gate(
+        llama_runs("b", [122.9, 122.7, 123.0]),
+        llama_runs(
+            "c",
+            [122.9, 122.7, 123.0],
+            edit=lambda d: d.update(model_id="x.gguf (llama 8B Q8_0)"),
+        ),
+        metric="tokens_per_second.mean",
+    )
+    assert other_model.verdict is GateVerdict.INCONCLUSIVE
+
+    raw = Path(__file__).parent / "fixtures" / "importers" / "llama_bench.jsonl"
+    with pytest.raises(GateInputError, match="import llama-bench"):
         load_gate_inputs([raw])
 
 
