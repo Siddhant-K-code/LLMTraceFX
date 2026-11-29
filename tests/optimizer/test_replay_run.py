@@ -442,3 +442,40 @@ def test_weka_run_sends_one_prompt_per_request_in_conversation_order(
     assert "planned prompt" in result["sessions"]["note"]
     for name in (REQUESTS_FILE, RESULT_FILE, SCHEDULE_FILE):
         assert "conv-secret" not in (out / name).read_text()
+
+
+AZURE = str(FIXTURES / "azure_copilot_agent_small.jsonl")
+
+
+def test_azure_copilot_agent_run_reports_recorded_and_measured_cache(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    with fake_openai_server() as server:
+        argv = _argv(server.endpoint, out)
+        argv[2:5] = [AZURE, "--format", "azure-copilot-agent", "--exclude-failed"]
+        assert _run(argv) == 0
+        bodies = list(server.bodies)
+
+    assert sorted(body["max_tokens"] for body in bodies) == [10, 10, 10, 15, 20, 30, 30]
+    result = read_result(out / RESULT_FILE)
+    assert result["sessions"]["sessions"] == 2
+    assert result["source"]["excluded_rows"]["unsuccessful_calls"] == 2
+    recorded = result["tokens"]["recorded_cached_prompt_tokens"]
+    assert recorded["requests_recording_it"] == 6
+    assert recorded["total"] == 236
+    assert result["tokens"]["cached_prompt_tokens"]["provenance"] == (
+        "provider_reported"
+    )
+    assert "cached prompt tokens in the trace: 236" in capsys.readouterr().out
+    for name in (REQUESTS_FILE, RESULT_FILE, SCHEDULE_FILE):
+        assert "secret" not in (out / name).read_text()
+
+
+def test_other_formats_record_no_trace_cached_tokens(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    with fake_openai_server() as server:
+        assert _run(_argv(server.endpoint, out)) == 0
+    assert (
+        "recorded_cached_prompt_tokens" not in read_result(out / RESULT_FILE)["tokens"]
+    )

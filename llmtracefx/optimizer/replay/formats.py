@@ -1,6 +1,6 @@
 """Strict parsers for production arrival traces.
 
-Seven formats are read, each checked against its upstream definition:
+Eight formats are read, each checked against its upstream definition:
 
 ``mooncake``
     kvcache-ai/Mooncake ``FAST25-release/traces/*.jsonl`` and
@@ -87,6 +87,35 @@ Seven formats are read, each checked against its upstream definition:
     trace ids are never kept, and message content attributes are never
     read into a prompt or stored.
 
+``azure-copilot-agent``
+    The GitHub Copilot coding agent traces in Azure/AzurePublicDataset
+    (``GitHubCopilotCodingAgentDataset2026.md`` and
+    ``analysis/GitHubCopilotCodingAgents/schema.json`` at commit
+    ``6ada3303f998fabc0ce5f7dca2c7cb568e4e77d0``, release
+    ``ghcp-coding-agent-2026``), as plain JSONL: the release shards are
+    gzipped and are read after ``gunzip -c``. One line is one session
+    ``{"session_id", "date", "turns": [...]}``; each turn holds
+    ``llm_calls`` and ``tool_batches``. Each LLM call is a request sized by
+    ``tokens.prompt`` and ``tokens.completion``, with ``tokens.cached`` kept
+    as the recorded cached prompt tokens. ``timestamp`` is read as the
+    call's end and ``timestamp`` minus ``duration_ms`` as its start. The
+    spec does not say which it is and the upstream ``trace_loader.py`` adds
+    the duration instead, but the data fits only this reading: in
+    ``shard-0000`` of 2026-06-06, 4,493 of 14,197 consecutive calls in a
+    session overlap when ``timestamp`` is the start, against 5 when it is
+    the end, and tool batches fall between calls the same way. A session's
+    calls are ordered by start. A later call waits for the previous one,
+    then for the recorded gap from that end, or is sent not before its own
+    start when the calls overlapped. A call with a negative duration has no
+    usable start, so it is timed from its ``timestamp`` and gives the next
+    call no end to wait from. Tool batches are not replayed; their time is
+    part of the gap. Calls whose ``result`` is not ``Success``, calls with null token
+    counts and calls with 0 prompt or 0 completion tokens are refused
+    unless ``--exclude-failed`` drops them. The trace has no prompt
+    content or block hashes, so prompts share no prefix and that is
+    recorded as unresolved. Raw session, turn and message ids are never
+    kept.
+
 Mooncake publishes no multi-turn format: its FAST25 ``conversation_trace``
 uses the plain four-field schema with no session field, so it replays as a
 ``mooncake`` trace.
@@ -99,6 +128,7 @@ the file, line and field that failed. No value is filled in.
 
 from __future__ import annotations
 
+import calendar
 import csv
 import hashlib
 import json
@@ -121,6 +151,7 @@ AIPERF_SINGLE_TURN = "aiperf-single-turn"
 AIPERF_MULTI_TURN = "aiperf-multi-turn"
 WEKA = "weka"
 OTEL_GENAI = "otel-genai"
+AZURE_COPILOT_AGENT = "azure-copilot-agent"
 TRACE_FORMATS = (
     MOONCAKE,
     BURSTGPT,
@@ -129,9 +160,14 @@ TRACE_FORMATS = (
     AIPERF_MULTI_TURN,
     WEKA,
     OTEL_GENAI,
+    AZURE_COPILOT_AGENT,
 )
-SESSION_FORMATS = frozenset({AIPERF_MULTI_TURN, WEKA, OTEL_GENAI, BURSTGPT_SESSIONS})
+SESSION_FORMATS = frozenset(
+    {AIPERF_MULTI_TURN, WEKA, OTEL_GENAI, BURSTGPT_SESSIONS, AZURE_COPILOT_AGENT}
+)
 """Formats replayed as sessions: a later request waits for the previous one."""
+CACHED_TOKEN_FORMATS = frozenset({AZURE_COPILOT_AGENT})
+"""Formats that record each request's cached prompt tokens."""
 
 AIPERF_UPSTREAM = {
     "repository": "ai-dynamo/aiperf",
@@ -175,11 +211,23 @@ BURSTGPT_UPSTREAM = {
 }
 """The BurstGPT schema whose Session ID and Elapsed time columns are read."""
 
+AZURE_COPILOT_AGENT_UPSTREAM = {
+    "repository": "Azure/AzurePublicDataset",
+    "commit": "6ada3303f998fabc0ce5f7dca2c7cb568e4e77d0",
+    "spec": "GitHubCopilotCodingAgentDataset2026.md",
+    "schema": "analysis/GitHubCopilotCodingAgents/schema.json",
+    "loader": "analysis/GitHubCopilotCodingAgents/trace_loader.py",
+    "release": "ghcp-coding-agent-2026",
+}
+"""The GitHub Copilot coding agent trace schema and the loader whose call end
+(timestamp plus duration_ms) is used."""
+
 SESSION_UPSTREAMS = {
     AIPERF_MULTI_TURN: AIPERF_UPSTREAM,
     WEKA: WEKA_UPSTREAM,
     OTEL_GENAI: OTEL_GENAI_UPSTREAM,
     BURSTGPT_SESSIONS: BURSTGPT_UPSTREAM,
+    AZURE_COPILOT_AGENT: AZURE_COPILOT_AGENT_UPSTREAM,
 }
 
 MOONCAKE_BLOCK_SIZE = 512
@@ -187,7 +235,8 @@ MOONCAKE_BLOCK_SIZE = 512
 
 _MAX_LINE_BYTES = 16 * 1024 * 1024
 _MAX_SESSION_LINE_BYTES = 64 * 1024 * 1024
-"""A Weka conversation or an OTLP batch is one line and can be large."""
+"""A Weka conversation, an OTLP batch or an Azure Copilot agent session is one
+line and can be large."""
 _MAX_EXACT_INT = 2**53
 _MAX_UINT64 = 2**64 - 1
 MAX_BLOCK_SIZE = 1 << 16
@@ -333,6 +382,31 @@ _OTEL_CONTENT_ATTRIBUTES = frozenset(
     }
 )
 EXCLUDED_ERROR_SPAN = "error_spans"
+EXCLUDED_UNSUCCESSFUL_CALL = "unsuccessful_calls"
+EXCLUDED_NULL_TOKENS = "calls_without_token_counts"
+EXCLUDED_ZERO_TOKENS = "calls_with_zero_prompt_or_completion_tokens"
+_AZURE_LINE_KEYS = frozenset({"session_id", "date", "turns"})
+_AZURE_TURN_KEYS = frozenset({"turn_id", "llm_calls", "tool_batches"})
+_AZURE_CALL_KEYS = frozenset(
+    {
+        "message_id",
+        "timestamp",
+        "duration_ms",
+        "initiator_type",
+        "model",
+        "result",
+        "status_code",
+        "tokens",
+        "message_metadata",
+    }
+)
+_AZURE_TOKEN_KEYS = frozenset({"total", "prompt", "completion", "cached", "cached_pct"})
+_AZURE_SUCCESS = "Success"
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_ISO_UTC = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,9}))?Z"
+)
 _TRACE_ID = re.compile(r"[0-9a-f]{32}")
 
 _DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?")
@@ -372,6 +446,8 @@ class TraceEntry:
     """Later turns only: declared timestamp, in source seconds."""
     block_scope: int | None = None
     """Weka only: the line whose hash id namespace ``hash_ids`` belong to."""
+    cached_tokens: int | None = None
+    """Prompt tokens the trace records as served from cache, when it has them."""
 
 
 @dataclass(frozen=True)
@@ -481,10 +557,15 @@ def parse_trace(
             "--block-size applies to the mooncake format only"
             + ("; a Weka trace declares its block_size" if fmt == WEKA else "")
         )
-    if exclude_failed and fmt not in (BURSTGPT, BURSTGPT_SESSIONS, OTEL_GENAI):
+    if exclude_failed and fmt not in (
+        BURSTGPT,
+        BURSTGPT_SESSIONS,
+        OTEL_GENAI,
+        AZURE_COPILOT_AGENT,
+    ):
         raise TraceFormatError(
-            "--exclude-failed applies to the burstgpt, burstgpt-sessions and "
-            "otel-genai formats only"
+            "--exclude-failed applies to the burstgpt, burstgpt-sessions, "
+            "otel-genai and azure-copilot-agent formats only"
         )
     if not 1 <= block_size <= MAX_BLOCK_SIZE:
         raise TraceFormatError(f"block size must be between 1 and {MAX_BLOCK_SIZE}")
@@ -494,7 +575,11 @@ def parse_trace(
         lines = _HashingLines(
             handle,
             label,
-            _MAX_SESSION_LINE_BYTES if fmt in (WEKA, OTEL_GENAI) else _MAX_LINE_BYTES,
+            (
+                _MAX_SESSION_LINE_BYTES
+                if fmt in (WEKA, OTEL_GENAI, AZURE_COPILOT_AGENT)
+                else _MAX_LINE_BYTES
+            ),
         )
         if fmt == MOONCAKE:
             result = _parse_mooncake(lines, label, block_size)
@@ -508,6 +593,8 @@ def parse_trace(
             result = _parse_weka(lines, label)
         elif fmt == OTEL_GENAI:
             result = _parse_otel_genai(lines, label, exclude_failed)
+        elif fmt == AZURE_COPILOT_AGENT:
+            result = _parse_azure_copilot_agent(lines, label, exclude_failed)
         else:
             result = _parse_aiperf_single_turn(lines, label)
     entries, rows_total, origin_s, extra = result
@@ -526,7 +613,13 @@ def parse_trace(
     )
 
 
-_TIMESTAMP_UNITS = {BURSTGPT: "s", BURSTGPT_SESSIONS: "s", WEKA: "s", OTEL_GENAI: "ns"}
+_TIMESTAMP_UNITS = {
+    BURSTGPT: "s",
+    BURSTGPT_SESSIONS: "s",
+    WEKA: "s",
+    OTEL_GENAI: "ns",
+    AZURE_COPILOT_AGENT: "iso8601",
+}
 
 
 _ParseResult = tuple[tuple[TraceEntry, ...], int, float, dict[str, Any]]
@@ -1127,6 +1220,7 @@ class _Request:
     hash_ids: tuple[int, ...] | None = None
     model: str | None = None
     block_scope: int | None = None
+    cached_tokens: int | None = None
 
 
 _LATER_DELAY = "delay_after_recorded_end"
@@ -1171,6 +1265,7 @@ def _session_entries(
                     delay_s=delay_s,
                     not_before_s=not_before_s,
                     block_scope=request.block_scope,
+                    cached_tokens=request.cached_tokens,
                 )
             )
             previous = request
@@ -1721,6 +1816,278 @@ def _parse_otel_genai(
         {
             "sessions": len(sessions),
             "excluded": {EXCLUDED_ERROR_SPAN: failed} if failed else {},
+            "details": details,
+        },
+    )
+
+
+def _iso_utc_ns(value: Any, where: str, key: str = "timestamp") -> int:
+    """An ISO 8601 UTC timestamp as integer nanoseconds since the epoch."""
+    match = _ISO_UTC.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise TraceFormatError(
+            f"{where}: {key} must be an ISO 8601 UTC time such as "
+            f"2026-06-06T12:00:00.000000000Z, got {value!r}"
+        )
+    year, month, day, hour, minute, second = (int(g) for g in match.groups()[:6])
+    if not (
+        1 <= month <= 12
+        and 1 <= day <= calendar.monthrange(year, month)[1]
+        and hour < 24
+        and minute < 60
+        and second < 60
+    ):
+        raise TraceFormatError(f"{where}: {key} {value!r} is not a valid time")
+    seconds = calendar.timegm((year, month, day, hour, minute, second))
+    fraction = (match.group(7) or "").ljust(9, "0")
+    return seconds * 1_000_000_000 + int(fraction)
+
+
+def _azure_object(raw: Any, where: str, keys: frozenset[str], what: str) -> dict:
+    if not isinstance(raw, dict):
+        raise TraceFormatError(f"{where}: expected a JSON object")
+    _check_keys(raw, where, keys, {}, what)
+    missing = sorted(keys - raw.keys())
+    if missing:
+        raise TraceFormatError(f"{where}: {what} is missing {', '.join(missing)}")
+    return raw
+
+
+def _azure_list(raw: dict[str, Any], key: str, where: str) -> list:
+    value = raw[key]
+    if not isinstance(value, list):
+        raise TraceFormatError(f"{where}: {key} must be a list")
+    return value
+
+
+def _azure_string(raw: dict[str, Any], key: str, where: str) -> str:
+    value = raw[key]
+    if not isinstance(value, str):
+        raise TraceFormatError(f"{where}: {key} must be a string")
+    return value
+
+
+def _azure_tokens(raw: Any, where: str) -> tuple[int, int, int | None] | None:
+    """``(prompt, completion, cached)``, or ``None`` when the call has no counts.
+
+    ``cached`` is ``None`` when only the cached count is missing.
+    """
+    if raw is None:
+        return None
+    tokens = _azure_object(raw, where, _AZURE_TOKEN_KEYS, "tokens")
+    if all(value is None for value in tokens.values()):
+        return None
+    counts: dict[str, int] = {}
+    for key in ("total", "prompt", "completion", "cached"):
+        value = tokens[key]
+        if key == "cached" and value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= _MAX_EXACT_INT
+        ):
+            raise TraceFormatError(
+                f"{where}: tokens.{key} must be an integer between 0 and "
+                f"{_MAX_EXACT_INT}, got {value!r}"
+            )
+        counts[key] = value
+    if counts["total"] != counts["prompt"] + counts["completion"]:
+        raise TraceFormatError(
+            f"{where}: tokens.total ({counts['total']}) is not tokens.prompt plus "
+            f"tokens.completion ({counts['prompt'] + counts['completion']})"
+        )
+    cached = counts.get("cached")
+    if cached is not None and cached > counts["prompt"]:
+        raise TraceFormatError(
+            f"{where}: tokens.cached ({cached}) exceeds tokens.prompt "
+            f"({counts['prompt']}); cached tokens are part of the prompt"
+        )
+    share = tokens["cached_pct"]
+    if share is not None and (
+        isinstance(share, bool)
+        or not isinstance(share, (int, float))
+        or not 0 <= share <= 100
+    ):
+        raise TraceFormatError(
+            f"{where}: tokens.cached_pct must be a number from 0 to 100, got "
+            f"{share!r}"
+        )
+    return counts["prompt"], counts["completion"], cached
+
+
+def _azure_duration_ns(raw: dict[str, Any], where: str) -> int:
+    value = raw["duration_ms"]
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or abs(value) > _MAX_EXACT_INT
+    ):
+        raise TraceFormatError(
+            f"{where}: duration_ms must be a finite number, got {value!r}"
+        )
+    return round(value * 1_000_000)
+
+
+_AZURE_UNRESOLVED = {
+    "prefix_sharing": (
+        "the trace records cached prompt tokens but no prompt content or block "
+        "hashes, so replayed prompts share no prefix and a server will not "
+        "reproduce the recorded cache hits"
+    ),
+    "request_content": "message_metadata segment sizes are not replayed",
+}
+
+
+def _parse_azure_copilot_agent(
+    lines: _HashingLines, label: str, exclude_failed: bool
+) -> _ParseResult:
+    sessions: list[list[_Request]] = []
+    excluded = {
+        EXCLUDED_UNSUCCESSFUL_CALL: 0,
+        EXCLUDED_NULL_TOKENS: 0,
+        EXCLUDED_ZERO_TOKENS: 0,
+    }
+    unsuccessful: dict[str, int] = {}
+    initiators: dict[str, int] = {}
+    first_excluded: str | None = None
+    rows_total = turns_total = tool_batches = 0
+    negative_durations = reordered = emptied = early = 0
+    cached_calls = cached_tokens = prompt_tokens = cached_unknown = 0
+    interned: dict[str, str] = {}
+    for line, row in _json_rows(lines, label):
+        where = f"{label}:{line}"
+        _azure_object(row, where, _AZURE_LINE_KEYS, "an Azure Copilot agent session")
+        _azure_string(row, "session_id", where)
+        date = _azure_string(row, "date", where)
+        if not _ISO_DATE.fullmatch(date):
+            raise TraceFormatError(f"{where}: date must be YYYY-MM-DD, got {date!r}")
+        midnight = _iso_utc_ns(f"{date}T00:00:00Z", where, "date")
+        turns = _azure_list(row, "turns", where)
+        calls: list[_Request] = []
+        position = -1
+        previous_start: int | None = None
+        for turn_number, raw_turn in enumerate(turns):
+            turn_where = f"{where}: turns[{turn_number}]"
+            turn = _azure_object(raw_turn, turn_where, _AZURE_TURN_KEYS, "a turn")
+            _azure_string(turn, "turn_id", turn_where)
+            turns_total += 1
+            batches = _azure_list(turn, "tool_batches", turn_where)
+            if not all(isinstance(batch, dict) for batch in batches):
+                raise TraceFormatError(
+                    f"{turn_where}: tool_batches must be a list of objects"
+                )
+            tool_batches += len(batches)
+            for call_number, raw_call in enumerate(
+                _azure_list(turn, "llm_calls", turn_where)
+            ):
+                position += 1
+                rows_total += 1
+                call_where = f"{turn_where}.llm_calls[{call_number}]"
+                call = _azure_object(raw_call, call_where, _AZURE_CALL_KEYS, "a call")
+                for key in ("message_id", "initiator_type", "status_code"):
+                    _azure_string(call, key, call_where)
+                metadata = call["message_metadata"]
+                if metadata is not None and not isinstance(metadata, list):
+                    raise TraceFormatError(
+                        f"{call_where}: message_metadata must be a list or null"
+                    )
+                stamp = _iso_utc_ns(call["timestamp"], call_where)
+                duration = _azure_duration_ns(call, call_where)
+                start = stamp if duration < 0 else stamp - duration
+                result = _azure_string(call, "result", call_where)
+                model = _azure_string(call, "model", call_where)
+                counts = _azure_tokens(call["tokens"], call_where)
+                reason = None
+                if result != _AZURE_SUCCESS:
+                    unsuccessful[result] = unsuccessful.get(result, 0) + 1
+                    reason = EXCLUDED_UNSUCCESSFUL_CALL
+                elif counts is not None and min(counts[0], counts[1]) == 0:
+                    reason = EXCLUDED_ZERO_TOKENS
+                if reason is not None or counts is None:
+                    excluded[reason or EXCLUDED_NULL_TOKENS] += 1
+                    if first_excluded is None:
+                        first_excluded = call_where
+                    continue
+                prompt, completion, cached = counts
+                initiator = call["initiator_type"]
+                initiators[initiator] = initiators.get(initiator, 0) + 1
+                if previous_start is not None and start < previous_start:
+                    reordered += 1
+                previous_start = start
+                if duration < 0:
+                    negative_durations += 1
+                if cached is None:
+                    cached_unknown += 1
+                else:
+                    prompt_tokens += prompt
+                    cached_tokens += cached
+                    cached_calls += cached > 0
+                calls.append(
+                    _Request(
+                        line=line,
+                        position=position,
+                        start=start,
+                        end=None if duration < 0 else stamp,
+                        input_tokens=prompt,
+                        output_tokens=completion,
+                        model=interned.setdefault(model, model) if model else None,
+                        cached_tokens=cached,
+                    )
+                )
+        if not calls:
+            emptied += 1
+            continue
+        # sort() is stable, so calls that start together keep file order.
+        calls.sort(key=lambda r: r.start)
+        if calls[0].start < midnight:
+            early += 1
+        sessions.append(calls)
+    dropped = sum(excluded.values())
+    if dropped and not exclude_failed:
+        named = ", ".join(f"{n} {reason}" for reason, n in excluded.items() if n)
+        raise TraceFormatError(
+            f"{first_excluded}: the trace has calls replay cannot size ({named}). "
+            "Pass --exclude-failed to drop and count them"
+        )
+    if not sessions:
+        raise TraceFormatError(
+            f"{label}: the trace has no successful calls with token counts"
+            + (f" ({dropped} excluded)" if dropped else "")
+        )
+    entries, timing = _session_entries(sessions, 1_000_000_000)
+    details: dict[str, Any] = {
+        "session_key": "session_id",
+        "call_timing": "timestamp is the end; start is timestamp - duration_ms",
+        "sessions_without_replayable_calls": emptied,
+        "sessions_starting_before_their_date": early,
+        "turns": turns_total,
+        "calls_by_initiator": dict(sorted(initiators.items())),
+        "unsuccessful_results": dict(sorted(unsuccessful.items())),
+        "calls_out_of_file_order": reordered,
+        "negative_duration_calls": negative_durations,
+        "tool_batches": {
+            "count": tool_batches,
+            "replayed": "no; their time is inside the gap before the next call",
+        },
+        "recorded_cached_prompt_tokens": {
+            "calls_recording_it": len(entries) - cached_unknown,
+            "calls_without_it": cached_unknown,
+            "calls_with_cached_tokens": cached_calls,
+            "tokens": cached_tokens,
+            "prompt_tokens_of_calls_recording_it": prompt_tokens,
+        },
+        "later_requests": timing,
+        "unresolved": dict(_AZURE_UNRESOLVED),
+    }
+    return (
+        tuple(entries),
+        rows_total,
+        entries[0].arrival_s,
+        {
+            "sessions": len(sessions),
+            "excluded": {reason: n for reason, n in excluded.items() if n},
             "details": details,
         },
     )

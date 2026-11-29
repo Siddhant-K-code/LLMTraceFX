@@ -273,10 +273,13 @@ def test_missing_package_is_refused_with_an_install_hint(
         ("weka_small.jsonl", "weka"),
         ("otel_genai_small.jsonl", "otel-genai"),
         ("burstgpt_sessions_small.csv", "burstgpt-sessions"),
+        ("azure_copilot_agent_small.jsonl", "azure-copilot-agent"),
     ],
 )
 def test_session_trace_lengths_are_exact(encoder: Any, name: str, fmt: str) -> None:
-    trace = parse_trace(FIXTURES / name, fmt, exclude_failed=fmt.startswith("burst"))
+    trace = parse_trace(
+        FIXTURES / name, fmt, exclude_failed=fmt.startswith(("burst", "azure"))
+    )
     schedule = build_schedule(
         trace, Selection(), salt="s", tokenizer=fake_tokenizer(encoder)
     )

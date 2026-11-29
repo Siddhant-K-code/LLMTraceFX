@@ -279,3 +279,66 @@ def test_burstgpt_sessions_refuse_a_filter_that_splits_a_session() -> None:
         build_schedule(BURST_SESSIONS, Selection(models=("GPT-4",)), salt="s")
     with pytest.raises(ScheduleError, match="multi-turn"):
         build_schedule(BURST_SESSIONS, Selection(max_requests=2), salt="s")
+
+
+AZURE = parse_trace(
+    FIXTURES / "azure_copilot_agent_small.jsonl",
+    "azure-copilot-agent",
+    exclude_failed=True,
+)
+
+
+def test_azure_copilot_agent_schedule_keeps_recorded_cached_tokens() -> None:
+    schedule = build_schedule(AZURE, Selection(time_scale=2.0), salt="s")
+    prompts = list(schedule.prompts())
+    assert [word_count(p) for p in prompts] == [100, 120, 130, 40, 45, 50, 80]
+    assert len({p[:20] for p in prompts}) == 7
+    requests = schedule.requests
+    assert [r.arrival_offset_s for r in requests] == [
+        0.0,
+        None,
+        None,
+        None,
+        None,
+        0.5,
+        None,
+    ]
+    assert [r.delay_s for r in requests] == [None, 1.0, None, 6.6, None, None, 3.5]
+    assert [r.not_before_offset_s for r in requests] == [
+        None,
+        None,
+        3.0,
+        None,
+        12.5,
+        None,
+        None,
+    ]
+    document = schedule.to_document()
+    assert [r["recorded_cached_prompt_tokens"] for r in document["requests"]] == [
+        0,
+        96,
+        100,
+        None,
+        0,
+        40,
+        0,
+    ]
+    recorded = document["summary"]["recorded_cached_prompt_tokens"]
+    assert recorded["provenance"] == "trace_declared"
+    assert recorded["requests_recording_it"] == 6
+    assert recorded["total"] == 236
+    assert recorded["prompt_tokens_of_those_requests"] == 525
+    assert "although the trace records cached" in document["prompts"]["structure"]
+    assert document["sessions"]["upstream"]["commit"].startswith("6ada330")
+    assert "prefix_reuse" not in document["summary"]
+    assert "secret" not in json.dumps(document)
+    assert [
+        r.source_line
+        for r in build_schedule(AZURE, Selection(max_sessions=1), salt="s").requests
+    ] == [1] * 5
+
+
+def test_only_cached_token_formats_record_cached_tokens() -> None:
+    document = build_schedule(OTEL, Selection(), salt="s").to_document()
+    assert "recorded_cached_prompt_tokens" not in document["summary"]
+    assert "recorded_cached_prompt_tokens" not in document["requests"][0]

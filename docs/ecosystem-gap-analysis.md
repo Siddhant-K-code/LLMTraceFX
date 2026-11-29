@@ -621,6 +621,24 @@ that keeps part of a session is refused. BurstGPT has no cached token count
 and does not say whether `Request tokens` includes earlier turns, so both are
 recorded as unresolved and turns share no prompt prefix.
 
+`--format azure-copilot-agent` reads the GitHub Copilot coding agent traces
+(`Azure/AzurePublicDataset` spec at `6ada330`). Each line is a session and
+each LLM call in its turns is one request, timed like `weka` and
+`otel-genai`. `timestamp` is read as the call's end, with `timestamp` minus
+`duration_ms` as its start. The spec does not say which it is and the upstream
+`trace_loader.py` adds the duration, but in the 2026-06-06 day file that
+reading makes 104,758 of 335,594 later calls overlap the previous call of
+their session, against 10 read as the end. The per-call `tokens.cached` count
+is the trace's own, so it is kept per request and in the run result as
+`recorded_cached_prompt_tokens` (`trace_declared`), next to the provider's
+`cached_prompt_tokens`. The trace has no prompt text or block ids, so prefix
+sharing is recorded as unresolved. In the 2026-06-06 day file, `validate
+--exclude-failed` reads 354,297 calls in 10,674 sessions and keeps 344,128 in
+9,534: it drops 4,894 calls that did not succeed, 5,269 with no token counts
+and 6 with zero prompt or completion tokens. Kept calls record 21.9 billion
+cached of 24.9 billion prompt tokens. 173 sessions in that file start
+before its `date`, some in January, so `validate` counts them.
+
 ### Evidence viewer Space
 
 `spaces/evidence-viewer/` is a Gradio app for Hugging Face Spaces. It shows a
@@ -905,9 +923,10 @@ and AIPerf added `bailian_trace`, `weka_trace` and DAG replay
 LLMTraceFX now reads all three (`--format weka` and `--format otel-genai`), so
 an `export otlp` run replays as it is. Azure
 published GitHub Copilot coding agent traces with per-call cached token counts
-([`GitHubCopilotCodingAgentDataset2026.md`](https://github.com/Azure/AzurePublicDataset/blob/5d7424495ca07a30c89d30a2a534ac0d0d3a5e3e/GitHubCopilotCodingAgentDataset2026.md)),
-and BurstGPT v2.0 added a `Session ID` column, which `--format burstgpt`
-ignores and `--format burstgpt-sessions` groups by.
+([`GitHubCopilotCodingAgentDataset2026.md`](https://github.com/Azure/AzurePublicDataset/blob/6ada3303f998fabc0ce5f7dca2c7cb568e4e77d0/GitHubCopilotCodingAgentDataset2026.md)),
+which `--format azure-copilot-agent` reads, and BurstGPT v2.0 added a
+`Session ID` column, which `--format burstgpt` ignores and
+`--format burstgpt-sessions` groups by.
 
 #### OpenTelemetry and Perfetto
 
@@ -999,6 +1018,10 @@ ignores and `--format burstgpt-sessions` groups by.
   load sweep, with power and in-flight counter tracks, overlapping request
   slices and dispatch lag flows. See
   [`export perfetto-proto`](#export-perfetto-proto).
+- `replay --format azure-copilot-agent` replays GitHub Copilot coding agent
+  sessions and keeps each call's recorded cached prompt tokens next to the
+  provider's (follow up 14, checked against the
+  [spec at `6ada330`](https://github.com/Azure/AzurePublicDataset/blob/6ada3303f998fabc0ce5f7dca2c7cb568e4e77d0/GitHubCopilotCodingAgentDataset2026.md)).
 - GenAI cache and reasoning token attributes: `export otlp` writes
   `gen_ai.usage.cache_read.input_tokens`,
   `gen_ai.usage.cache_write.input_tokens` and
@@ -1238,8 +1261,9 @@ Ranked by value to the evidence model against cost:
     See "Built from this refresh".
 14. **Azure Copilot agent traces, Bailian traces and BurstGPT sessions in
     `replay` (M, M, S).** These are the newest public traces with sessions
-    and cached token counts. **BurstGPT sessions built** as
-    `--format burstgpt-sessions`; Azure and Bailian are open.
+    and cached token counts. **BurstGPT sessions and Azure Copilot agent
+    traces built** as `--format burstgpt-sessions` and
+    `--format azure-copilot-agent`; Bailian is open.
 15. **Benchmark Report v0.2 export (M).** llm-d uses it to compare harnesses,
     so it is a route into that tooling.
 16. **Client and server token reconciliation, and cost per token in sweeps

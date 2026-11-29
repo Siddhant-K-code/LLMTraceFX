@@ -72,7 +72,14 @@ from .artifact import (
     tool_record,
     write_text,
 )
-from .schedule import History, ReplaySchedule, ScheduledRequest, history_sha256
+from .formats import CACHED_TOKEN_FORMATS
+from .schedule import (
+    History,
+    ReplaySchedule,
+    ScheduledRequest,
+    history_sha256,
+    recorded_cached,
+)
 
 DEFAULT_MAX_DISPATCH_LAG_S = 0.05
 PREFLIGHT_CHUNK = 256
@@ -611,6 +618,15 @@ def build_result(
                 "total": sum(cached) if cached else None,
             },
             "planned_prefix_reuse": summary.get("prefix_reuse"),
+            **(
+                {
+                    "recorded_cached_prompt_tokens": recorded_cached(
+                        [schedule.entries[row.index] for row in sent]
+                    )
+                }
+                if schedule.trace.format in CACHED_TOKEN_FORMATS
+                else {}
+            ),
         },
         "field_provenance": REPLAY_FIELD_PROVENANCE,
         "fidelity": fidelity(report, options),
@@ -677,6 +693,13 @@ def summary_lines(document: Mapping[str, Any]) -> list[str]:
         lines.append(
             f"cached prompt tokens: {cached['total']} "
             f"({cached['requests_reporting']} requests reporting)"
+        )
+    recorded = document["tokens"].get("recorded_cached_prompt_tokens")
+    if recorded is not None:
+        lines.append(
+            f"cached prompt tokens in the trace: {recorded['total']} "
+            f"({recorded['requests_recording_it']} sent requests recording it; "
+            "not reproducible, since replayed prompts share no prefix)"
         )
     verdict = document["fidelity"]
     lines.append(f"fidelity: {verdict['verdict']}: {'; '.join(verdict['reasons'])}")
