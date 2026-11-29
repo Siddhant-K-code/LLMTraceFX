@@ -15,6 +15,19 @@ checked against a pinned upstream commit:
     ``vllm/tracing/otel.py`` (L180 to L210) and the timestamps in
     ``vllm/v1/metrics/stats.py`` (L271 to L280, L523 to L630).
 
+``sglang-otlp``
+    SGLang writes one root span per request, named ``" Req <rid[:8]>"``
+    with attribute ``module`` ``sglang::request`` and instrumentation scope
+    ``sglang server``; a disaggregated server prefixes the name with its
+    role, and those spans are not mapped. Checked against
+    sgl-project/sglang@b6d4389 (v0.5.23): ``trace_req_start`` in
+    ``python/sglang/srt/observability/trace.py`` (L574 to L607, scope at
+    L263, attribute names at L879 to L898) and ``trace_async.py`` (L675 to
+    L705), the latencies in ``convert_to_gen_ai_span_attrs`` in
+    ``observability/req_time_stats.py`` (L448 to L459, L592 to L619), and the
+    finish reason, model and token counts in ``convert_to_span_attrs`` in
+    ``managers/tokenizer_manager.py`` (L3105 to L3130, L4267 to L4335).
+
 The engine timed every value, so the per-request values are
 ``measured_native``. A span that is not the engine's request span is
 ignored. A request whose timing is missing, not a number, negative, or a
@@ -24,6 +37,7 @@ metric and counted in ``unresolved``; nothing is filled in.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -36,6 +50,7 @@ from .artifact import (
     DERIVED,
     MEASURED_NATIVE,
     METRIC_DIRECTIONS,
+    SGLANG_OTLP_TOOL,
     VLLM_OTLP_TOOL,
     BenchmarkImportError,
     ImportedBenchmark,
@@ -54,6 +69,12 @@ Timing = float | str
 """A per-request value in ms, or the reason it is unresolved."""
 
 
+COMPLETED = "completed"
+FAILED = "failed"
+SKIPPED = "skipped"
+UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True)
 class EngineLayout:
     """How one engine writes its per-request spans."""
@@ -61,8 +82,15 @@ class EngineLayout:
     tool: str
     engine: str
     pin: str
-    span_name: str
     scope_name: str
+    request_span: str
+    """The request span, as named in messages."""
+    completed_key: str
+    """What the completed count counts."""
+    is_request: Callable[[Any, Mapping[str, Any]], bool]
+    """Whether a span with this name and these attributes is a request span."""
+    read_keys: tuple[str, ...]
+    """Other attributes the layout reads, such as those that match the span."""
     timings: Callable[[Mapping[str, Any]], dict[str, Timing]]
     source_keys: Mapping[str, str]
     """Metric -> the span attribute it is read from."""
@@ -70,12 +98,28 @@ class EngineLayout:
     notes: Mapping[str, tuple[str, ...]]
     input_tokens: str
     output_tokens: str
-    failed_unresolved: str
-    """Why the layout cannot tell which requests failed."""
+    outcome: Callable[[Mapping[str, Any]], tuple[str, str | None]]
+    """(COMPLETED, FAILED, SKIPPED or UNKNOWN, and why for the last two)."""
     model_unresolved: str
-    """Why the layout does not name the model."""
-    request_id: str | None = None
-    """The attribute that names the client request, when the layout has one."""
+    """Why the spans may not name the model."""
+    failed_key: str | None = None
+    """The attribute the failed count is read from; ``None`` if there is none."""
+    failed_unresolved: str | None = None
+    """Why the layout cannot tell which requests failed, if it cannot."""
+    model_key: str | None = None
+    """The attribute that names the served model, when the layout has one."""
+    other_spans: Callable[[Any, Mapping[str, Any]], str | None] = (
+        lambda name, attributes: None
+    )
+    """A label for a span that is close to a request span but not mapped."""
+    sequences: Callable[[list[Mapping[str, Any]]], tuple[int, str, str]] | None = None
+    """(How many spans are one of several sequences of a request, the run
+    key that counts them, and why their prompt tokens are not summed)."""
+    first_token_metrics: tuple[str, ...] = ()
+    """Metrics that hold only if the first token was timed as the layout
+    describes, which the span does not show; mapped only on confirmation."""
+    first_token_unconfirmed: str = ""
+    """Why those metrics are unresolved without confirmation."""
 
 
 def looks_like_otlp_traces(text: str) -> bool:
@@ -205,6 +249,45 @@ def _left_out(reasons: Counter[str], total: int) -> str:
     return f"left out {sum(reasons.values())} of {total} request spans: {detail}"
 
 
+def _counted(reasons: Counter[str]) -> str:
+    return "; ".join(f"{reason} ({count})" for reason, count in sorted(reasons.items()))
+
+
+def _loose_attributes(raw: Any) -> dict[str, Any]:
+    try:
+        return _attributes(raw, "span")
+    except BenchmarkImportError:
+        return {}
+
+
+def _model(layout: EngineLayout, spans: list[dict[str, Any]], model: str | None) -> str:
+    named = sorted(
+        {
+            attributes[layout.model_key]
+            for attributes in spans
+            if layout.model_key is not None
+            and isinstance(attributes.get(layout.model_key), str)
+            and attributes[layout.model_key].strip()
+        }
+    )
+    if len(named) > 1:
+        raise BenchmarkImportError(
+            f"the {layout.engine} request spans name more than one model in "
+            f"{layout.model_key} ({', '.join(named)}); import one model's "
+            "trace at a time"
+        )
+    if model is not None and model.strip():
+        if named and named[0] != model:
+            raise BenchmarkImportError(
+                f"the {layout.engine} request spans name model {named[0]!r} in "
+                f"{layout.model_key}, but --model is {model!r}"
+            )
+        return model
+    if named:
+        return named[0]
+    raise BenchmarkImportError(f"{layout.model_unresolved}; pass --model")
+
+
 def import_engine_otlp(
     text: str,
     *,
@@ -213,17 +296,33 @@ def import_engine_otlp(
     filename: str,
     model: str | None,
     importer_version: str | None,
+    first_token_timed: bool = False,
 ) -> ImportedBenchmark:
-    """Map the engine request spans in OTLP/JSON ``text`` with ``layout``."""
-    requests: list[dict[str, Any]] = []
+    """Map the engine request spans in OTLP/JSON ``text`` with ``layout``.
+
+    ``first_token_timed`` confirms that the run timed the first token as the
+    layout's ``first_token_metrics`` need.
+    """
+    if first_token_timed and not layout.first_token_metrics:
+        raise BenchmarkImportError(
+            f"{layout.engine} spans time the first token one way only; "
+            "there is nothing to confirm"
+        )
+    spans: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     ignored = 0
-    other_scopes: Counter[str] = Counter()
+    near: Counter[str] = Counter()
     for where, scope, span in _spans(_documents(text)):
-        if span.get("name") != layout.span_name or scope != layout.scope_name:
+        name = span.get("name")
+        loose = _loose_attributes(span.get("attributes"))
+        if scope != layout.scope_name or not layout.is_request(name, loose):
             ignored += 1
-            if span.get("name") == layout.span_name:
-                other_scopes[repr(scope)] += 1
+            if layout.is_request(name, loose):
+                near[f"{layout.request_span} with scope {scope!r}"] += 1
+            elif scope == layout.scope_name:
+                label = layout.other_spans(name, loose)
+                if label is not None:
+                    near[label] += 1
             continue
         trace_id, span_id = span.get("traceId"), span.get("spanId")
         if (
@@ -238,26 +337,48 @@ def import_engine_otlp(
                     "than once; import each trace file once"
                 )
             seen.add((trace_id, span_id))
-        requests.append(_attributes(span.get("attributes"), where))
-    if not requests:
-        found = (
-            f"; found {layout.span_name!r} spans with scope "
-            + ", ".join(sorted(other_scopes))
-            if other_scopes
-            else ""
-        )
+        spans.append(_attributes(span.get("attributes"), where))
+    if not spans:
+        found = f"; found {_counted(near)}" if near else ""
         raise BenchmarkImportError(
-            f"holds no {layout.engine} request spans ({layout.span_name!r} with "
+            f"holds no {layout.engine} request spans ({layout.request_span} with "
             f"instrumentation scope {layout.scope_name!r}){found}"
         )
-    if model is None or not model.strip():
-        raise BenchmarkImportError(f"{layout.model_unresolved}; pass --model")
+
+    outcomes: dict[str, list[dict[str, Any]]] = {
+        COMPLETED: [],
+        FAILED: [],
+        SKIPPED: [],
+        UNKNOWN: [],
+    }
+    why: dict[str, Counter[str]] = {SKIPPED: Counter(), UNKNOWN: Counter()}
+    for attributes in spans:
+        kind, reason = layout.outcome(attributes)
+        outcomes[kind].append(attributes)
+        if kind in why:
+            why[kind][reason or "no reason given"] += 1
+    model = _model(layout, spans, model)
+    requests = outcomes[COMPLETED]
+    if not requests:
+        raise BenchmarkImportError(
+            f"none of the {len(spans)} {layout.engine} request spans finished "
+            "normally: "
+            + "; ".join(
+                f"{len(outcomes[kind])} {kind}" for kind in outcomes if outcomes[kind]
+            )
+        )
 
     total = len(requests)
     values: dict[str, list[float]] = {name: [] for name in layout.source_keys}
     reasons: dict[str, Counter[str]] = {name: Counter() for name in layout.source_keys}
     for attributes in requests:
         for name, timing in layout.timings(attributes).items():
+            if (
+                not isinstance(timing, str)
+                and name in layout.first_token_metrics
+                and not first_token_timed
+            ):
+                timing = layout.first_token_unconfirmed
             if isinstance(timing, str):
                 reasons[name][timing] += 1
             else:
@@ -291,34 +412,47 @@ def import_engine_otlp(
             "timing: " + "; ".join(f"{k}: {v}" for k, v in unresolved.items())
         )
 
-    ids = Counter(
-        attributes[layout.request_id]
-        for attributes in requests
-        if layout.request_id is not None
-        and isinstance(attributes.get(layout.request_id), str)
+    sequences, sequences_key, sequences_why = (
+        layout.sequences(requests + outcomes[FAILED])
+        if layout.sequences is not None
+        else (0, "", "")
     )
-    shared = sum(count for count in ids.values() if count > 1)
+    unit = "sequences" if sequences else "requests"
     totals = {
-        "completed_requests": ImportedTotal(
-            total,
-            "sequences" if shared else "requests",
-            f"{layout.span_name} spans",
-            DERIVED,
-        )
+        "completed_requests": ImportedTotal(total, unit, layout.completed_key, DERIVED)
     }
-    unresolved["failed_requests"] = layout.failed_unresolved
+    failed_why = [
+        f"{len(outcomes[kind])} of {len(spans)} request spans {what}: "
+        f"{_counted(why[kind])}"
+        for kind, what in (
+            (UNKNOWN, "do not say how the request ended"),
+            (SKIPPED, "are not mapped, so the run is not fully covered"),
+        )
+        if outcomes[kind]
+    ]
+    if layout.failed_key is None:
+        failed_why.insert(
+            0,
+            layout.failed_unresolved
+            or f"the {layout.engine} request span does not say how it ended",
+        )
+    if failed_why:
+        unresolved["failed_requests"] = "; ".join(failed_why)
+    else:
+        totals["failed_requests"] = ImportedTotal(
+            len(outcomes[FAILED]), unit, layout.failed_key, DERIVED
+        )
     for name, key in (
         ("total_input_tokens", layout.input_tokens),
         ("total_output_tokens", layout.output_tokens),
     ):
         counts = [_token_count(attributes, key) for attributes in requests]
         bad = Counter(count for count in counts if isinstance(count, str))
-        if shared and name == "total_input_tokens":
+        if sequences and name == "total_input_tokens":
             unresolved[name] = (
-                f"{shared} of {total} request spans share a {layout.request_id} "
-                "with another span (n > 1 sampling, or a reused request id), so "
-                "summing would count their prompt more than once; no total is "
-                "written"
+                f"{sequences} of {len(requests) + len(outcomes[FAILED])} request "
+                f"spans {sequences_why}, so summing would count their prompt "
+                "more than once; no total is written"
             )
         elif bad:
             unresolved[name] = _left_out(bad, total) + "; no total is written"
@@ -327,10 +461,35 @@ def import_engine_otlp(
                 sum(c for c in counts if isinstance(c, int)), "tokens", key, DERIVED
             )
 
-    mapped = {*layout.source_keys.values(), layout.input_tokens, layout.output_tokens}
-    if layout.request_id is not None:
-        mapped.add(layout.request_id)
-    unmapped = sorted({key for attributes in requests for key in attributes} - mapped)
+    mapped = {
+        *layout.source_keys.values(),
+        *layout.read_keys,
+        layout.input_tokens,
+        layout.output_tokens,
+    }
+    for key in (layout.failed_key, layout.model_key):
+        if key is not None:
+            mapped.add(key)
+    unmapped = sorted({key for attributes in spans for key in attributes} - mapped)
+    run = {
+        "engine": layout.engine,
+        "span_layout": layout.pin,
+        "ignored_spans": str(ignored),
+    }
+    if near:
+        run["ignored_near_request_spans"] = _counted(near)
+    if sequences:
+        run[sequences_key] = str(sequences)
+    if outcomes[SKIPPED]:
+        run["skipped_request_spans"] = (
+            f"{len(outcomes[SKIPPED])}: {_counted(why[SKIPPED])}"
+        )
+    if outcomes[UNKNOWN]:
+        run["request_spans_without_outcome"] = str(len(outcomes[UNKNOWN]))
+    if outcomes[FAILED]:
+        run["failed_request_spans"] = str(len(outcomes[FAILED]))
+    if first_token_timed:
+        run["first_token_timed"] = "confirmed with --first-token-timed"
     return ImportedBenchmark(
         source=ImportedSource(tool=layout.tool, sha256=sha256, filename=filename),
         model_id=model,
@@ -338,12 +497,7 @@ def import_engine_otlp(
         load={},
         totals=totals,
         metrics=metrics,
-        run={
-            "engine": layout.engine,
-            "span_layout": layout.pin,
-            "ignored_spans": str(ignored),
-            **({"spans_sharing_a_request_id": str(shared)} if shared else {}),
-        },
+        run=run,
         unmapped_keys=tuple(unmapped),
         importer_version=importer_version,
         unresolved=unresolved,
@@ -357,6 +511,7 @@ _VLLM_PREFILL = "gen_ai.latency.time_in_model_prefill"
 _VLLM_DECODE = "gen_ai.latency.time_in_model_decode"
 _VLLM_INFERENCE = "gen_ai.latency.time_in_model_inference"
 _VLLM_COMPLETION = "gen_ai.usage.completion_tokens"
+_VLLM_REQUEST_ID = "gen_ai.request.id"
 
 
 def _vllm_timings(attributes: Mapping[str, Any]) -> dict[str, Timing]:
@@ -406,12 +561,30 @@ def _vllm_timings(attributes: Mapping[str, Any]) -> dict[str, Timing]:
     }
 
 
+def _vllm_sequences(spans: list[Mapping[str, Any]]) -> tuple[int, str, str]:
+    ids = Counter(
+        attributes[_VLLM_REQUEST_ID]
+        for attributes in spans
+        if isinstance(attributes.get(_VLLM_REQUEST_ID), str)
+    )
+    shared = sum(count for count in ids.values() if count > 1)
+    return (
+        shared,
+        "spans_sharing_a_request_id",
+        f"share a {_VLLM_REQUEST_ID} with another span (n > 1 sampling, or a "
+        "reused request id)",
+    )
+
+
 VLLM_LAYOUT = EngineLayout(
     tool=VLLM_OTLP_TOOL,
     engine="vLLM",
     pin="vllm-project/vllm@1ae1b64807ff6be2a0d3f942dbad0a59a663a02a (v0.34.0)",
-    span_name="llm_request",
     scope_name="vllm.tracing.otel",
+    request_span="'llm_request' spans",
+    completed_key="llm_request spans",
+    is_request=lambda name, attributes: name == "llm_request",
+    read_keys=(_VLLM_REQUEST_ID,),
     timings=_vllm_timings,
     source_keys={
         "ttft_ms": _VLLM_TTFT,
@@ -456,12 +629,195 @@ VLLM_LAYOUT = EngineLayout(
     },
     input_tokens="gen_ai.usage.prompt_tokens",
     output_tokens=_VLLM_COMPLETION,
+    outcome=lambda attributes: (COMPLETED, None),
+    sequences=_vllm_sequences,
     failed_unresolved=(
         "vLLM's llm_request span does not record the finish reason, so "
         "requests the engine core aborted or failed are not told apart"
     ),
     model_unresolved="vLLM's llm_request span does not name the model",
-    request_id="gen_ai.request.id",
 )
 
-ENGINE_LAYOUTS: dict[str, EngineLayout] = {VLLM_OTLP_TOOL: VLLM_LAYOUT}
+_SGLANG_TTFT = "gen_ai.latency.time_to_first_token"
+_SGLANG_E2E = "gen_ai.latency.e2e"
+_SGLANG_PREFILL = "gen_ai.latency.time_in_model_prefill"
+_SGLANG_DECODE = "gen_ai.latency.time_in_model_decode"
+_SGLANG_INFERENCE = "gen_ai.latency.time_in_model_inference"
+_SGLANG_COMPLETION = "gen_ai.usage.completion_tokens"
+_SGLANG_FINISH = "gen_ai.response.finish_reasons"
+_SGLANG_N = "gen_ai.request.n"
+_SGLANG_MODULE = "sglang::request"
+_SGLANG_ROLES = ("prefill", "decode", "unknown")
+
+
+def _sglang_module(attributes: Mapping[str, Any]) -> bool:
+    return attributes.get("module") == _SGLANG_MODULE and isinstance(
+        attributes.get("rid"), str
+    )
+
+
+def _sglang_is_request(name: Any, attributes: Mapping[str, Any]) -> bool:
+    # trace.py names the root span f"{role} Req {rid[:8]}" with role "" when
+    # the server is not disaggregated, so the unified name starts " Req ".
+    return (
+        isinstance(name, str)
+        and name.startswith(" Req ")
+        and _sglang_module(attributes)
+    )
+
+
+def _sglang_other_spans(name: Any, attributes: Mapping[str, Any]) -> str | None:
+    if not isinstance(name, str) or not _sglang_module(attributes):
+        return None
+    role = name.partition(" Req ")[0]
+    if role in _SGLANG_ROLES:
+        return (
+            f"'{role} Req' root spans of a disaggregated server, which are not "
+            "mapped"
+        )
+    return None
+
+
+def _sglang_parallel(attributes: Mapping[str, Any]) -> bool:
+    n = attributes.get(_SGLANG_N)
+    return isinstance(n, int) and not isinstance(n, bool) and n > 1
+
+
+def _sglang_outcome(attributes: Mapping[str, Any]) -> tuple[str, str | None]:
+    # tokenizer_manager.py writes the finish reason, model and token counts
+    # only when a request finishes through a scheduler output. A request it
+    # closes any other way (an abort echo before that output, or a crash
+    # dump) gets the latency attributes only.
+    if _SGLANG_FINISH not in attributes:
+        return UNKNOWN, f"{_SGLANG_FINISH} is missing"
+    raw = attributes[_SGLANG_FINISH]
+    try:
+        reasons = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        reasons = None
+    if (
+        not isinstance(reasons, list)
+        or not reasons
+        or not all(isinstance(reason, str) for reason in reasons)
+    ):
+        return UNKNOWN, f"{_SGLANG_FINISH} is not a JSON list of strings"
+    if _sglang_parallel(attributes):
+        # For n > 1, SGLang first sends each prompt once with max_new_tokens 0
+        # to cache its prefix, and traces that warmup like a request with the
+        # same gen_ai.request.n. Nothing on the span tells it apart from a
+        # sample, so no span of an n > 1 request is mapped.
+        return SKIPPED, (
+            f"{_SGLANG_N} > 1, whose prefix-cache warmup span is not told "
+            "apart from its samples"
+        )
+    if "abort" in reasons:
+        return FAILED, None
+    return COMPLETED, None
+
+
+def _sglang_timings(attributes: Mapping[str, Any]) -> dict[str, Timing]:
+    # req_time_stats.py sets first_token_time on the request's first output,
+    # whether or not it carries a token, so with no output token the TTFT,
+    # prefill and decode times do not end or start at a token.
+    tokens = _token_count(attributes, _SGLANG_COMPLETION)
+    if tokens == 0:
+        tokens = f"{_SGLANG_COMPLETION} is 0"
+    no_token = (
+        f"has no output token to time ({tokens}; SGLang then times the "
+        "request's first output)"
+        if isinstance(tokens, str)
+        else None
+    )
+
+    def timed(key: str) -> Timing:
+        return f"{key} {no_token}" if no_token else seconds_as_ms(attributes, key)
+
+    return {
+        "ttft_ms": timed(_SGLANG_TTFT),
+        "e2e_ms": seconds_as_ms(attributes, _SGLANG_E2E),
+        "prefill_time_ms": timed(_SGLANG_PREFILL),
+        "decode_time_ms": timed(_SGLANG_DECODE),
+        "inference_time_ms": seconds_as_ms(attributes, _SGLANG_INFERENCE),
+    }
+
+
+SGLANG_LAYOUT = EngineLayout(
+    tool=SGLANG_OTLP_TOOL,
+    engine="SGLang",
+    pin="sgl-project/sglang@b6d4389a77970e31817536c3e182256fae6a6f73 (v0.5.23)",
+    scope_name="sglang server",
+    request_span="' Req <rid>' root spans with module 'sglang::request'",
+    completed_key=(
+        "' Req <rid>' root spans whose gen_ai.response.finish_reasons is not " "abort"
+    ),
+    is_request=_sglang_is_request,
+    read_keys=("rid", "module", _SGLANG_N, _SGLANG_FINISH),
+    timings=_sglang_timings,
+    source_keys={
+        "ttft_ms": _SGLANG_TTFT,
+        "e2e_ms": _SGLANG_E2E,
+        "prefill_time_ms": _SGLANG_PREFILL,
+        "decode_time_ms": _SGLANG_DECODE,
+        "inference_time_ms": _SGLANG_INFERENCE,
+    },
+    common_notes=(
+        "Per-request durations SGLang wrote to the root span of each request, "
+        "in seconds, converted to ms. SGLang timed them, so the per-request "
+        "values are measured_native.",
+        "Only requests that finished without an abort are summarised; "
+        "run.failed_request_spans counts the aborted ones.",
+        "LLMTraceFX computed these statistics; percentiles are nearest rank.",
+    ),
+    notes={
+        "ttft_ms": (
+            "From the request's arrival at the SGLang tokenizer manager to its "
+            "first output: the tokenizer manager's receipt of the first output "
+            "for a streaming request, and the scheduler's prefill finish time "
+            "for a non-streaming one when SGLang ran with --enable-metrics.",
+            "Mapped because the importer's user confirmed that timing with "
+            "--first-token-timed.",
+        ),
+        "e2e_ms": (
+            "From the request's arrival at the SGLang tokenizer manager to its "
+            "last output there.",
+        ),
+        "prefill_time_ms": (
+            "From the tokenizer manager's dispatch of the request to its first "
+            "output. This includes the wait in the scheduler queue; SGLang "
+            "writes no separate queue time. Mapped on --first-token-timed.",
+        ),
+        "decode_time_ms": (
+            "From the first output to the last; 0 for a streaming request "
+            "that finished in its first output. Mapped on --first-token-timed.",
+        ),
+        "inference_time_ms": (
+            "From the tokenizer manager's dispatch of the request to its last "
+            "output, including the scheduler queue wait.",
+        ),
+    },
+    input_tokens="gen_ai.usage.prompt_tokens",
+    output_tokens=_SGLANG_COMPLETION,
+    outcome=_sglang_outcome,
+    failed_unresolved=(
+        "a request the SGLang tokenizer manager rejects before dispatch (an "
+        "over-long prompt, a bad LoRA or a tokenizer error) ends no root span, "
+        "so failures are not all in the trace"
+    ),
+    first_token_metrics=("ttft_ms", "prefill_time_ms", "decode_time_ms"),
+    first_token_unconfirmed=(
+        "not confirmed with --first-token-timed; without --enable-metrics "
+        "SGLang times a non-streaming request's first token at its first "
+        "output batch, which can be up to SGLANG_FORCE_STREAM_INTERVAL (50) "
+        "tokens late or the whole request"
+    ),
+    model_key="gen_ai.response.model",
+    model_unresolved=(
+        "none of the SGLang request spans names the model in " "gen_ai.response.model"
+    ),
+    other_spans=_sglang_other_spans,
+)
+
+ENGINE_LAYOUTS: dict[str, EngineLayout] = {
+    VLLM_OTLP_TOOL: VLLM_LAYOUT,
+    SGLANG_OTLP_TOOL: SGLANG_LAYOUT,
+}

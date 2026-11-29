@@ -20,6 +20,7 @@ from llmtracefx.optimizer.importers import (
     GUIDELLM_TOOL,
     LLAMA_BENCH_TOOL,
     SGLANG_BENCH_TOOL,
+    SGLANG_OTLP_TOOL,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
     VLLM_OTLP_TOOL,
@@ -395,9 +396,14 @@ def test_imported_server_ttft_needs_every_completed_request(tmp_path):
     assert any("no server_ttft_ms" in reason for reason in missing.excluded)
 
 
-def engine_imported(prefix, edit=None):
-    source = FIXTURES.parent / "importers" / "vllm_otlp.jsonl"
-    template = import_engine_otlp_file(source, VLLM_OTLP_TOOL, model="m").to_dict()
+def engine_imported(prefix, edit=None, tool=VLLM_OTLP_TOOL):
+    if tool == VLLM_OTLP_TOOL:
+        source = FIXTURES.parent / "importers" / "vllm_otlp.jsonl"
+        imported = import_engine_otlp_file(source, tool, model="m")
+    else:
+        source = FIXTURES.parent / "importers" / "sglang_otlp.jsonl"
+        imported = import_engine_otlp_file(source, tool)
+    template = imported.to_dict()
     items = []
     for index in range(3):
         data = json.loads(json.dumps(template))
@@ -439,6 +445,16 @@ def test_imported_engine_trace_needs_a_failed_count_and_full_coverage():
         metric="ttft_ms.p99",
     )
     assert any("engine trace has ttft_ms for 3 of 4" in r for r in partial.excluded)
+
+
+def test_imported_sglang_trace_is_refused_without_a_failed_count():
+    refused = evaluate_gate(
+        engine_imported("b", tool=SGLANG_OTLP_TOOL),
+        engine_imported("c", tool=SGLANG_OTLP_TOOL),
+        metric="e2e_ms.p99",
+    )
+    assert refused.verdict is GateVerdict.INCONCLUSIVE
+    assert any("rejects before dispatch" in r for r in refused.excluded)
 
 
 def test_imported_refuses_mixing_with_records():

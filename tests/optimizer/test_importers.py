@@ -18,6 +18,7 @@ from llmtracefx.optimizer.importers import (
     MEASURED_NATIVE,
     SERVER_REPORTED,
     SGLANG_BENCH_TOOL,
+    SGLANG_OTLP_TOOL,
     TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
     VLLM_OTLP_TOOL,
@@ -1869,6 +1870,205 @@ def test_cli_import_vllm_otlp(tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(argv)
     assert exc.value.code == 2
+
+
+SGLANG_OTLP = FIXTURES / "sglang_otlp.jsonl"
+
+
+def sglang_attributes(**overrides):
+    attributes = {
+        f"gen_ai.latency.{key}": {"doubleValue": value}
+        for key, value in (
+            ("time_to_first_token", 0.1),
+            ("e2e", 1.0),
+            ("time_in_model_prefill", 0.08),
+            ("time_in_model_decode", 0.9),
+            ("time_in_model_inference", 0.98),
+        )
+    }
+    attributes.update(
+        {
+            "rid": {"stringValue": "r1"},
+            "module": {"stringValue": "sglang::request"},
+            "gen_ai.usage.prompt_tokens": {"intValue": "10"},
+            "gen_ai.usage.completion_tokens": {"intValue": "5"},
+            "gen_ai.response.model": {"stringValue": "m"},
+            "gen_ai.response.finish_reasons": {"stringValue": '["stop"]'},
+        }
+    )
+    attributes.update(overrides)
+    return {key: value for key, value in attributes.items() if value is not None}
+
+
+def sglang_trace(tmp_path, *spans):
+    path = tmp_path / "sglang.jsonl"
+    lines = []
+    for index, (attributes, name) in enumerate(spans):
+        lines.append(
+            json.dumps(
+                otlp_span(
+                    attributes, name=name, scope="sglang server", span_id=f"s{index}"
+                )
+            )
+        )
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def test_sglang_otlp_maps_root_spans_and_counts_aborts():
+    imported = import_engine_otlp_file(
+        SGLANG_OTLP, SGLANG_OTLP_TOOL, first_token_timed=True
+    )
+
+    assert imported.model_id == "qwen2.5-7b-instruct"
+    assert imported.totals["completed_requests"].value == 3
+    assert "failed_requests" not in imported.totals
+    assert "rejects before dispatch" in imported.unresolved["failed_requests"]
+    assert imported.totals["total_input_tokens"].value == 430
+    assert imported.totals["total_output_tokens"].value == 193
+    assert set(imported.unresolved) == {"failed_requests"}
+    assert imported.run["ignored_spans"] == "2"
+    assert imported.run["failed_request_spans"] == "1"
+    assert imported.run["first_token_timed"].startswith("confirmed")
+    assert "queue_time_ms" not in imported.metrics
+    ttft = imported.metrics["ttft_ms"]
+    assert ttft.sample_provenance == MEASURED_NATIVE
+    assert ttft.sample_count == 3
+    assert ttft.stats["max"].value == pytest.approx(300.0)
+    assert imported.metrics["decode_time_ms"].stats["min"].value == 0.0
+    assert "scheduler queue" in " ".join(imported.metrics["prefill_time_ms"].notes)
+    assert "SGLang" in imported.run["engine"]
+    assert imported.run["span_layout"].startswith("sgl-project/sglang@b6d4389")
+
+
+def test_sglang_otlp_first_token_metrics_need_confirmation():
+    imported = import_engine_otlp_file(SGLANG_OTLP, SGLANG_OTLP_TOOL)
+
+    assert set(imported.metrics) == {"e2e_ms", "inference_time_ms"}
+    for name in ("ttft_ms", "prefill_time_ms", "decode_time_ms"):
+        assert "left out 3 of 3" in imported.unresolved[name]
+        assert "--first-token-timed" in imported.unresolved[name]
+    assert "first_token_timed" not in imported.run
+    with pytest.raises(BenchmarkImportError, match="nothing to confirm"):
+        import_engine_otlp_file(
+            VLLM_OTLP, VLLM_OTLP_TOOL, model="m", first_token_timed=True
+        )
+
+
+def test_sglang_otlp_spans_without_finish_reason_leave_failures_unresolved(
+    tmp_path,
+):
+    path = sglang_trace(
+        tmp_path,
+        (sglang_attributes(), " Req r1"),
+        (
+            sglang_attributes(
+                **{
+                    "rid": {"stringValue": "r2"},
+                    "gen_ai.response.finish_reasons": None,
+                    "gen_ai.usage.completion_tokens": None,
+                }
+            ),
+            " Req r2",
+        ),
+    )
+    imported = import_engine_otlp_file(path, SGLANG_OTLP_TOOL)
+
+    assert imported.totals["completed_requests"].value == 1
+    assert "failed_requests" not in imported.totals
+    assert "1 of 2 request spans do not say how the request ended" in (
+        imported.unresolved["failed_requests"]
+    )
+    assert imported.run["request_spans_without_outcome"] == "1"
+
+
+def test_sglang_otlp_skips_parallel_sampling_spans(tmp_path):
+    n = {"gen_ai.request.n": {"intValue": "2"}}
+    path = sglang_trace(
+        tmp_path,
+        (sglang_attributes(), " Req r1"),
+        (sglang_attributes(**n), " Req r2"),
+        (sglang_attributes(**n), " Req r3"),
+    )
+    imported = import_engine_otlp_file(path, SGLANG_OTLP_TOOL)
+
+    assert imported.totals["completed_requests"].value == 1
+    assert "not mapped" in imported.unresolved["failed_requests"]
+    assert imported.run["skipped_request_spans"].startswith("2: ")
+    only_parallel = sglang_trace(tmp_path, (sglang_attributes(**n), " Req r2"))
+    with pytest.raises(BenchmarkImportError, match="1 skipped"):
+        import_engine_otlp_file(only_parallel, SGLANG_OTLP_TOOL)
+
+
+def test_sglang_otlp_without_output_token_keeps_only_end_to_end_times(tmp_path):
+    path = sglang_trace(
+        tmp_path,
+        (
+            sglang_attributes(**{"gen_ai.usage.completion_tokens": {"intValue": "0"}}),
+            " Req r1",
+        ),
+    )
+    imported = import_engine_otlp_file(path, SGLANG_OTLP_TOOL, first_token_timed=True)
+
+    assert set(imported.metrics) == {"e2e_ms", "inference_time_ms"}
+    for name in ("ttft_ms", "prefill_time_ms", "decode_time_ms"):
+        assert "completion_tokens is 0" in imported.unresolved[name]
+
+
+@pytest.mark.parametrize(
+    ("spans", "model", "match"),
+    [
+        ([" Req r1"], "other", "but --model is 'other'"),
+        ([" Req r1", " Req r2"], None, "more than one model"),
+        ([" Req r1"], "missing", "pass --model"),
+    ],
+)
+def test_sglang_otlp_model_checks(tmp_path, spans, model, match):
+    items = []
+    for index, name in enumerate(spans):
+        attributes = sglang_attributes(
+            **{"gen_ai.response.model": {"stringValue": f"m{index}"}}
+        )
+        if model == "missing":
+            attributes.pop("gen_ai.response.model")
+        items.append((attributes, name))
+    path = sglang_trace(tmp_path, *items)
+    with pytest.raises(BenchmarkImportError, match=match):
+        import_engine_otlp_file(
+            path, SGLANG_OTLP_TOOL, model=None if model == "missing" else model
+        )
+    if model == "missing":
+        filled = import_engine_otlp_file(path, SGLANG_OTLP_TOOL, model="mine")
+        assert filled.model_id == "mine"
+
+
+def test_sglang_otlp_refuses_disaggregated_and_foreign_spans(tmp_path):
+    path = sglang_trace(
+        tmp_path,
+        (sglang_attributes(), "prefill Req r1"),
+        (sglang_attributes(), "decode Req r1"),
+    )
+    with pytest.raises(BenchmarkImportError, match="disaggregated server"):
+        import_engine_otlp_file(path, SGLANG_OTLP_TOOL)
+    with pytest.raises(BenchmarkImportError, match="no SGLang request spans"):
+        import_engine_otlp_file(VLLM_OTLP, SGLANG_OTLP_TOOL)
+
+
+def test_cli_import_sglang_otlp(tmp_path, capsys):
+    out = tmp_path / "artifact.json"
+    argv = ["import", "sglang-otlp", str(SGLANG_OTLP), "--output", str(out)]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 0
+    imported = read_imported_benchmark(out)
+    assert imported.source.tool == SGLANG_OTLP_TOOL
+    assert imported.model_id == "qwen2.5-7b-instruct"
+    assert "ttft_ms" not in imported.metrics
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*argv, "--first-token-timed"])
+    assert exc.value.code == 0
+    assert "ttft_ms [ms]" in capsys.readouterr().out
 
 
 def test_unresolved_is_only_for_engine_traces_and_known_names():
