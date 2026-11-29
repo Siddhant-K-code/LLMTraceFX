@@ -20,6 +20,7 @@ from llmtracefx.optimizer.importers import (
     SGLANG_BENCH_TOOL,
     SGLANG_OTLP_TOOL,
     TRTLLM_BENCH_TOOL,
+    TRTLLM_OTLP_TOOL,
     VLLM_BENCH_TOOL,
     VLLM_OTLP_TOOL,
     BenchmarkImportError,
@@ -2069,6 +2070,187 @@ def test_cli_import_sglang_otlp(tmp_path, capsys):
         cli.main([*argv, "--first-token-timed"])
     assert exc.value.code == 0
     assert "ttft_ms [ms]" in capsys.readouterr().out
+
+
+TRTLLM_OTLP = FIXTURES / "trtllm_otlp.jsonl"
+
+
+def trtllm_attributes(**overrides):
+    attributes = {
+        "gen_ai.request.n": {"intValue": "1"},
+        "gen_ai.usage.prompt_tokens": {"intValue": "10"},
+        "gen_ai.usage.completion_tokens": {"intValue": "5"},
+        "gen_ai.latency.time_to_first_token": {"doubleValue": 0.1},
+        "gen_ai.latency.e2e": {"doubleValue": 1.0},
+        "gen_ai.latency.time_in_queue": {"doubleValue": 0.01},
+        "gen_ai.response.finish_reasons": {"stringValue": '["stop"]'},
+        "gen_ai.latency.kv_cache_transfer_time": {"doubleValue": 0.0},
+    }
+    attributes.update(overrides)
+    return {key: value for key, value in attributes.items() if value is not None}
+
+
+def trtllm_trace(tmp_path, *spans, name="llm_request"):
+    path = tmp_path / "trtllm.jsonl"
+    path.write_text(
+        "\n".join(
+            json.dumps(
+                otlp_span(
+                    {"gen_ai.request.id": {"intValue": str(i + 1)}, **attributes},
+                    name=name,
+                    scope="trt.llm",
+                    span_id=f"s{i}",
+                )
+            )
+            for i, attributes in enumerate(spans)
+        )
+        + "\n"
+    )
+    return path
+
+
+def test_trtllm_otlp_maps_request_spans_and_counts_cancelled():
+    imported = import_engine_otlp_file(TRTLLM_OTLP, TRTLLM_OTLP_TOOL, model="llama")
+
+    assert imported.model_id == "llama"
+    assert imported.totals["completed_requests"].value == 3
+    assert "failed_requests" not in imported.totals
+    assert "perf metrics" in imported.unresolved["failed_requests"]
+    assert set(imported.unresolved) == {"failed_requests"}
+    assert imported.run["failed_request_spans"] == "1"
+    assert imported.run["ignored_spans"] == "1"
+    assert imported.run["span_layout"].startswith("NVIDIA/TensorRT-LLM@e6ecd28")
+    assert imported.totals["total_input_tokens"].value == 484
+    assert imported.totals["total_output_tokens"].value == 161
+    assert set(imported.metrics) == {"ttft_ms", "e2e_ms", "queue_time_ms"}
+    ttft = imported.metrics["ttft_ms"]
+    assert ttft.sample_provenance == MEASURED_NATIVE
+    assert ttft.sample_count == 3
+    assert ttft.stats["max"].value == pytest.approx(200.0)
+    assert imported.metrics["queue_time_ms"].stats["min"].value == 0.0
+    assert "gen_ai.request.temperature" in imported.unmapped_keys
+    with pytest.raises(BenchmarkImportError, match="does not name the model"):
+        import_engine_otlp_file(TRTLLM_OTLP, TRTLLM_OTLP_TOOL)
+
+
+def test_trtllm_otlp_missing_values_stay_unresolved(tmp_path):
+    path = trtllm_trace(
+        tmp_path,
+        trtllm_attributes(),
+        trtllm_attributes(
+            **{
+                "gen_ai.latency.time_to_first_token": {"doubleValue": -1},
+                "gen_ai.latency.time_in_queue": {"doubleValue": -1},
+                "gen_ai.usage.prompt_tokens": None,
+            }
+        ),
+        trtllm_attributes(**{"gen_ai.latency.time_to_first_token": {"doubleValue": 0}}),
+    )
+    imported = import_engine_otlp_file(path, TRTLLM_OTLP_TOOL, model="m")
+
+    assert imported.metrics["ttft_ms"].sample_count == 1
+    assert "time_to_first_token is -1 (TensorRT-LLM had no value) (1)" in (
+        imported.unresolved["ttft_ms"]
+    )
+    assert "time_to_first_token is 0 (1)" in imported.unresolved["ttft_ms"]
+    assert imported.metrics["queue_time_ms"].sample_count == 2
+    assert "left out 1 of 3" in imported.unresolved["queue_time_ms"]
+    assert "prompt_tokens is missing" in imported.unresolved["total_input_tokens"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "kind", "reason"),
+    [
+        ({"gen_ai.request.n": {"intValue": "2"}}, "skipped", "n > 1"),
+        (
+            {"gen_ai.response.finish_reasons": {"stringValue": '["not_finished"]'}},
+            "skipped",
+            "context phase",
+        ),
+        (
+            {
+                "gen_ai.response.finish_reasons": {"stringValue": '["length"]'},
+                "gen_ai.request.max_tokens": {"intValue": "1"},
+            },
+            "skipped",
+            "as the context phase",
+        ),
+        (
+            {"gen_ai.latency.kv_cache_transfer_time": {"doubleValue": 0.004}},
+            "skipped",
+            "a disaggregated request",
+        ),
+        ({"gen_ai.response.finish_reasons": None}, "unknown", "is missing"),
+        (
+            {"gen_ai.response.finish_reasons": {"stringValue": '["abort"]'}},
+            "unknown",
+            "not one TensorRT-LLM writes",
+        ),
+        (
+            {"gen_ai.response.finish_reasons": {"stringValue": '["timeout"]'}},
+            "failed",
+            None,
+        ),
+    ],
+)
+def test_trtllm_otlp_outcomes(tmp_path, changes, kind, reason):
+    path = trtllm_trace(tmp_path, trtllm_attributes(), trtllm_attributes(**changes))
+    imported = import_engine_otlp_file(path, TRTLLM_OTLP_TOOL, model="m")
+
+    assert imported.totals["completed_requests"].value == 1
+    unresolved = imported.unresolved["failed_requests"]
+    if kind == "failed":
+        assert imported.run["failed_request_spans"] == "1"
+        assert "not mapped" not in unresolved
+    else:
+        assert reason in unresolved
+        key = {
+            "skipped": "skipped_request_spans",
+            "unknown": "request_spans_without_outcome",
+        }[kind]
+        assert key in imported.run
+
+
+def test_trtllm_otlp_skips_spans_that_share_a_request_id(tmp_path):
+    beam = {"gen_ai.request.id": {"intValue": "7"}}
+    path = trtllm_trace(
+        tmp_path,
+        trtllm_attributes(),
+        trtllm_attributes(**beam),
+        trtllm_attributes(**beam),
+    )
+    imported = import_engine_otlp_file(path, TRTLLM_OTLP_TOOL, model="m")
+
+    assert imported.totals["completed_requests"].value == 1
+    assert imported.totals["total_input_tokens"].value == 10
+    assert imported.metrics["ttft_ms"].sample_count == 1
+    assert imported.run["skipped_request_spans"].startswith("2: ")
+    assert "one span per beam" in imported.unresolved["failed_requests"]
+
+
+def test_trtllm_otlp_refuses_disaggregated_server_and_foreign_spans(tmp_path):
+    path = trtllm_trace(tmp_path, trtllm_attributes(), name="disaggregated_request")
+    with pytest.raises(BenchmarkImportError, match="disaggregated server"):
+        import_engine_otlp_file(path, TRTLLM_OTLP_TOOL, model="m")
+    with pytest.raises(BenchmarkImportError, match="no TensorRT-LLM request spans"):
+        import_engine_otlp_file(SGLANG_OTLP, TRTLLM_OTLP_TOOL, model="m")
+
+
+def test_cli_import_trtllm_otlp(tmp_path, capsys):
+    out = tmp_path / "artifact.json"
+    argv = ["import", "trtllm-otlp", str(TRTLLM_OTLP), "--output", str(out)]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*argv, "--model", "llama"])
+    assert exc.value.code == 0
+    imported = read_imported_benchmark(out)
+    assert imported.source.tool == TRTLLM_OTLP_TOOL
+    assert "queue_time_ms [ms]" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*argv, "--model", "llama", "--first-token-timed"])
+    assert exc.value.code == 2
 
 
 def test_unresolved_is_only_for_engine_traces_and_known_names():

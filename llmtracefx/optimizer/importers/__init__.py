@@ -46,6 +46,7 @@ from .artifact import (
     SGLANG_OTLP_TOOL,
     SUPPORTED_TOOLS,
     TRTLLM_BENCH_TOOL,
+    TRTLLM_OTLP_TOOL,
     VLLM_BENCH_TOOL,
     VLLM_OTLP_TOOL,
     BenchmarkImportError,
@@ -87,6 +88,7 @@ __all__ = [
     "TRTLLM_BENCH_TOOL",
     "VLLM_BENCH_TOOL",
     "SGLANG_OTLP_TOOL",
+    "TRTLLM_OTLP_TOOL",
     "VLLM_OTLP_TOOL",
     "BenchmarkImportError",
     "ImportedArtifactError",
@@ -122,6 +124,7 @@ _COMMANDS = {
     LLAMA_BENCH_TOOL: "llama-bench",
     VLLM_OTLP_TOOL: "vllm-otlp",
     SGLANG_OTLP_TOOL: "sglang-otlp",
+    TRTLLM_OTLP_TOOL: "trtllm-otlp",
 }
 _SELECTABLE = (GUIDELLM_TOOL, SGLANG_BENCH_TOOL, LLAMA_BENCH_TOOL)
 # Tools whose files are read as text: JSONL, or JSON written by llama-bench.

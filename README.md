@@ -582,6 +582,37 @@ The model comes from `gen_ai.response.model`; `--model` fills it in when no
 span names it and is refused if it differs. Spans from a
 prefill or decode server of a disaggregated deployment are not mapped.
 
+`trtllm-otlp` reads the same kind of file from `trtllm-serve` run with
+`--otlp_traces_endpoint` and `return_perf_metrics: true` (or
+`perf_metrics_output_dir`) in the engine configuration. Without perf metrics
+TensorRT-LLM writes no spans.
+
+```bash
+uv run llmtracefx-optimizer import trtllm-otlp traces.jsonl \
+  --model meta-llama/Llama-3.1-8B-Instruct --output runs/base-0.json
+```
+
+It maps the `llm_request` spans (instrumentation scope `trt.llm`) that
+TensorRT-LLM writes once per finished request, checked against
+[`result.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/executor/result.py#L940-L1041)
+at 1.4.0rc5. The `gen_ai.latency.*` seconds become `ttft_ms`, `e2e_ms` and
+`queue_time_ms`, labelled like `vllm-otlp`; the span has no prefill, decode or
+inference time. A value of -1 (TensorRT-LLM had none) or a TTFT or e2e of 0
+is left out and listed in `unresolved`; a queue time of 0 is kept, because
+TensorRT-LLM writes it for a request scheduled at once. Spans that finished
+with `cancelled` or `timeout` are counted in `run.failed_request_spans`, but a
+request that failed without perf metrics writes no span, so `failed_requests`
+stays unresolved and `gate` does not use these files. Spans without a finish
+reason, `n > 1` spans (they mix the candidates' values) and spans that show a
+disaggregated deployment (`not_finished`, `length` with `max_tokens` 1 as a
+context server ends, or a nonzero `gen_ai.latency.kv_cache_transfer_time`)
+are listed there too. Beam search writes one span per beam with the same
+`gen_ai.request.id`, so spans that share a request id are skipped as well.
+The span names neither the server role nor `best_of`, so import the trace of
+an aggregated server, and note that with sampling and `best_of` above `n` a
+span holds the candidate that finished the request. The span does not name
+the model, so `--model` is required.
+
 Imported artifacts work with `gate` only. Gate N baseline imports against N
 candidate imports from the same tool, model, endpoint and load, naming a metric
 and statistic:
