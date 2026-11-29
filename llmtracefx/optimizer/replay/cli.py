@@ -109,8 +109,9 @@ def _add_trace_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help=(
             "BurstGPT (both formats): drop rows with 0 request or 0 response "
-            "tokens. OTel GenAI: drop failed inference spans. Either way, "
-            "count them by reason instead of refusing the trace"
+            "tokens. OTel GenAI: drop failed inference spans. Azure Copilot "
+            "agent: drop calls that did not succeed or lack token counts. In "
+            "each case, count them by reason instead of refusing the trace"
         ),
     )
 
@@ -152,7 +153,8 @@ def _add_schedule_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Session traces only (aiperf-multi-turn, weka, otel-genai, "
-            "burstgpt-sessions): keep only the first N sessions after the window"
+            "burstgpt-sessions, azure-copilot-agent): keep only the first N "
+            "sessions after the window"
         ),
     )
     parser.add_argument(
@@ -463,6 +465,19 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         print(
             "  later requests: "
             + ", ".join(f"{count} {basis}" for basis, count in later.items())
+        )
+    cached = details.get("recorded_cached_prompt_tokens")
+    if cached:
+        print(
+            f"  recorded cached prompt tokens: {cached['tokens']} of "
+            f"{cached['prompt_tokens_of_calls_recording_it']} prompt tokens "
+            f"({cached['calls_recording_it']} calls recording it)"
+        )
+    early = details.get("sessions_starting_before_their_date")
+    if early:
+        print(
+            f"  sessions starting before their date: {early} "
+            "(--start-s windows by session start)"
         )
     unresolved = details.get("unresolved")
     if unresolved:

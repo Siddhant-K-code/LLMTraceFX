@@ -277,8 +277,8 @@ relabelled as measurements.
   evidence (`server-metrics diff` also prints it to stderr), and gets no new
   metrics.
 - **Trace replay (Mooncake, BurstGPT requests and sessions, AIPerf
-  `single_turn` and `multi_turn`, Weka agentic sessions, OpenTelemetry GenAI
-  spans):** check a published
+  `single_turn` and `multi_turn`, Weka agentic sessions, GitHub Copilot coding
+  agent sessions, OpenTelemetry GenAI spans):** check a published
   arrival trace, plan its schedule offline, and replay it against an
   OpenAI-compatible endpoint at the recorded arrival times. Synthetic prompts
   keep Mooncake's and Weka's prefix sharing. `export otlp` output replays
@@ -1316,7 +1316,7 @@ mapping and `sweep-ollama`.
 ### Trace replay
 
 `replay` sends a published arrival trace to an OpenAI-compatible endpoint at
-the times the trace records. Seven formats are read, each named with
+the times the trace records. Eight formats are read, each named with
 `--format` and never guessed from the file:
 
 - `mooncake`: Mooncake JSONL with `timestamp` (ms), `input_length`,
@@ -1367,6 +1367,22 @@ the times the trace records. Seven formats are read, each named with
   only when the current name is absent. Failed spans (status `ERROR` or an
   `error.type`) are refused unless `--exclude-failed` drops and counts them.
   Prompt and message attributes are never read.
+- `azure-copilot-agent`: the GitHub Copilot coding agent traces in
+  `Azure/AzurePublicDataset`
+  ([spec at 6ada330](https://github.com/Azure/AzurePublicDataset/blob/6ada3303f998fabc0ce5f7dca2c7cb568e4e77d0/GitHubCopilotCodingAgentDataset2026.md)),
+  one session per line with `session_id`, `date` and `turns`. Every LLM call
+  in a session's turns is one request, with `tokens.prompt` and
+  `tokens.completion` as its lengths, its `timestamp` as its start and
+  `timestamp` plus `duration_ms` as its end. The per-call `tokens.cached`
+  count is kept next to each request as `recorded_cached_prompt_tokens`
+  (`trace_declared`) and reported next to the provider's own cached count
+  after a run. Calls whose `result` is not `Success`, calls with no token
+  counts and calls with zero prompt or completion tokens are refused unless
+  `--exclude-failed` drops and counts them. Tool batches are counted, not
+  replayed. The files are gzipped; decompress first
+  (`gunzip -c ghcp_coding_agent_2026-06-06.jsonl.gz > day.jsonl`). Some
+  sessions in a day file start months before its `date`, and `--start-s`
+  windows by session start, so `validate` reports how many do.
 
 ```bash
 # No network: check the file, then write the schedule.
@@ -1383,7 +1399,7 @@ uv run llmtracefx-optimizer replay run trace.jsonl --format mooncake \
   --server-metrics-url http://127.0.0.1:8000/metrics
 ```
 
-Mooncake, BurstGPT, Weka and OTel give lengths, not text, so prompts are
+Mooncake, BurstGPT, Weka, OTel and the Copilot agent traces give lengths, not text, so prompts are
 synthetic. One
 word stands in for one token, so the planned prompt length is labelled
 `estimated` and the provider's `prompt_tokens` is recorded next to it. Every
@@ -1393,11 +1409,12 @@ comes from a salt that is random per run unless `--prompt-salt` is given, so
 a replay never hits cache entries left by an earlier one. Prompt text is never
 written to disk; only its sha256 is.
 
-In `weka`, `otel-genai` and `burstgpt-sessions` traces a session's first
+In `weka`, `otel-genai`, `burstgpt-sessions` and `azure-copilot-agent`
+traces a session's first
 request is sent at its recorded start. Each later request waits until the
 previous one completes, then for the idle gap the trace recorded between the
-previous request's end (`t` plus `api_time`, the span's end, or `Timestamp`
-plus `Elapsed time`) and its own start. When the trace has
+previous request's end (`t` plus `api_time`, the span's end, `Timestamp`
+plus `Elapsed time`, or `timestamp` plus `duration_ms`) and its own start. When the trace has
 no end for the previous request, or it overlapped this one, the request waits
 for the previous one and its own recorded start instead. AIPerf's Weka reader
 sends such a request at once; waiting for the recorded start keeps the trace's
@@ -1406,7 +1423,9 @@ formats resends earlier turns: each request is one prompt of its recorded input
 length. Weka prompts are built from hash blocks like Mooncake's, so requests
 in a conversation share their recorded prefix; leftover tokens past the last
 hashed block are text unique to that request. OTel spans carry no block ids,
-so their prompts share nothing, and neither do BurstGPT turns. Concurrent spans of one trace, such as
+so their prompts share nothing, and neither do BurstGPT or Copilot agent
+turns. The Copilot agent traces record cached tokens but not which text was
+cached, so prefix sharing is recorded as unresolved. Concurrent spans of one trace, such as
 parallel subagent calls, are sent one after another.
 
 `export otlp` writes one line per run, so exported runs replay as they are.

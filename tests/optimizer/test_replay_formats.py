@@ -723,3 +723,159 @@ def test_otel_genai_failed_spans_need_exclude_failed(tmp_path: Path) -> None:
     trace = parse_trace(path, "otel-genai", exclude_failed=True)
     assert len(trace.entries) == 1
     assert trace.excluded == {"error_spans": 2}
+
+
+AZURE = FIXTURES / "azure_copilot_agent_small.jsonl"
+
+
+def test_azure_copilot_agent_sessions_keep_timing_and_cached_tokens() -> None:
+    with pytest.raises(TraceFormatError, match="2 unsuccessful_calls, 1 calls_with"):
+        parse_trace(AZURE, "azure-copilot-agent")
+    trace = parse_trace(AZURE, "azure-copilot-agent", exclude_failed=True)
+    assert trace.timestamp_unit == "iso8601"
+    assert trace.rows_total == 11
+    assert trace.sessions == 2
+    assert trace.excluded == {
+        "unsuccessful_calls": 2,
+        "calls_without_token_counts": 1,
+        "calls_with_zero_prompt_or_completion_tokens": 1,
+    }
+    entries = trace.entries
+    assert [(e.line, e.session, e.turn, e.line_turn) for e in entries] == [
+        (1, 0, 0, 0),
+        (1, 0, 1, 1),
+        (1, 0, 2, 2),
+        (1, 0, 3, 4),
+        (1, 0, 4, 5),
+        # Line 2's second turn started first, so it leads the session.
+        (2, 1, 0, 3),
+        (2, 1, 1, 0),
+    ]
+    start = 1780740000.0  # 2026-06-06T10:00:00Z
+    assert {e.arrival_s for e in entries[:5]} == {start}
+    assert {e.arrival_s for e in entries[5:]} == {start + 0.25}
+    assert [e.input_tokens for e in entries] == [100, 120, 130, 40, 45, 50, 80]
+    assert [e.output_tokens for e in entries] == [30, 30, 10, 10, 15, 20, 10]
+    assert [e.cached_tokens for e in entries] == [0, 96, 100, None, 0, 40, 0]
+    # Call 2 overlaps call 1; call 4 has a negative duration, so call 5 has
+    # no recorded end to wait from.
+    assert [e.delay_s for e in entries] == [None, 0.5, None, 3.3, None, None, 1.75]
+    assert [e.not_before_s for e in entries] == [
+        None,
+        None,
+        start + 1.5,
+        None,
+        start + 6.25,
+        None,
+        None,
+    ]
+    assert [e.model for e in entries][3] == "tool-model"
+    details = trace.details
+    assert details["sessions_without_replayable_calls"] == 1
+    assert details["sessions_starting_before_their_date"] == 1
+    assert details["calls_by_initiator"] == {"": 1, "agent": 4, "user": 2}
+    assert details["unsuccessful_results"] == {"Failure": 1, "UserCancel": 1}
+    assert details["calls_out_of_file_order"] == 1
+    assert details["negative_duration_calls"] == 1
+    assert details["tool_batches"]["count"] == 1
+    assert details["recorded_cached_prompt_tokens"] == {
+        "calls_recording_it": 6,
+        "calls_without_it": 1,
+        "calls_with_cached_tokens": 3,
+        "tokens": 236,
+        "prompt_tokens_of_calls_recording_it": 525,
+    }
+    assert details["later_requests"] == {
+        "delay_after_recorded_end": 3,
+        "not_before_start_after_overlap": 1,
+        "not_before_start_no_recorded_end": 1,
+    }
+    assert set(details["unresolved"]) == {"prefix_sharing", "request_content"}
+    source = json.dumps(trace.source_dict())
+    assert source.count("6ada3303f998fabc0ce5f7dca2c7cb568e4e77d0") == 1
+    assert "secret" not in source
+
+
+def _azure_call(**fields: Any) -> dict[str, Any]:
+    call: dict[str, Any] = {
+        "message_id": "m",
+        "timestamp": "2026-06-06T10:00:00.000000000Z",
+        "duration_ms": 10.0,
+        "initiator_type": "user",
+        "model": "Model A",
+        "result": "Success",
+        "status_code": "OK",
+        "tokens": {
+            "total": 15,
+            "prompt": 10,
+            "completion": 5,
+            "cached": 4,
+            "cached_pct": 40.0,
+        },
+        "message_metadata": None,
+    }
+    call.update(fields)
+    return call
+
+
+def _azure_rows(*calls: dict[str, Any], **line: Any) -> str:
+    row = {
+        "session_id": "s",
+        "date": "2026-06-06",
+        "turns": [{"turn_id": "t", "llm_calls": list(calls), "tool_batches": []}],
+    }
+    row.update(line)
+    return json.dumps(row) + "\n"
+
+
+def _tokens(**fields: Any) -> dict[str, Any]:
+    tokens = {"total": 15, "prompt": 10, "completion": 5, "cached": 4}
+    return {**tokens, "cached_pct": 40.0, **fields}
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (_azure_rows(_azure_call(timestamp="2026-06-06 10:00:00")), "ISO 8601"),
+        (_azure_rows(_azure_call(timestamp="2026-02-30T10:00:00Z")), "valid time"),
+        (_azure_rows(_azure_call(), date="06/06/2026"), "date must be YYYY-MM-DD"),
+        (_azure_rows(_azure_call(), date="2026-13-01"), "date '2026-13-01T00"),
+        (_azure_rows(_azure_call(), user="x"), "unknown field 'user'"),
+        (_azure_rows(_azure_call(prompt_text="x")), "unknown field 'prompt_text'"),
+        (_azure_rows(_azure_call(), turns={}), "turns must be a list"),
+        (
+            json.dumps({"session_id": "s", "date": "2026-06-06"}) + "\n",
+            "missing turns",
+        ),
+        (_azure_rows(_azure_call(duration_ms="10")), "duration_ms must be"),
+        (_azure_rows(_azure_call(model=None)), "model must be a string"),
+        (_azure_rows(_azure_call(tokens=[])), "expected a JSON object"),
+        (_azure_rows(_azure_call(tokens=_tokens(total=16))), "is not tokens.prompt"),
+        (
+            _azure_rows(_azure_call(tokens=_tokens(cached=11))),
+            r"tokens.cached \(11\) exceeds",
+        ),
+        (_azure_rows(_azure_call(tokens=_tokens(cached=-1))), "tokens.cached must"),
+        (_azure_rows(_azure_call(tokens=_tokens(prompt=None))), "tokens.prompt must"),
+        (_azure_rows(_azure_call(tokens=_tokens(cached_pct=101))), "from 0 to 100"),
+        (_azure_rows(_azure_call(message_metadata="x")), "list or null"),
+        (
+            _azure_rows(_azure_call(result="Failure", tokens=None)),
+            "no successful calls with token counts",
+        ),
+    ],
+)
+def test_azure_copilot_agent_refusals(tmp_path: Path, text: str, message: str) -> None:
+    path = _write(tmp_path, text)
+    with pytest.raises(TraceFormatError, match=message):
+        parse_trace(path, "azure-copilot-agent", exclude_failed=True)
+
+
+def test_azure_copilot_agent_keeps_a_call_without_a_cached_count(
+    tmp_path: Path,
+) -> None:
+    tokens = _tokens(cached=None, cached_pct=None)
+    path = _write(tmp_path, _azure_rows(_azure_call(tokens=tokens)))
+    trace = parse_trace(path, "azure-copilot-agent")
+    assert [e.cached_tokens for e in trace.entries] == [None]
+    assert trace.details["recorded_cached_prompt_tokens"]["calls_without_it"] == 1

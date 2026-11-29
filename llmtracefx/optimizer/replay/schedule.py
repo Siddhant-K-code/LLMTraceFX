@@ -48,8 +48,10 @@ from .artifact import (
 from .formats import (
     AIPERF_MULTI_TURN,
     AIPERF_UPSTREAM,
+    AZURE_COPILOT_AGENT,
     BURSTGPT,
     BURSTGPT_SESSIONS,
+    CACHED_TOKEN_FORMATS,
     MOONCAKE,
     OTEL_GENAI,
     SESSION_FORMATS,
@@ -319,6 +321,8 @@ class ReplaySchedule:
                 "offset of the last session's first turn; later turns wait for "
                 "completions, so the run takes longer"
             )
+        if self.trace.format in CACHED_TOKEN_FORMATS:
+            summary["recorded_cached_prompt_tokens"] = recorded_cached(self.entries)
         if self.trace.format in _PREFIX_FORMATS:
             blocks = sum(r.hash_blocks or 0 for r in requests)
             reused = sum(r.reused_blocks or 0 for r in requests)
@@ -351,6 +355,9 @@ class ReplaySchedule:
             "summary": self.summary(),
             "requests": [request.to_dict() for request in self.requests],
         }
+        if self.trace.format in CACHED_TOKEN_FORMATS:
+            for request, entry in zip(document["requests"], self.entries, strict=True):
+                request["recorded_cached_prompt_tokens"] = entry.cached_tokens
         if self.threads_history:
             document["prompts"]["history"] = self._history_record()
         if self.multi_turn:
@@ -468,6 +475,21 @@ _PREFIX_FORMATS = {
 }
 
 
+def recorded_cached(entries: Sequence[TraceEntry]) -> dict[str, Any]:
+    """Cached prompt tokens the trace records for these requests."""
+    recorded = [e for e in entries if e.cached_tokens is not None]
+    return {
+        "provenance": TRACE_DECLARED,
+        "basis": (
+            "the recorded system's prompt cache; replayed prompts share no "
+            "prefix, so a server will not reproduce these hits"
+        ),
+        "requests_recording_it": len(recorded),
+        "total": sum(e.cached_tokens or 0 for e in recorded),
+        "prompt_tokens_of_those_requests": sum(e.input_tokens or 0 for e in recorded),
+    }
+
+
 def _session_policy(trace_format: str) -> dict[str, Any]:
     if trace_format == AIPERF_MULTI_TURN:
         return _SESSION_POLICY
@@ -501,6 +523,11 @@ def _structure(trace_format: str) -> str:
         )
     if trace_format == OTEL_GENAI:
         return "none: each prompt is seeded by its span; no prefix sharing is inferred"
+    if trace_format == AZURE_COPILOT_AGENT:
+        return (
+            "none: each prompt is seeded by its call; calls of a session share "
+            "no prefix, although the trace records cached prompt tokens"
+        )
     return "trace text sent as is"
 
 

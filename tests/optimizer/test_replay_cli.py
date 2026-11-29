@@ -160,6 +160,7 @@ def test_validate_and_plan_a_multi_turn_trace(
 WEKA = str(FIXTURES / "weka_small.jsonl")
 OTEL = str(FIXTURES / "otel_genai_small.jsonl")
 BURST_SESSIONS = str(FIXTURES / "burstgpt_sessions_small.csv")
+AZURE = str(FIXTURES / "azure_copilot_agent_small.jsonl")
 
 
 def test_validate_reports_session_trace_timing(
@@ -180,6 +181,17 @@ def test_validate_reports_session_trace_timing(
     out = capsys.readouterr().out
     assert "sessions: 3, turns per session median 2, max 3" in out
     assert "unresolved: cached_tokens, prefix_sharing" in out
+    argv = ["replay", "validate", AZURE, "--format", "azure-copilot-agent"]
+    assert _run(argv) == 1
+    assert "Pass --exclude-failed" in capsys.readouterr().err
+    assert _run([*argv, "--exclude-failed"]) == 0
+    out = capsys.readouterr().out
+    assert "11 read, 7 replayable" in out
+    assert "excluded: 2 unsuccessful_calls" in out
+    assert "recorded cached prompt tokens: 236 of 525 prompt tokens" in out
+    assert "sessions starting before their date: 1" in out
+    assert "unresolved: prefix_sharing, request_content" in out
+    assert "secret" not in out
 
 
 def test_plan_writes_session_trace_schedules(tmp_path: Path) -> None:
