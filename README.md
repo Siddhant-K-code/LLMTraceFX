@@ -1422,6 +1422,23 @@ the times the trace records. Eight formats are read, each named with
   and reads a partial day. Some
   sessions in a day file start months before its `date`, and `--start-s`
   windows by session start, so `validate` reports how many do.
+- `bailian`: the Qwen Bailian usage traces in
+  `alibaba-edu/qwen-bailian-usagetraces-anon`
+  ([spec at 5f7439c](https://github.com/alibaba-edu/qwen-bailian-usagetraces-anon/blob/5f7439c51ec248a0c585f7d90a41a6f57773b912/README.md#data-specification-of-the-traces)),
+  one request per line with `chat_id`, `parent_chat_id`, `timestamp` (s),
+  `input_length`, `output_length`, `type`, `turn` and `hash_ids` (one id per
+  16-token block). A request whose `parent_chat_id` is -1 starts a session;
+  each other request follows the request it names, which must come earlier in
+  the file, sit one `turn` before it and have no other follow-up.
+  `input_length` already includes the earlier turns, so each request is one
+  prompt of that length. Bailian hashes each block's content alone, so the
+  same id can appear at different positions; only leading ids whose whole
+  prefix was seen earlier count as reusable. The trace records no request end
+  and no cached tokens, so a later turn waits for the previous one and its
+  own recorded start, and both are recorded as unresolved. `type` is counted,
+  not filtered. `--block-size` other than 16 is refused. The files are Git
+  LFS objects, so download them from `media.githubusercontent.com`, not
+  `raw.githubusercontent.com`.
 
 ```bash
 # No network: check the file, then write the schedule.
@@ -1438,8 +1455,8 @@ uv run llmtracefx-optimizer replay run trace.jsonl --format mooncake \
   --server-metrics-url http://127.0.0.1:8000/metrics
 ```
 
-Mooncake, BurstGPT, Weka, OTel and the Copilot agent traces give lengths, not text, so prompts are
-synthetic. One
+Mooncake, BurstGPT, Weka, OTel, the Copilot agent and Bailian traces give
+lengths, not text, so prompts are synthetic. One
 word stands in for one token, so the planned prompt length is labelled
 `estimated` and the provider's `prompt_tokens` is recorded next to it. Every
 Mooncake hash block becomes the same text wherever it appears, so requests
@@ -1448,8 +1465,8 @@ comes from a salt that is random per run unless `--prompt-salt` is given, so
 a replay never hits cache entries left by an earlier one. Prompt text is never
 written to disk; only its sha256 is.
 
-In `weka`, `otel-genai`, `burstgpt-sessions` and `azure-copilot-agent`
-traces a session's first
+In `weka`, `otel-genai`, `burstgpt-sessions`, `azure-copilot-agent` and
+`bailian` traces a session's first
 request is sent at its recorded start. Each later request waits until the
 previous one completes, then for the idle gap the trace recorded between the
 previous request's end (`t` plus `api_time`, the span's end, `Timestamp`
@@ -1461,7 +1478,9 @@ spacing. `validate` counts how many requests used each rule. None of these
 formats resends earlier turns: each request is one prompt of its recorded input
 length. Weka prompts are built from hash blocks like Mooncake's, so requests
 in a conversation share their recorded prefix; leftover tokens past the last
-hashed block are text unique to that request. OTel spans carry no block ids,
+hashed block are text unique to that request. Bailian prompts are built
+the same way from its 16-token blocks, with ids shared across the whole file,
+so a later turn starts with its earlier turns' text. OTel spans carry no block ids,
 so their prompts share nothing, and neither do BurstGPT or Copilot agent
 turns. The Copilot agent traces record cached tokens but not which text was
 cached, so prefix sharing is recorded as unresolved. Concurrent spans of one trace, such as

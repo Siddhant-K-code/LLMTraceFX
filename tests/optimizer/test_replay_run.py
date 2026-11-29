@@ -472,6 +472,30 @@ def test_azure_copilot_agent_run_reports_recorded_and_measured_cache(
         assert "secret" not in (out / name).read_text()
 
 
+BAILIAN = str(FIXTURES / "bailian_small.jsonl")
+
+
+def test_bailian_run_waits_for_the_parent_request(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    with fake_openai_server() as server:
+        argv = _argv(server.endpoint, out)
+        argv[2:5] = [BAILIAN, "--format", "bailian"]
+        assert _run(argv) == 0
+        bodies = list(server.bodies)
+
+    assert sorted(body["max_tokens"] for body in bodies) == [5, 6, 8, 10, 12]
+    lines = _lines(out / REQUESTS_FILE)
+    first = sorted(
+        (line for line in lines if line["session"] == 0), key=lambda r: r["turn"]
+    )
+    assert first[1]["dispatched_offset_s"] >= first[0]["completed_offset_s"]
+    assert first[2]["dispatched_offset_s"] >= first[1]["completed_offset_s"]
+    result = read_result(out / RESULT_FILE)
+    assert result["counts"]["prompt_sha256_mismatches"] == 0
+    assert result["sessions"]["sessions"] == 3
+    assert "recorded_cached_prompt_tokens" not in result["tokens"]
+
+
 def test_other_formats_record_no_trace_cached_tokens(tmp_path: Path) -> None:
     out = tmp_path / "out"
     with fake_openai_server() as server:

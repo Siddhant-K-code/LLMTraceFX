@@ -1,0 +1,5 @@
+{"chat_id": 0, "parent_chat_id": -1, "timestamp": 0.0, "input_length": 40, "output_length": 10, "type": "text", "turn": 1, "hash_ids": [0, 1, 2]}
+{"chat_id": 1, "parent_chat_id": -1, "timestamp": 0.5, "input_length": 20, "output_length": 5, "type": "image", "turn": 1, "hash_ids": [3, 4]}
+{"chat_id": 2, "parent_chat_id": 0, "timestamp": 2.25, "input_length": 56, "output_length": 8, "type": "text", "turn": 2, "hash_ids": [0, 1, 5, 6]}
+{"chat_id": 3, "parent_chat_id": -1, "timestamp": 3.0, "input_length": 32, "output_length": 6, "type": "search", "turn": 1, "hash_ids": [1, 0]}
+{"chat_id": 4, "parent_chat_id": 2, "timestamp": 3.0, "input_length": 70, "output_length": 12, "type": "text", "turn": 3, "hash_ids": [0, 1, 5, 7, 8]}

@@ -274,6 +274,7 @@ def test_missing_package_is_refused_with_an_install_hint(
         ("otel_genai_small.jsonl", "otel-genai"),
         ("burstgpt_sessions_small.csv", "burstgpt-sessions"),
         ("azure_copilot_agent_small.jsonl", "azure-copilot-agent"),
+        ("bailian_small.jsonl", "bailian"),
     ],
 )
 def test_session_trace_lengths_are_exact(encoder: Any, name: str, fmt: str) -> None:
