@@ -203,6 +203,8 @@ uv run llmtracefx-cache-audit vllm-kv-decode \
 - Missing sequence numbers are requested from the replay endpoint. Losses that
   replay does not fill are listed in `sequence_gaps`. Duplicates, and
   duplicates whose payload differs, are counted.
+- Connect to the publisher host, not `*`. For IPv6, give a bracketed address
+  such as `tcp://[::1]:5557`; hostnames resolve to IPv4.
 - With data parallelism, rank N publishes on the tcp endpoint port plus N,
   and its replay port is offset the same way. Record each rank separately.
 - Output: `vllm-kv-events.jsonl` (one cache event record per event, with basis
