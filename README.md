@@ -310,7 +310,9 @@ it, and it can be POSTed to `/v1/metrics`. A value that was not measured is
 left out, never filled in. GPU energy and average power from `gpu-energy`
 evidence are exported as `llmtracefx.gpu.energy` and
 `llmtracefx.gpu.power.average`, since the GenAI conventions have no energy
-metric.
+metric. Energy is also written as the OpenTelemetry hardware metric
+`hw.energy`, one point per GPU, so backends that know the hardware conventions
+can chart it with no mapping.
 
 A Collector config that reads both outputs. The receiver was renamed from
 `otlpjsonfile` to `otlp_json_file` in opentelemetry-collector-contrib
@@ -1185,6 +1187,20 @@ skipped. Every value that is left out is listed as `Not exported: ...`.
 | `gen_ai.server.time_per_output_token` | vLLM or SGLang TPOT histogram | as above; vLLM records 0 for one-token replies, and TGI's per-token mean includes prefill, so neither is mapped |
 | `gen_ai.server.request.duration` | vLLM, SGLang or TGI end to end latency histogram | as above |
 | `llmtracefx.gpu.energy`, `llmtracefx.gpu.power.average` | `gpu_energy_evidence.json` next to the record | the evidence is refused, its window is shared with another run, or the run failed |
+| `hw.energy` | per GPU energy in `gpu_energy_evidence.json` | as above, or the GPU has no UUID, or its window overlaps another window on the same GPU |
+
+`hw.energy` follows the hardware semantic conventions at
+[`open-telemetry/semantic-conventions@fb30ca1` (v1.45.0)](https://github.com/open-telemetry/semantic-conventions/blob/fb30ca17193b551473b1f43c315482918ab6987c/model/hardware/common-metrics.yaml#L4-L16):
+a monotonic sum in J with `hw.type` set to `gpu`, `hw.id`, and `hw.name`. There
+is one point per GPU per evidence window. `hw.id` is the SHA-256 of the GPU
+UUID, so it stays the same across runs and hosts, and a GPU with no UUID is
+left out. The points use delta temporality, since the windows of different
+runs leave gaps that a cumulative total would hide. With Collector contrib
+0.165.0 the `prometheus` exporter adds the deltas up into
+`hw_energy_joules_total`. Exporters that only take cumulative sums, such as
+`prometheusremotewrite`, need the `delta_to_cumulative` processor first. The
+observation count does not include these points, since they repeat the
+`llmtracefx.gpu.energy` values.
 
 ### Ollama native API
 

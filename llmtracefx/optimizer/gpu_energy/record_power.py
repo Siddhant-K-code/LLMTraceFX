@@ -276,6 +276,13 @@ def power_from_evidence(
 
 def apply_gpu_energy(record: ExperimentRecord, path: Path) -> ExperimentRecord:
     """A copy of ``record`` with power filled, or refused, from ``path``."""
+    return apply_gpu_energy_with_evidence(record, path)[0]
+
+
+def apply_gpu_energy_with_evidence(
+    record: ExperimentRecord, path: Path
+) -> tuple[ExperimentRecord, dict[str, Any]]:
+    """As :func:`apply_gpu_energy`, also returning the checked evidence."""
     current = record.power
     if (
         current.energy is not None
@@ -290,15 +297,22 @@ def apply_gpu_energy(record: ExperimentRecord, path: Path) -> ExperimentRecord:
         record, power=power_from_evidence(record, evidence, sha256)
     )
     filled.validate()
-    return filled
+    return filled, evidence
 
 
 def apply_sidecar(record: ExperimentRecord, record_path: Path) -> ExperimentRecord:
     """Apply the sidecar next to ``record_path`` when there is one."""
+    return apply_sidecar_with_evidence(record, record_path)[0]
+
+
+def apply_sidecar_with_evidence(
+    record: ExperimentRecord, record_path: Path
+) -> tuple[ExperimentRecord, dict[str, Any] | None]:
+    """As :func:`apply_sidecar`, also returning the checked evidence."""
     sidecar = record_path.parent / GPU_ENERGY_EVIDENCE_FILE
     if not sidecar.is_file():
-        return record
-    return apply_gpu_energy(record, sidecar)
+        return record, None
+    return apply_gpu_energy_with_evidence(record, sidecar)
 
 
 def _span(start: str, end: str | None) -> tuple[datetime, datetime] | None:
