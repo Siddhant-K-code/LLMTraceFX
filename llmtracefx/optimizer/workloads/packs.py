@@ -9,12 +9,14 @@ Three rules keep a pack as trustworthy as the catalog:
 * A pack is data and stays data. ``code_completion`` workloads are refused,
   because grading one runs the pack's ``test_code`` as a program. A pack, or a
   matrix manifest that embeds one, must never be a way to run code. Packs use
-  the two graders that only read the answer: JSON field checks and an answer
-  regex.
+  the four graders that only read the answer: JSON field checks, an answer
+  regex, a needle planted at a depth in the context filler, and a JSON Schema
+  subset.
 * Validation is strict. Unknown keys, unknown JSON type names, regexes that do
-  not compile, duplicate ids, and ids that collide with the built-in catalog
-  are all errors, so a typo cannot quietly turn into a check that passes
-  everything.
+  not compile, schema keywords outside the supported subset, needle values the
+  answer could find without the needle, duplicate ids, and ids that collide
+  with the built-in catalog are all errors, so a typo cannot quietly turn into
+  a check that passes everything.
 * A pack workload's effective version is its declared version plus a digest of
   its content, for example ``1+3f1c0a9b2d4e``. Editing a prompt or an
   evaluator without bumping the version still changes the version, so a
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -43,7 +46,11 @@ from .._artifact_io import (
     reject_non_finite_json_constant,
 )
 from .catalog import WORKLOADS, workload_by_id
+from .json_schema_subset import JSONSchemaSubsetError, check_schema
+from .materialize import longest_filler_text
 from .schema import (
+    JSONSchemaSpec,
+    NeedleAtDepthSpec,
     ProseReasoningSpec,
     StructuredJSONSpec,
     Workload,
@@ -75,6 +82,8 @@ _WORKLOAD_OPTIONAL_KEYS = frozenset({"schema_version", "continuation_stub"})
 _SPEC_KEYS: dict[WorkloadCategory, frozenset[str]] = {
     WorkloadCategory.STRUCTURED_JSON: frozenset({"required_fields", "field_types"}),
     WorkloadCategory.PROSE_REASONING: frozenset({"expected_answer_pattern"}),
+    WorkloadCategory.NEEDLE_AT_DEPTH: frozenset({"needle", "needle_value", "depth"}),
+    WorkloadCategory.JSON_SCHEMA: frozenset({"schema"}),
 }
 
 _CODE_COMPLETION_REFUSAL = (
@@ -126,11 +135,13 @@ def _require_string(
     return value
 
 
-def _reject_unencodable_text(data: Any) -> None:
-    """Refuse strings that cannot be hashed as UTF-8.
+def _reject_unrepresentable_values(data: Any) -> None:
+    """Refuse strings that cannot be hashed as UTF-8 and non-finite numbers.
 
     ``json.loads`` turns an escaped lone surrogate such as ``"\\ud800"`` into a
     ``str`` that UTF-8 cannot encode, so the content digest would fail later.
+    It also turns a literal such as ``1e400`` into infinity, which the
+    manifest that embeds the pack could not be read back with.
     """
     stack = [data]
     while stack:
@@ -148,6 +159,11 @@ def _reject_unencodable_text(data: Any) -> None:
                     "workload pack has a string with an unpaired surrogate escape "
                     "(\\ud800 to \\udfff), which is not valid Unicode text"
                 ) from None
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise WorkloadPackError(
+                "workload pack has a number too large to represent as a finite "
+                "JSON number"
+            )
 
 
 def _reject_unknown_keys(
@@ -204,6 +220,49 @@ def _prose_reasoning_spec(data: Mapping[str, Any], *, context: str) -> WorkloadS
     return ProseReasoningSpec(expected_answer_pattern=pattern)
 
 
+def _needle_at_depth_spec(
+    data: Mapping[str, Any], *, context: str, base_prompt: str
+) -> WorkloadSpec:
+    needle = _require_string(data, "needle", context=context)
+    value = _require_string(data, "needle_value", context=context)
+    if value not in needle:
+        raise WorkloadPackError(
+            f"{context}.needle_value {value!r} does not appear in needle, so no "
+            "answer could find it there"
+        )
+    folded = value.casefold()
+    for source, text in (
+        ("base_prompt", base_prompt),
+        ("the context filler", longest_filler_text()),
+    ):
+        if folded in text.casefold():
+            raise WorkloadPackError(
+                f"{context}.needle_value {value!r} already appears in {source}, "
+                "so an answer could repeat it without finding the needle"
+            )
+    depth = data.get("depth")
+    if (
+        isinstance(depth, bool)
+        or not isinstance(depth, (int, float))
+        or not 0 <= depth <= 1
+    ):
+        raise WorkloadPackError(
+            f"{context}.depth must be a number from 0 (start of the filler) to "
+            "1 (end of the filler, just before the question)"
+        )
+    return NeedleAtDepthSpec(needle=needle, needle_value=value, depth=float(depth))
+
+
+def _json_schema_spec(data: Mapping[str, Any], *, context: str) -> WorkloadSpec:
+    schema = data.get("schema")
+    try:
+        check_schema(schema)
+    except JSONSchemaSubsetError as exc:
+        raise WorkloadPackError(f"{context}.schema: {exc}") from None
+    assert isinstance(schema, dict)
+    return JSONSchemaSpec(schema=schema)
+
+
 def _declared_workload(data: Any, *, index: int) -> Workload:
     context = f"workloads[{index}]"
     if not isinstance(data, dict):
@@ -249,11 +308,18 @@ def _declared_workload(data: Any, *, index: int) -> Workload:
     if not isinstance(spec_data, dict):
         raise WorkloadPackError(f"{spec_context} must be an object")
     _reject_unknown_keys(spec_data, _SPEC_KEYS[category], context=spec_context)
-    spec = (
-        _structured_json_spec(spec_data, context=spec_context)
-        if category is WorkloadCategory.STRUCTURED_JSON
-        else _prose_reasoning_spec(spec_data, context=spec_context)
-    )
+    base_prompt = _require_string(data, "base_prompt", context=context)
+    spec: WorkloadSpec
+    if category is WorkloadCategory.STRUCTURED_JSON:
+        spec = _structured_json_spec(spec_data, context=spec_context)
+    elif category is WorkloadCategory.NEEDLE_AT_DEPTH:
+        spec = _needle_at_depth_spec(
+            spec_data, context=spec_context, base_prompt=base_prompt
+        )
+    elif category is WorkloadCategory.JSON_SCHEMA:
+        spec = _json_schema_spec(spec_data, context=spec_context)
+    else:
+        spec = _prose_reasoning_spec(spec_data, context=spec_context)
 
     continuation_stub = data.get("continuation_stub", "")
     if not isinstance(continuation_stub, str):
@@ -264,7 +330,7 @@ def _declared_workload(data: Any, *, index: int) -> Workload:
             version=version,
             category=category,
             title=_require_string(data, "title", context=context),
-            base_prompt=_require_string(data, "base_prompt", context=context),
+            base_prompt=base_prompt,
             spec=spec,
             continuation_stub=continuation_stub,
         )
@@ -315,7 +381,7 @@ class WorkloadPack:
     def from_dict(cls, data: Any) -> WorkloadPack:
         if not isinstance(data, dict):
             raise WorkloadPackError("a workload pack must be a JSON object")
-        _reject_unencodable_text(data)
+        _reject_unrepresentable_values(data)
         _reject_unknown_keys(data, _PACK_KEYS, context="pack")
         if data.get("schema_version") != WORKLOAD_PACK_SCHEMA_VERSION:
             raise WorkloadPackError(

@@ -1,0 +1,55 @@
+{
+  "schema_version": "1",
+  "pack_id": "provider-audit",
+  "pack_version": "1",
+  "description": "Example pack: check that a provider keeps the whole context and returns schema-valid JSON. A needle missed only at large context tiers points at truncation or a smaller context limit than advertised.",
+  "workloads": [
+    {
+      "workload_id": "needle-early",
+      "version": "1",
+      "category": "needle_at_depth",
+      "title": "Recall a code planted near the start of the context",
+      "base_prompt": "Somewhere above is a sentence that gives the archive access code. What is the archive access code? Reply with the code only.\n",
+      "spec": {
+        "needle": "The archive access code is KV-5583-TR.",
+        "needle_value": "KV-5583-TR",
+        "depth": 0.1
+      }
+    },
+    {
+      "workload_id": "needle-late",
+      "version": "1",
+      "category": "needle_at_depth",
+      "title": "Recall a code planted near the end of the context",
+      "base_prompt": "Somewhere above is a sentence that gives the courier drop code. What is the courier drop code? Reply with the code only.\n",
+      "spec": {
+        "needle": "The courier drop code is MW-2049-PJ.",
+        "needle_value": "MW-2049-PJ",
+        "depth": 0.9
+      }
+    },
+    {
+      "workload_id": "refund-decision-json",
+      "version": "1",
+      "category": "json_schema",
+      "title": "Return a refund decision as schema-valid JSON",
+      "base_prompt": "Decide the refund below and respond with only a JSON object with these keys: \"ticket_id\" (string), \"decision\" (one of approve, deny, escalate), \"amount_cents\" (integer, 0 or more) and \"reasons\" (a list of short strings). Use no other keys.\n\nTicket T-88213: the customer was charged twice for the same order of 4200 cents and asks for the duplicate charge back. The order history confirms two identical charges a minute apart.\n",
+      "spec": {
+        "schema": {
+          "type": "object",
+          "required": ["ticket_id", "decision", "amount_cents", "reasons"],
+          "additionalProperties": false,
+          "properties": {
+            "ticket_id": {"type": "string", "minLength": 1},
+            "decision": {"enum": ["approve", "deny", "escalate"]},
+            "amount_cents": {"type": "integer", "minimum": 0},
+            "reasons": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 200}
+            }
+          }
+        }
+      }
+    }
+  ]
+}

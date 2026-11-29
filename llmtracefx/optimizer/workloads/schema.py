@@ -8,6 +8,7 @@ across runs and machines.
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -20,15 +21,21 @@ class WorkloadSchemaError(ValueError):
     """Raised when a workload definition is invalid."""
 
 
-class WorkloadCategory(str, Enum):
-    """The three workload categories this matrix covers."""
+class WorkloadCategory(str, Enum):  # noqa: UP042 (str() must stay unchanged)
+    """The workload categories this matrix covers.
+
+    The built-in catalog uses the first three. ``needle_at_depth`` and
+    ``json_schema`` exist for workload packs.
+    """
 
     CODE_COMPLETION = "code_completion"
     STRUCTURED_JSON = "structured_json"
     PROSE_REASONING = "prose_reasoning"
+    NEEDLE_AT_DEPTH = "needle_at_depth"
+    JSON_SCHEMA = "json_schema"
 
 
-class ContextTier(str, Enum):
+class ContextTier(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     """Target context sizes the matrix generates prompts for."""
 
     TIER_2K = "2k"
@@ -123,16 +130,78 @@ class ProseReasoningSpec:
             ) from exc
 
 
-WorkloadSpec = CodeCompletionSpec | StructuredJSONSpec | ProseReasoningSpec
+@dataclass(frozen=True)
+class NeedleAtDepthSpec:
+    """A fact planted in context filler, which the answer must repeat.
+
+    ``needle`` is inserted into the filler that pads the prompt to its
+    context tier, after ``depth`` (0.0 to 1.0) of the filler, and the base
+    prompt (the question) comes last. The answer passes when it contains
+    ``needle_value``, compared case-insensitively.
+    """
+
+    needle: str
+    needle_value: str
+    depth: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "needle": self.needle,
+            "needle_value": self.needle_value,
+            "depth": self.depth,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NeedleAtDepthSpec:
+        try:
+            return cls(
+                needle=data["needle"],
+                needle_value=data["needle_value"],
+                depth=float(data["depth"]),
+            )
+        except KeyError as exc:
+            raise WorkloadSchemaError(
+                f"NeedleAtDepthSpec is missing required field: {exc}"
+            ) from exc
+
+
+@dataclass(frozen=True)
+class JSONSchemaSpec:
+    """A JSON Schema, in the subset ``json_schema_subset`` fully checks."""
+
+    schema: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": copy.deepcopy(self.schema)}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> JSONSchemaSpec:
+        try:
+            return cls(schema=copy.deepcopy(data["schema"]))
+        except KeyError as exc:
+            raise WorkloadSchemaError(
+                f"JSONSchemaSpec is missing required field: {exc}"
+            ) from exc
+
+
+WorkloadSpec = (
+    CodeCompletionSpec
+    | StructuredJSONSpec
+    | ProseReasoningSpec
+    | NeedleAtDepthSpec
+    | JSONSchemaSpec
+)
 
 _SPEC_TYPES_BY_CATEGORY: dict[WorkloadCategory, type[WorkloadSpec]] = {
     WorkloadCategory.CODE_COMPLETION: CodeCompletionSpec,
     WorkloadCategory.STRUCTURED_JSON: StructuredJSONSpec,
     WorkloadCategory.PROSE_REASONING: ProseReasoningSpec,
+    WorkloadCategory.NEEDLE_AT_DEPTH: NeedleAtDepthSpec,
+    WorkloadCategory.JSON_SCHEMA: JSONSchemaSpec,
 }
 
 
-class PaddingPlacement(str, Enum):
+class PaddingPlacement(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     """Where context-padding filler must be inserted in a materialized prompt."""
 
     APPEND_AFTER_BASE_PROMPT = "append_after_base_prompt"
@@ -147,6 +216,12 @@ class PaddingPlacement(str, Enum):
     continue writing code immediately after an open function
     signature/docstring; appending filler after that stub would corrupt
     the completion point."""
+
+    NEEDLE_IN_FILLER_BEFORE_BASE_PROMPT = "needle_in_filler_before_base_prompt"
+    """Filler goes before the full base prompt, with the workload's needle
+    inserted at its declared depth in the filler. Used by
+    ``needle_at_depth``, whose base prompt is the question about the
+    needle and so must come after it."""
 
 
 @dataclass(frozen=True)
@@ -196,6 +271,8 @@ class Workload:
     @property
     def padding_placement(self) -> PaddingPlacement:
         """Where context-padding filler must be inserted for this workload."""
+        if isinstance(self.spec, NeedleAtDepthSpec):
+            return PaddingPlacement.NEEDLE_IN_FILLER_BEFORE_BASE_PROMPT
         return (
             PaddingPlacement.BEFORE_CONTINUATION_STUB
             if self.continuation_stub

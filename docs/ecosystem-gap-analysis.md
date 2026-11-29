@@ -1389,14 +1389,16 @@ Three structural problems held adoption back:
 | # | Item | Size | Status |
 | --- | --- | --- | --- |
 | N1 | Slim install: the base package has no dependencies; the legacy scripts need the `legacy` extra and exit 2 with an install hint without it | S | **Built** |
-| N2 | Workload packs: `workloads generate-matrix --workload-pack` with content-bound versions, embedded in the manifest | M | **Built** for `structured_json` and `prose_reasoning`. More graders are follow-ups |
+| N2 | Workload packs: `workloads generate-matrix --workload-pack` with content-bound versions, embedded in the manifest | M | **Built** for `structured_json`, `prose_reasoning`, `needle_at_depth` and `json_schema`. The tool-call grader is a follow-up |
 | N3 | A Quickstart that runs against a local Ollama, llama.cpp or mlx-lm server and ends in a real verdict | S | Planned, [#218](https://github.com/Siddhant-K-code/LLMTraceFX/issues/218) |
 | N4 | A docs site with a generated CLI reference, so the README can be short | S to M | Planned, [#219](https://github.com/Siddhant-K-code/LLMTraceFX/issues/219) |
 | N5 | Batched releases on a weekly or milestone cadence | S | Planned, [#216](https://github.com/Siddhant-K-code/LLMTraceFX/issues/216) |
 
-Workload pack grader follow-ups: a needle-at-depth check, a JSON Schema
-subset that returns `unsupported` beyond the subset, and a tool-call name and
-argument check ([#217](https://github.com/Siddhant-K-code/LLMTraceFX/issues/217), the cheapest part of follow-up 19). Each must
+Workload pack graders: `needle_at_depth` and a `json_schema` subset are
+built, and a schema keyword outside the subset is refused when the pack loads
+rather than skipped. The tool-call name and argument check is still open
+([#217](https://github.com/Siddhant-K-code/LLMTraceFX/issues/217), the cheapest part of follow-up 19), because the API collector
+must first send `tools` and record the returned `tool_calls`. Each grader must
 only read the answer; graders that run code stay out of packs.
 
 ### Next: the auditing features

@@ -4,7 +4,8 @@ Every evaluator here is deterministic (no sampling, no LLM-as-judge) and
 returns the canonical ``llmtracefx.optimizer.schema.OutcomeInfo``. None
 of them overstate quality: ``quality_score``/``success`` reflect only
 what was explicitly checked (exact field/type matches, a fixed test
-suite passing, or a fixed regex matching), and ``notes`` is bounded and
+suite passing, a fixed regex matching, a planted needle value repeated, or
+a JSON Schema subset satisfied), and ``notes`` is bounded and
 factual rather than a free-form judgment.
 
 The code-completion evaluator executes model-generated Python in a
@@ -43,6 +44,7 @@ it is containment for a benchmarking tool, not a hostile-code sandbox.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import signal
@@ -52,9 +54,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .._artifact_io import reject_non_finite_json_constant
 from ..schema import OutcomeInfo
+from . import json_schema_subset
 from .schema import (
     CodeCompletionSpec,
+    JSONSchemaSpec,
+    NeedleAtDepthSpec,
     ProseReasoningSpec,
     StructuredJSONSpec,
     Workload,
@@ -63,6 +69,9 @@ from .schema import (
 
 _CODE_FENCE_PATTERN = re.compile(
     r"```(?:python)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE
+)
+_JSON_FENCE_PATTERN = re.compile(
+    r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE
 )
 
 _JSON_TYPE_CHECKS: dict[str, type | tuple[type, ...]] = {
@@ -338,18 +347,80 @@ def _extract_json_object(response_text: str) -> Any:
     Tries the whole (stripped) response first, then falls back to the
     substring between the first ``{`` and the last ``}``. Never uses
     ``eval``; a malformed/missing object raises ``json.JSONDecodeError``.
+    So does JSON that Python refuses to build, such as nesting deeper than
+    the recursion limit or an integer with too many digits, so a hostile
+    answer fails its row instead of stopping the run.
     """
     stripped = response_text.strip()
     try:
         return json.loads(stripped)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         pass
 
     start = stripped.find("{")
     end = stripped.rfind("}")
     if start == -1 or end == -1 or end <= start:
         raise json.JSONDecodeError("no JSON object found", stripped, 0)
-    return json.loads(stripped[start : end + 1])
+    return _loads_or_decode_error(stripped[start : end + 1])
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"JSON number {text[:40]} is too large for a float")
+    return value
+
+
+def _loads_or_decode_error(text: str, *, strict: bool = False) -> Any:
+    """``json.loads`` that raises only ``json.JSONDecodeError``.
+
+    ``strict`` refuses ``NaN``, ``Infinity`` and numbers that overflow to
+    infinity, which are not JSON and would slip past range checks.
+    """
+    try:
+        if strict:
+            return json.loads(
+                text,
+                parse_constant=reject_non_finite_json_constant,
+                parse_float=_finite_float,
+            )
+        return json.loads(text)
+    except json.JSONDecodeError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise json.JSONDecodeError(
+            f"JSON could not be built: {type(exc).__name__}", text, 0
+        ) from None
+
+
+def _extract_json_value(response_text: str) -> Any:
+    """Parse a JSON value of any type from ``response_text``.
+
+    Tries, in order: the whole stripped response, the first fenced code
+    block, then the outermost ``{...}`` and outermost ``[...]`` spans, longer
+    span first, so an array of objects is never read as its first object.
+    Parsing is strict: ``NaN`` and ``Infinity`` are not JSON.
+    """
+    stripped = response_text.strip()
+    candidates = [stripped]
+    fenced = _JSON_FENCE_PATTERN.search(stripped)
+    if fenced:
+        candidates.append(fenced.group(1).strip())
+    spans = []
+    for opener, closer in (("{", "}"), ("[", "]")):
+        start, end = stripped.find(opener), stripped.rfind(closer)
+        if start != -1 and end > start:
+            spans.append((start, end))
+    spans.sort(key=lambda span: span[0] - span[1])
+    candidates.extend(stripped[start : end + 1] for start, end in spans)
+    last_error: json.JSONDecodeError | None = None
+    for candidate in candidates:
+        try:
+            return _loads_or_decode_error(candidate, strict=True)
+        except json.JSONDecodeError as exc:
+            last_error = exc
+    assert last_error is not None
+    raise last_error
 
 
 def evaluate_structured_json(
@@ -431,6 +502,46 @@ def evaluate_prose_reasoning(
     )
 
 
+def evaluate_needle_at_depth(
+    spec: NeedleAtDepthSpec, response_text: str
+) -> OutcomeInfo:
+    """The answer must contain the planted value, case-insensitively."""
+    success = spec.needle_value.casefold() in response_text.casefold()
+    return OutcomeInfo(
+        success=success,
+        quality_score=1.0 if success else 0.0,
+        quality_metric="needle_value_recall",
+        notes=(
+            None
+            if success
+            else f"needle value not found in response (depth {spec.depth:g})"
+        ),
+    )
+
+
+def evaluate_json_schema(spec: JSONSchemaSpec, response_text: str) -> OutcomeInfo:
+    """The answer's JSON must satisfy the schema; there is no partial credit."""
+    try:
+        payload = _extract_json_value(response_text)
+    except json.JSONDecodeError as exc:
+        return OutcomeInfo(
+            success=False,
+            quality_score=0.0,
+            quality_metric="json_schema_subset_valid",
+            notes=f"response did not contain parseable JSON: {exc}"[:500],
+        )
+    try:
+        problems = json_schema_subset.validate(payload, spec.schema)
+    except RecursionError:
+        problems = ["response JSON nests too deeply to compare"]
+    return OutcomeInfo(
+        success=not problems,
+        quality_score=0.0 if problems else 1.0,
+        quality_metric="json_schema_subset_valid",
+        notes="; ".join(problems)[:500] or None,
+    )
+
+
 def evaluate_workload(workload: Workload, response_text: str) -> OutcomeInfo:
     """Dispatch to the evaluator matching ``workload.category``."""
     if workload.category is WorkloadCategory.CODE_COMPLETION:
@@ -439,5 +550,11 @@ def evaluate_workload(workload: Workload, response_text: str) -> OutcomeInfo:
     if workload.category is WorkloadCategory.STRUCTURED_JSON:
         assert isinstance(workload.spec, StructuredJSONSpec)
         return evaluate_structured_json(workload.spec, response_text)
+    if workload.category is WorkloadCategory.NEEDLE_AT_DEPTH:
+        assert isinstance(workload.spec, NeedleAtDepthSpec)
+        return evaluate_needle_at_depth(workload.spec, response_text)
+    if workload.category is WorkloadCategory.JSON_SCHEMA:
+        assert isinstance(workload.spec, JSONSchemaSpec)
+        return evaluate_json_schema(workload.spec, response_text)
     assert isinstance(workload.spec, ProseReasoningSpec)
     return evaluate_prose_reasoning(workload.spec, response_text)
