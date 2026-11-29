@@ -25,13 +25,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..load.api_worker import ROW_FIELD_PROVENANCE
 from ..load.artifact import (
     SWEEP_FILE_NAME,
     SWEEP_KIND,
     SWEEP_PLAN_KIND,
     SWEEP_SCHEMA_VERSION,
 )
-from ..load.api_worker import ROW_FIELD_PROVENANCE
 from ..load.dispatcher import ClosedLoop, OpenLoopRate
 from ..load.sweep import distribution
 from .trace_model import ExportError, llmtracefx_version, read_json_artifact
@@ -265,9 +265,11 @@ def _sweep_seed(sweep: Mapping[str, Any]) -> str:
             sweep.get("mode"),
             sweep.get("load"),
             sweep.get("workload"),
-            request_plan.get("config_hash")
-            if isinstance(request_plan, Mapping)
-            else None,
+            (
+                request_plan.get("config_hash")
+                if isinstance(request_plan, Mapping)
+                else None
+            ),
         ],
         sort_keys=True,
         default=str,

@@ -55,7 +55,9 @@ def _sender(
     def send(spec: ApiRequestSpec, context: DispatchContext) -> RequestRow:
         ok = context.index not in fail
         now = context.clock() - context.clock_origin
-        prompt = prompt_tokens(context.index) if callable(prompt_tokens) else prompt_tokens
+        prompt = (
+            prompt_tokens(context.index) if callable(prompt_tokens) else prompt_tokens
+        )
         return RequestRow(
             index=context.index,
             sent=True,
@@ -76,7 +78,12 @@ def _sender(
 
 
 def _sweep(
-    tmp_path: Path, send: Any, *, points: Any = None, mode: str = "concurrency", **kw: Any
+    tmp_path: Path,
+    send: Any,
+    *,
+    points: Any = None,
+    mode: str = "concurrency",
+    **kw: Any,
 ) -> dict[str, Any]:
     points = points or build_points(concurrency=[1, 2])
     run = SweepRun(
@@ -157,9 +164,7 @@ def test_closed_loop_points_map_to_valid_reports(tmp_path: Path) -> None:
         assert throughput["output_token_rate"]["mean"] == pytest.approx(
             point["throughput"]["succeeded_output_tokens_per_second"]["value"]
         )
-        assert throughput["total_token_rate"]["mean"] == pytest.approx(
-            4 * 17 / window
-        )
+        assert throughput["total_token_rate"]["mean"] == pytest.approx(4 * 17 / window)
         assert throughput["request_rate"]["mean"] == pytest.approx(4 / window)
     first, second = (p.report["run"] for p in built.points)
     assert first["eid"] == second["eid"]
@@ -258,7 +263,10 @@ def test_cli_writes_one_file_per_point(
         ),
         ({"schema_version": "1.0", "run_id": "r"}, "not a load sweep"),
         ({"kind": "llmtracefx.load_sweep", "schema_version": 99}, "schema_version"),
-        ({"kind": "llmtracefx.load_sweep", "schema_version": 1, "points": []}, "no completed"),
+        (
+            {"kind": "llmtracefx.load_sweep", "schema_version": 1, "points": []},
+            "no completed",
+        ),
     ],
 )
 def test_non_sweeps_are_refused(document: dict[str, Any], message: str) -> None:
