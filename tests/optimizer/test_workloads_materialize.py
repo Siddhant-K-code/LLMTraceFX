@@ -19,6 +19,7 @@ from llmtracefx.optimizer.workloads.schema import (
     CONTEXT_TIER_TARGET_TOKENS,
     CodeCompletionSpec,
     ContextTier,
+    NeedleAtDepthSpec,
     PaddingPlacement,
     ProseReasoningSpec,
     Workload,
@@ -193,3 +194,44 @@ def test_workload_rejects_continuation_stub_not_a_suffix_of_base_prompt():
             ),
             continuation_stub="not a suffix",
         )
+
+
+def needle_workload(depth: float, base_prompt: str = "What is the code?\n") -> Workload:
+    return Workload(
+        workload_id="needle",
+        version="1",
+        category=WorkloadCategory.NEEDLE_AT_DEPTH,
+        title="Needle",
+        base_prompt=base_prompt,
+        spec=NeedleAtDepthSpec(
+            needle="The code is ZT-1.", needle_value="ZT-1", depth=depth
+        ),
+    )
+
+
+@pytest.mark.parametrize("tier", list(ContextTier))
+@pytest.mark.parametrize(
+    ("depth", "low", "high"), [(0, 0, 0.01), (0.5, 0.45, 0.55), (1, 0.98, 1)]
+)
+def test_needle_is_planted_at_its_depth_in_the_filler(tier, depth, low, high):
+    workload = needle_workload(depth)
+    prompt = materialize_prompt(workload, tier)
+
+    assert workload.padding_placement is (
+        PaddingPlacement.NEEDLE_IN_FILLER_BEFORE_BASE_PROMPT
+    )
+    assert prompt.text.count("The code is ZT-1.") == 1
+    assert prompt.text.endswith("\n" + workload.base_prompt)
+    assert prompt.filler_segments_used > 0
+    filler_end = len(prompt.text) - len(workload.base_prompt)
+    assert low <= prompt.text.index("The code is ZT-1.") / filler_end <= high
+
+
+def test_needle_is_kept_when_the_base_prompt_fills_the_tier():
+    base = "x" * (
+        CONTEXT_TIER_TARGET_TOKENS[ContextTier.TIER_2K] * APPROX_CHARS_PER_TOKEN
+    )
+    prompt = materialize_prompt(needle_workload(0.5, base + "\n"), ContextTier.TIER_2K)
+
+    assert prompt.filler_segments_used == 0
+    assert prompt.text == "The code is ZT-1.\n\n" + base + "\n"

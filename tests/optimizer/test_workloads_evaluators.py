@@ -17,11 +17,22 @@ from llmtracefx.optimizer.workloads.catalog import (
 )
 from llmtracefx.optimizer.workloads.evaluators import (
     evaluate_code_completion,
+    evaluate_json_schema,
+    evaluate_needle_at_depth,
     evaluate_prose_reasoning,
     evaluate_structured_json,
     evaluate_workload,
 )
-from llmtracefx.optimizer.workloads.schema import CodeCompletionSpec
+from llmtracefx.optimizer.workloads.json_schema_subset import (
+    JSONSchemaSubsetError,
+    check_schema,
+    validate,
+)
+from llmtracefx.optimizer.workloads.schema import (
+    CodeCompletionSpec,
+    JSONSchemaSpec,
+    NeedleAtDepthSpec,
+)
 
 # --- Code completion -----------------------------------------------------
 
@@ -414,6 +425,126 @@ def test_evaluate_structured_json_rejects_non_object_root():
         STRUCTURED_JSON_PROFILE_EXTRACTION.spec, "[1, 2]"
     )
     assert outcome.success is False
+
+
+@pytest.mark.parametrize(
+    "response",
+    (
+        '{"name": "Priya", "age": ' + "9" * 5000 + ', "is_active": true}',
+        '{"name": ' + "[" * 50_000 + "]" * 50_000 + "}",
+    ),
+    ids=("huge-int", "deep-nesting"),
+)
+def test_evaluate_structured_json_fails_unbuildable_json_instead_of_raising(
+    response,
+):
+    outcome = evaluate_structured_json(
+        STRUCTURED_JSON_PROFILE_EXTRACTION.spec, "Answer: " + response
+    )
+    assert outcome.success is False
+    assert "parseable" in outcome.notes
+
+
+# --- Needle at depth --------------------------------------------------------
+
+_NEEDLE_SPEC = NeedleAtDepthSpec(
+    needle="The vault code is QX-7391-LM.", needle_value="QX-7391-LM", depth=0.25
+)
+
+
+def test_evaluate_needle_at_depth_matches_case_insensitively():
+    outcome = evaluate_needle_at_depth(_NEEDLE_SPEC, "The code is qx-7391-lm.")
+    assert outcome.success is True
+    assert outcome.quality_metric == "needle_value_recall"
+
+
+def test_evaluate_needle_at_depth_reports_the_depth_on_a_miss():
+    outcome = evaluate_needle_at_depth(_NEEDLE_SPEC, "QX-7391")
+    assert outcome.success is False
+    assert "depth 0.25" in outcome.notes
+
+
+# --- JSON Schema subset ------------------------------------------------------
+
+_ORDER_SCHEMA = JSONSchemaSpec(
+    schema={
+        "type": "object",
+        "required": ["id", "qty", "paid"],
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": "string", "minLength": 3, "maxLength": 8},
+            "qty": {"type": "integer", "minimum": 1, "maximum": 9},
+            "paid": {"enum": [True, False]},
+            "tags": {"type": "array", "items": {"enum": ["a", 1]}},
+        },
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "response",
+    (
+        '{"id": "abc", "qty": 2, "paid": true}',
+        '{"id": "abc", "qty": 2.0, "paid": false, "tags": ["a", 1.0]}',
+        'Sure:\n```json\n{"id": "abc", "qty": 9, "paid": true}\n```',
+    ),
+    ids=("plain", "whole-float-is-integer", "fenced"),
+)
+def test_evaluate_json_schema_accepts_valid_answers(response):
+    outcome = evaluate_json_schema(_ORDER_SCHEMA, response)
+    assert outcome.success is True
+    assert outcome.quality_metric == "json_schema_subset_valid"
+
+
+@pytest.mark.parametrize(
+    ("response", "problem"),
+    (
+        ('{"id": "abc", "qty": true, "paid": true}', "is boolean, expected integer"),
+        ('{"id": "abc", "qty": 2.5, "paid": true}', "expected integer"),
+        ('{"id": "abc", "qty": 2, "paid": 1}', "not one of the enum values"),
+        (
+            '{"id": "abc", "qty": 2, "paid": true, "tags": [true]}',
+            "not one of the enum values",
+        ),
+        ('{"id": "abc", "qty": 2, "paid": true, "x": 1}', "not in the schema"),
+        ('{"id": "ab", "qty": 10, "paid": true}', "shorter than minLength 3"),
+        ('{"qty": 2, "paid": true}', "'id'"),
+        ("not json", "parseable"),
+    ),
+)
+def test_evaluate_json_schema_rejects_invalid_answers(response, problem):
+    outcome = evaluate_json_schema(_ORDER_SCHEMA, response)
+    assert outcome.success is False
+    assert outcome.quality_score == 0.0
+    assert problem in outcome.notes
+
+
+def test_evaluate_json_schema_accepts_an_array_root():
+    spec = JSONSchemaSpec(schema={"type": "array", "items": {"type": "integer"}})
+    assert evaluate_json_schema(spec, "Here: [1, 2, 3].").success is True
+    assert evaluate_json_schema(spec, '[1, "2"]').success is False
+
+
+def test_validate_checks_keywords_only_against_their_own_type():
+    schema = {
+        "minLength": 3,
+        "minimum": 5,
+        "required": ["a"],
+        "items": {"type": "null"},
+    }
+    assert validate(7, schema) == []
+    assert validate("abcd", schema) == []
+    assert validate({"a": 1}, schema) == []
+    assert validate([None], schema) == []
+    assert validate(4, schema) and validate("ab", schema)
+
+
+def test_check_schema_refuses_a_schema_too_deep_to_check():
+    schema: dict = {}
+    for _ in range(40):
+        schema = {"items": schema}
+    with pytest.raises(JSONSchemaSubsetError, match="deeper than 32 schemas"):
+        check_schema(schema)
 
 
 # --- Prose reasoning --------------------------------------------------------

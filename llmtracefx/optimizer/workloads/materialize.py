@@ -17,7 +17,9 @@ exist so consumers can tell planned intent apart from measured fact.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from ..collectors._shared import sha256_text
@@ -25,6 +27,7 @@ from .catalog import CONTEXT_FILLER_CORPUS
 from .schema import (
     CONTEXT_TIER_TARGET_TOKENS,
     ContextTier,
+    NeedleAtDepthSpec,
     PaddingPlacement,
     Workload,
 )
@@ -117,21 +120,55 @@ class MaterializedPrompt:
             raise ValueError(f"invalid MaterializedPrompt: {exc}") from exc
 
 
+def _filler_segments(remaining_chars: int) -> list[str]:
+    """Deterministic filler segments totalling >= ``remaining_chars``.
+
+    Segments are numbered from zero, so the output is reproducible.
+    """
+    segments: list[str] = []
+    remaining = remaining_chars
+    while remaining > 0:
+        segment = CONTEXT_FILLER_CORPUS.format(index=len(segments)) + "\n"
+        segments.append(segment)
+        remaining -= len(segment)
+    return segments
+
+
 def _build_filler(remaining_chars: int) -> tuple[str, int]:
     """Deterministically build filler text totalling >= ``remaining_chars``.
 
-    Returns the filler text and the number of segments used, numbered
-    from zero so the output is reproducible.
+    Returns the filler text and the number of segments used.
     """
-    filler_parts: list[str] = []
-    index = 0
-    remaining = remaining_chars
-    while remaining > 0:
-        segment = CONTEXT_FILLER_CORPUS.format(index=index) + "\n"
-        filler_parts.append(segment)
-        remaining -= len(segment)
-        index += 1
-    return "".join(filler_parts), index
+    segments = _filler_segments(remaining_chars)
+    return "".join(segments), len(segments)
+
+
+@lru_cache(maxsize=1)
+def longest_filler_text() -> str:
+    """All the filler the largest context tier can use.
+
+    Workload packs check a needle value against it, so the value cannot be
+    read off the filler instead of the needle.
+    """
+    largest = max(CONTEXT_TIER_TARGET_TOKENS.values()) * APPROX_CHARS_PER_TOKEN
+    return _build_filler(largest)[0]
+
+
+def _needle_prompt(
+    spec: NeedleAtDepthSpec, base: str, target_chars: int
+) -> tuple[str, int]:
+    """Filler with the needle at ``spec.depth``, then the base prompt.
+
+    The needle goes after ``floor(depth * segments + 0.5)`` whole filler
+    segments, so depth 0 puts it first and depth 1 puts it right before the
+    question. The needle and the base prompt are always kept whole.
+    """
+    segments = _filler_segments(target_chars - len(base) - len(spec.needle) - 2)
+    split = math.floor(spec.depth * len(segments) + 0.5)
+    haystack = (
+        "".join(segments[:split]) + spec.needle + "\n" + "".join(segments[split:])
+    )
+    return f"{haystack}\n{base}", len(segments)
 
 
 def materialize_prompt(workload: Workload, tier: ContextTier) -> MaterializedPrompt:
@@ -156,12 +193,17 @@ def materialize_prompt(workload: Workload, tier: ContextTier) -> MaterializedPro
       continue from. Appending filler after the stub would instead
       leave irrelevant filler as the last thing the model sees,
       corrupting the completion point.
+    * ``NEEDLE_IN_FILLER_BEFORE_BASE_PROMPT``: the needle is planted in
+      the filler at its declared depth and the base prompt follows. The
+      needle is included even when no filler fits.
     """
     target_tokens = CONTEXT_TIER_TARGET_TOKENS[tier]
     target_chars = target_tokens * APPROX_CHARS_PER_TOKEN
     base = workload.base_prompt
 
-    if len(base) >= target_chars:
+    if isinstance(workload.spec, NeedleAtDepthSpec):
+        text, filler_segments = _needle_prompt(workload.spec, base, target_chars)
+    elif len(base) >= target_chars:
         text = base
         filler_segments = 0
     elif workload.padding_placement is PaddingPlacement.BEFORE_CONTINUATION_STUB:

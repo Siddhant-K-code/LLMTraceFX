@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,8 @@ from typing import Any
 import pytest
 
 from llmtracefx.optimizer.workloads.catalog import STRUCTURED_JSON_PROFILE_EXTRACTION
+from llmtracefx.optimizer.workloads.evaluators import evaluate_workload
+from llmtracefx.optimizer.workloads.materialize import materialize_prompt
 from llmtracefx.optimizer.workloads.matrix import (
     MatrixManifest,
     MatrixSchemaError,
@@ -22,12 +25,40 @@ from llmtracefx.optimizer.workloads.packs import (
 )
 from llmtracefx.optimizer.workloads.schema import ContextTier
 
-EXAMPLE_PACK = (
-    Path(__file__).resolve().parents[2]
-    / "examples"
-    / "optimizer"
-    / "workload-pack-support-triage.json"
-)
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "optimizer"
+EXAMPLE_PACK = EXAMPLES / "workload-pack-support-triage.json"
+GRADERS_EXAMPLE_PACK = EXAMPLES / "workload-pack-provider-audit.json"
+
+NEEDLE_WORKLOAD: dict[str, Any] = {
+    "workload_id": "vault-code",
+    "version": "1",
+    "category": "needle_at_depth",
+    "title": "Vault code",
+    "base_prompt": "What is the vault code? Reply with the code only.\n",
+    "spec": {
+        "needle": "The vault code is QX-7391-LM.",
+        "needle_value": "QX-7391-LM",
+        "depth": 0.5,
+    },
+}
+SCHEMA_WORKLOAD: dict[str, Any] = {
+    "workload_id": "order-json",
+    "version": "1",
+    "category": "json_schema",
+    "title": "Order",
+    "base_prompt": "Return the order as JSON.\n",
+    "spec": {
+        "schema": {
+            "type": "object",
+            "required": ["id", "qty"],
+            "additionalProperties": False,
+            "properties": {
+                "id": {"type": "string", "minLength": 3},
+                "qty": {"type": "integer", "minimum": 1},
+            },
+        }
+    },
+}
 
 
 def pack_dict(**overrides: Any) -> dict[str, Any]:
@@ -64,9 +95,25 @@ def with_workload(index: int, **changes: Any) -> dict[str, Any]:
     return data
 
 
-def test_example_pack_loads_with_content_bound_versions():
-    pack = load_workload_pack(EXAMPLE_PACK)
-    assert pack.pack_id == "support-triage"
+def grader_pack_dict() -> dict[str, Any]:
+    return pack_dict(
+        workloads=[copy.deepcopy(NEEDLE_WORKLOAD), copy.deepcopy(SCHEMA_WORKLOAD)]
+    )
+
+
+def with_grader_spec(index: int, **changes: Any) -> dict[str, Any]:
+    data = grader_pack_dict()
+    data["workloads"][index]["spec"].update(changes)
+    return data
+
+
+@pytest.mark.parametrize(
+    ("path", "pack_id"),
+    [(EXAMPLE_PACK, "support-triage"), (GRADERS_EXAMPLE_PACK, "provider-audit")],
+)
+def test_example_pack_loads_with_content_bound_versions(path, pack_id):
+    pack = load_workload_pack(path)
+    assert pack.pack_id == pack_id
     for declared, effective in zip(
         pack.declared_workloads, pack.workloads, strict=True
     ):
@@ -91,6 +138,72 @@ def test_editing_a_workload_without_a_version_bump_changes_its_version():
     assert before.workloads[1].version != after.workloads[1].version
     assert before.workloads[0].version == after.workloads[0].version
     assert before.sha256 != after.sha256
+
+
+def test_needle_and_schema_workloads_round_trip_and_grade():
+    pack = WorkloadPack.from_dict(grader_pack_dict())
+    needle, schema = pack.workloads
+
+    assert WorkloadPack.from_dict(pack.to_dict()) == pack
+    prompt = materialize_prompt(needle, ContextTier.TIER_2K).text
+    assert "The vault code is QX-7391-LM." in prompt
+    assert evaluate_workload(needle, "It is qx-7391-lm.").success is True
+    assert evaluate_workload(schema, '{"id": "A-1", "qty": 2}').success is True
+    assert evaluate_workload(schema, '{"id": "A-1", "qty": 0}').success is False
+
+
+def test_editing_a_schema_changes_the_workload_version():
+    before = WorkloadPack.from_dict(grader_pack_dict())
+    edited = grader_pack_dict()
+    edited["workloads"][1]["spec"]["schema"]["properties"]["qty"]["minimum"] = 2
+    after = WorkloadPack.from_dict(edited)
+
+    assert before.workloads[1].version != after.workloads[1].version
+    assert before.workloads[0].version == after.workloads[0].version
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (with_grader_spec(0, needle_value="QX-0000"), "does not appear in needle"),
+        (
+            with_grader_spec(0, needle="The code is vault.", needle_value="vault"),
+            "already appears in base_prompt",
+        ),
+        (
+            with_grader_spec(0, needle="Look in segment 0042.", needle_value="0042"),
+            "already appears in the context filler",
+        ),
+        (with_grader_spec(0, depth=1.5), "depth must be a number"),
+        (with_grader_spec(0, depth=True), "depth must be a number"),
+        (with_grader_spec(0, depth="0.5"), "depth must be a number"),
+        (with_grader_spec(0, seed=1), "unknown key"),
+        (with_grader_spec(1, schema={"$ref": "#/a"}), "outside the supported"),
+        (with_grader_spec(1, schema={"pattern": "^a"}), "outside the supported"),
+        (with_grader_spec(1, schema=True), "boolean schemas are not supported"),
+        (
+            with_grader_spec(1, schema={"minLength": 5, "maxLength": 2}),
+            "minLength is greater than maxLength",
+        ),
+        (
+            with_grader_spec(1, schema={"properties": {"a": {"type": "str"}}}),
+            r"properties\['a'\]\.type must be one of",
+        ),
+        (
+            with_grader_spec(1, schema={"minimum": float("inf")}),
+            "finite JSON number",
+        ),
+        (
+            with_grader_spec(
+                1, schema={"examples": [json.loads("[" * 120 + "]" * 120)]}
+            ),
+            "deeper than 100 levels",
+        ),
+    ],
+)
+def test_invalid_grader_specs_are_refused(data, message):
+    with pytest.raises(WorkloadPackError, match=message):
+        WorkloadPack.from_dict(data)
 
 
 @pytest.mark.parametrize(
@@ -158,6 +271,15 @@ def test_editing_a_workload_without_a_version_bump_changes_its_version():
 def test_invalid_packs_are_refused(data, message):
     with pytest.raises(WorkloadPackError, match=message):
         WorkloadPack.from_dict(data)
+
+
+def test_load_refuses_a_number_that_overflows_to_infinity(tmp_path):
+    path = tmp_path / "pack.json"
+    path.write_text(
+        json.dumps(grader_pack_dict()).replace('"minimum": 1', '"minimum": 1e400')
+    )
+    with pytest.raises(WorkloadPackError, match="finite JSON number"):
+        load_workload_pack(path)
 
 
 def test_load_refuses_a_non_finite_json_constant(tmp_path):

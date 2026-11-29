@@ -1744,7 +1744,10 @@ rerun is required.
 The built-in catalog has three small workloads. To measure prompts that look
 like your traffic, write a JSON workload pack and pass it to
 `generate-matrix`. Start from
-[`examples/optimizer/workload-pack-support-triage.json`](examples/optimizer/workload-pack-support-triage.json):
+[`examples/optimizer/workload-pack-support-triage.json`](examples/optimizer/workload-pack-support-triage.json),
+or from
+[`examples/optimizer/workload-pack-provider-audit.json`](examples/optimizer/workload-pack-provider-audit.json)
+to check that a provider keeps the whole context and returns schema-valid JSON:
 
 ```bash
 uv run llmtracefx-optimizer workloads validate-pack my-pack.json
@@ -1756,20 +1759,36 @@ uv run llmtracefx-optimizer workloads generate-matrix \
   --output-dir output/matrix
 ```
 
-Each workload uses one of two graders, both of which only read the answer:
+Each workload uses one of four graders, all of which only read the answer:
 
 - `structured_json`: the answer must contain a JSON object with every
   `required_fields` key, and each key named in `field_types` must have that
   type (`str`, `int`, `float`, `bool`, `list` or `dict`).
 - `prose_reasoning`: `expected_answer_pattern` is a case-insensitive regex
   searched in the answer. Anchor it with `^` when the answer must come first.
+- `needle_at_depth`: the `needle` sentence is planted in the context filler
+  at `depth`, from 0 (the start) to 1 (just before `base_prompt`), and the
+  answer must contain `needle_value`, ignoring case. The filler grows with the
+  context tier, so a needle found at 2k but missed at 16k points at truncation
+  or a smaller context limit than advertised. `needle_value` must appear in
+  `needle` and must not appear in `base_prompt` or the filler, so the answer
+  cannot find it anywhere else.
+- `json_schema`: the answer's JSON (the whole answer, a fenced block, or the
+  outermost object or array) must satisfy `schema`. The supported keywords are
+  `type`, `enum`, `required`, `properties`, `additionalProperties` (`true` or
+  `false`), `items` (one schema), `minLength`/`maxLength` and
+  `minimum`/`maximum`, plus the annotations `title`, `description`,
+  `examples`, `default`, `$schema` and `$comment`. `integer` accepts `2.0`, and
+  `true` is never a number or equal to `1`.
 
 The rules are strict on purpose:
 
 - `code_completion` workloads are refused, because grading one runs code from
   the pack. A pack, or a manifest that embeds one, can never run code.
-- Unknown keys, unknown type names, regexes that do not compile, duplicate ids
-  and ids that reuse a built-in catalog id are errors, not warnings.
+- Unknown keys, unknown type names, regexes that do not compile, schema
+  keywords outside the subset (`$ref`, `pattern`, `oneOf` and so on), duplicate
+  ids and ids that reuse a built-in catalog id are errors, not warnings. A
+  grader that skipped what it cannot check would pass answers it should fail.
 - A workload's effective version is its declared version plus a digest of its
   content, for example `1+9f89871460bb`. Editing a prompt or grader without
   bumping `version` still changes it, so resume never reuses an answer graded
