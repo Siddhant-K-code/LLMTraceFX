@@ -222,8 +222,10 @@ def fake_amdsmi_module(
         ),
         amdsmi_get_gpu_process_list=call(
             "amdsmi_get_gpu_process_list",
-            processes
-            if processes is not None
-            else [{"name": "python", "pid": 7}, {"name": "python", "pid": 3}],
+            (
+                processes
+                if processes is not None
+                else [{"name": "python", "pid": 7}, {"name": "python", "pid": 3}]
+            ),
         ),
     )

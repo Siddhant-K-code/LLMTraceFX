@@ -179,8 +179,7 @@ def _counter(
         "columns": ["offset_ms", "accumulator", "driver_timestamp_ns"],
         "provenance": MetricProvenance.MEASURED_NATIVE.value,
         "values": [
-            [_ms(poll.offset_ms), poll.accumulator, poll.timestamp_ns]
-            for poll in polls
+            [_ms(poll.offset_ms), poll.accumulator, poll.timestamp_ns] for poll in polls
         ],
     }
 

@@ -100,7 +100,9 @@ def test_energy_is_accumulator_delta_times_resolution() -> None:
     assert device["sampled_power_integral"] is None
     assert device["sampled_power_refused_reason"] == "not_sampled_by_source"
     assert evidence["attribution"]["status"] == "no_foreign_process_observed"
-    assert evidence["highlights"]["gpu_energy"]["value"] == pytest.approx(300.0, abs=1e-3)
+    assert evidence["highlights"]["gpu_energy"]["value"] == pytest.approx(
+        300.0, abs=1e-3
+    )
 
 
 def test_a_32_bit_wrap_within_the_power_bound_is_counted() -> None:
@@ -159,9 +161,15 @@ def test_a_step_long_enough_to_hide_a_whole_wrap_is_refused() -> None:
 @pytest.mark.parametrize(
     ("device", "max_samples", "reason"),
     [
-        (FakeAmdDevice(energy_error_calls=frozenset({1})), 100_000, "counter_call_failed"),
         (
-            FakeAmdDevice(energy_error_calls=frozenset({12}), energy_error="no_permission"),
+            FakeAmdDevice(energy_error_calls=frozenset({1})),
+            100_000,
+            "counter_call_failed",
+        ),
+        (
+            FakeAmdDevice(
+                energy_error_calls=frozenset({12}), energy_error="no_permission"
+            ),
             100_000,
             "counter_no_permission",
         ),
@@ -286,11 +294,17 @@ def test_module_backend_reads_units_as_documented() -> None:
         ("amdsmi_get_energy_count", AmdSmiStatus.NOT_SUPPORTED, "not_supported"),
         ("amdsmi_get_energy_count", AmdSmiStatus.NO_PERM, "no_permission"),
         ("amdsmi_get_energy_count", AmdSmiStatus.OUT_OF_RESOURCES, "call_failed"),
-        ("amdsmi_get_gpu_process_list", AmdSmiStatus.OUT_OF_RESOURCES, "list_truncated"),
+        (
+            "amdsmi_get_gpu_process_list",
+            AmdSmiStatus.OUT_OF_RESOURCES,
+            "list_truncated",
+        ),
         ("amdsmi_get_gpu_process_list", 999, "call_failed"),
     ],
 )
-def test_module_backend_maps_status_codes(function: str, status: int, reason: str) -> None:
+def test_module_backend_maps_status_codes(
+    function: str, status: int, reason: str
+) -> None:
     backend = AmdsmiModuleBackend(fake_amdsmi_module(errors={function: int(status)}))
 
     call = (
@@ -319,7 +333,9 @@ def test_module_backend_init_failures_are_typed(status: int, state: str) -> None
     assert excinfo.value.state == state
 
 
-def test_missing_amdsmi_package_is_extra_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_amdsmi_package_is_extra_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setitem(sys.modules, "amdsmi", None)
 
     with pytest.raises(NvmlUnavailable) as excinfo:

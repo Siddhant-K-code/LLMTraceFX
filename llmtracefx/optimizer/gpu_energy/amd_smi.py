@@ -227,9 +227,7 @@ class AmdsmiModuleBackend:
 
     def compute_partition(self, index: int) -> str:
         return str(
-            self._query(
-                self._smi.amdsmi_get_gpu_compute_partition, self._handle(index)
-            )
+            self._query(self._smi.amdsmi_get_gpu_compute_partition, self._handle(index))
         ).strip()
 
     def running_pids(self, index: int) -> tuple[int, ...]:
