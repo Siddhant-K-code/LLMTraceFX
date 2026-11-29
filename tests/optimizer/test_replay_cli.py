@@ -161,6 +161,7 @@ WEKA = str(FIXTURES / "weka_small.jsonl")
 OTEL = str(FIXTURES / "otel_genai_small.jsonl")
 BURST_SESSIONS = str(FIXTURES / "burstgpt_sessions_small.csv")
 AZURE = str(FIXTURES / "azure_copilot_agent_small.jsonl")
+BAILIAN = str(FIXTURES / "bailian_small.jsonl")
 
 
 def test_validate_reports_session_trace_timing(
@@ -192,6 +193,15 @@ def test_validate_reports_session_trace_timing(
     assert "sessions starting before their date: 1" in out
     assert "unresolved: prefix_sharing, request_content" in out
     assert "secret" not in out
+    assert _run(["replay", "validate", BAILIAN, "--format", "bailian"]) == 0
+    out = capsys.readouterr().out
+    assert "sessions: 3, turns per session median 1, max 3" in out
+    assert "2 not_before_start_no_recorded_end" in out
+    assert "unresolved: cached_tokens, request_end, request_type" in out
+    assert "11 unique of 16; reusable prefix tokens at most 36.7%" in out
+    argv = ["replay", "validate", BAILIAN, "--format", "bailian", "--block-size"]
+    assert _run([*argv, "32"]) == 1
+    assert "Bailian traces use 16-token blocks" in capsys.readouterr().err
 
 
 def test_plan_writes_session_trace_schedules(tmp_path: Path) -> None:

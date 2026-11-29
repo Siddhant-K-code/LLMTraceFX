@@ -342,3 +342,36 @@ def test_only_cached_token_formats_record_cached_tokens() -> None:
     document = build_schedule(OTEL, Selection(), salt="s").to_document()
     assert "recorded_cached_prompt_tokens" not in document["summary"]
     assert "recorded_cached_prompt_tokens" not in document["requests"][0]
+
+
+BAILIAN = parse_trace(FIXTURES / "bailian_small.jsonl", "bailian")
+
+
+def test_bailian_later_turns_repeat_their_session_prefix() -> None:
+    schedule = build_schedule(BAILIAN, Selection(time_scale=2.0), salt="s")
+    requests = schedule.requests
+    assert [r.source_line for r in requests] == [1, 3, 5, 2, 4]
+    assert [r.arrival_offset_s for r in requests] == [0.0, None, None, 1.0, 6.0]
+    assert [r.delay_s for r in requests] == [None] * 5
+    assert [r.not_before_offset_s for r in requests] == [None, 4.5, 6.0, None, None]
+    prompts = list(schedule.prompts())
+    assert [word_count(p) for p in prompts] == [40, 56, 70, 20, 32]
+    words = [p.split() for p in prompts]
+    assert words[1][:32] == words[0][:32] and words[1][32] != words[0][32]
+    assert words[2][:48] == words[1][:48]
+    # Line 4 holds ids 1 and 0 in the other order: shared bytes, no shared
+    # prefix, so no reuse is counted for it.
+    assert words[4][:16] == words[0][16:32]
+    assert [r.reused_blocks for r in requests] == [0, 2, 3, 0, 0]
+    document = schedule.to_document()
+    reuse = document["summary"]["prefix_reuse"]
+    assert reuse["blocks_reused"] == 5
+    assert reuse["reusable_tokens_upper_bound"] == 80
+    assert "whole prefix was already seen" in reuse["basis"]
+    assert "history" not in document["prompts"]
+    assert document["prompts"]["block_size"] == 16
+    assert document["sessions"]["upstream"]["commit"].startswith("5f7439c")
+    assert [
+        r.source_line
+        for r in build_schedule(BAILIAN, Selection(max_sessions=1), salt="s").requests
+    ] == [1, 3, 5]

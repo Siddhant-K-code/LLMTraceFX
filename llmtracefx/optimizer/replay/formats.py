@@ -1,6 +1,6 @@
 """Strict parsers for production arrival traces.
 
-Eight formats are read, each checked against its upstream definition:
+Nine formats are read, each checked against its upstream definition:
 
 ``mooncake``
     kvcache-ai/Mooncake ``FAST25-release/traces/*.jsonl`` and
@@ -116,6 +116,25 @@ Eight formats are read, each checked against its upstream definition:
     recorded as unresolved. Raw session, turn and message ids are never
     kept.
 
+``bailian``
+    The Qwen Bailian usage traces (alibaba-edu/qwen-bailian-usagetraces-anon
+    ``README.md`` and ``docs/qa-context-growth-pattern.md`` at commit
+    ``5f7439c51ec248a0c585f7d90a41a6f57773b912``). One JSON object per line
+    with exactly ``chat_id``, ``parent_chat_id`` (``-1`` for a root),
+    ``timestamp`` (seconds from the start of the trace), ``input_length``,
+    ``output_length``, ``type``, ``turn`` and ``hash_ids`` (one id per
+    16-token block, numbered across the whole file). A request and the
+    requests that follow its ``parent_chat_id`` links form one session in
+    ``turn`` order, as in AIPerf's ``bailian_trace`` loader at
+    ``ebcdc98ad69388b86564e25bc1a6976fc50051a7``. A parent must come on an
+    earlier line, have no other follow-up and sit one ``turn`` before it.
+    Each row is the whole request, history included, so a later turn is sent
+    as one prompt of its ``input_length`` and its ``hash_ids`` give the
+    prefix it shares with earlier turns. The trace records no completion
+    time, so a later turn waits for the previous one, then is sent not before
+    its own ``timestamp``. It records no cached token count, so that is
+    recorded as unresolved. Raw chat ids are never kept.
+
 Mooncake publishes no multi-turn format: its FAST25 ``conversation_trace``
 uses the plain four-field schema with no session field, so it replays as a
 ``mooncake`` trace.
@@ -152,6 +171,7 @@ AIPERF_MULTI_TURN = "aiperf-multi-turn"
 WEKA = "weka"
 OTEL_GENAI = "otel-genai"
 AZURE_COPILOT_AGENT = "azure-copilot-agent"
+BAILIAN = "bailian"
 TRACE_FORMATS = (
     MOONCAKE,
     BURSTGPT,
@@ -161,9 +181,17 @@ TRACE_FORMATS = (
     WEKA,
     OTEL_GENAI,
     AZURE_COPILOT_AGENT,
+    BAILIAN,
 )
 SESSION_FORMATS = frozenset(
-    {AIPERF_MULTI_TURN, WEKA, OTEL_GENAI, BURSTGPT_SESSIONS, AZURE_COPILOT_AGENT}
+    {
+        AIPERF_MULTI_TURN,
+        WEKA,
+        OTEL_GENAI,
+        BURSTGPT_SESSIONS,
+        AZURE_COPILOT_AGENT,
+        BAILIAN,
+    }
 )
 """Formats replayed as sessions: a later request waits for the previous one."""
 CACHED_TOKEN_FORMATS = frozenset({AZURE_COPILOT_AGENT})
@@ -222,16 +250,33 @@ AZURE_COPILOT_AGENT_UPSTREAM = {
 """The GitHub Copilot coding agent trace schema and the loader whose call end
 (timestamp plus duration_ms) is used."""
 
+BAILIAN_UPSTREAM = {
+    "repository": "alibaba-edu/qwen-bailian-usagetraces-anon",
+    "commit": "5f7439c51ec248a0c585f7d90a41a6f57773b912",
+    "spec": "README.md#data-specification-of-the-traces",
+    "faq": "docs/qa-context-growth-pattern.md",
+    "sessions": {
+        "repository": "ai-dynamo/aiperf",
+        "commit": "ebcdc98ad69388b86564e25bc1a6976fc50051a7",
+        "loader": "src/aiperf/dataset/loader/bailian_trace.py",
+    },
+}
+"""The Bailian trace schema, and the AIPerf loader whose session grouping
+(parent_chat_id links, turn order) is used."""
+
 SESSION_UPSTREAMS = {
     AIPERF_MULTI_TURN: AIPERF_UPSTREAM,
     WEKA: WEKA_UPSTREAM,
     OTEL_GENAI: OTEL_GENAI_UPSTREAM,
     BURSTGPT_SESSIONS: BURSTGPT_UPSTREAM,
     AZURE_COPILOT_AGENT: AZURE_COPILOT_AGENT_UPSTREAM,
+    BAILIAN: BAILIAN_UPSTREAM,
 }
 
 MOONCAKE_BLOCK_SIZE = 512
 """Tokens per hash block in the published Mooncake traces."""
+BAILIAN_BLOCK_SIZE = 16
+"""Tokens per hash block in the published Bailian traces."""
 
 _MAX_LINE_BYTES = 16 * 1024 * 1024
 _MAX_SESSION_LINE_BYTES = 64 * 1024 * 1024
@@ -242,6 +287,18 @@ _MAX_UINT64 = 2**64 - 1
 MAX_BLOCK_SIZE = 1 << 16
 
 _MOONCAKE_KEYS = frozenset({"timestamp", "input_length", "output_length", "hash_ids"})
+_BAILIAN_KEYS = frozenset(
+    {
+        "chat_id",
+        "parent_chat_id",
+        "timestamp",
+        "input_length",
+        "output_length",
+        "type",
+        "turn",
+        "hash_ids",
+    }
+)
 
 BURSTGPT_REQUIRED_COLUMNS = ("Timestamp", "Request tokens", "Response tokens")
 BURSTGPT_OPTIONAL_COLUMNS = (
@@ -552,10 +609,19 @@ def parse_trace(
         raise TraceFormatError(
             f"unknown trace format {fmt!r}; expected one of {', '.join(TRACE_FORMATS)}"
         )
-    if fmt != MOONCAKE and block_size != MOONCAKE_BLOCK_SIZE:
+    if (
+        fmt != MOONCAKE
+        and block_size != MOONCAKE_BLOCK_SIZE
+        and not (fmt == BAILIAN and block_size == BAILIAN_BLOCK_SIZE)
+    ):
         raise TraceFormatError(
             "--block-size applies to the mooncake format only"
             + ("; a Weka trace declares its block_size" if fmt == WEKA else "")
+            + (
+                f"; Bailian traces use {BAILIAN_BLOCK_SIZE}-token blocks"
+                if fmt == BAILIAN
+                else ""
+            )
         )
     if exclude_failed and fmt not in (
         BURSTGPT,
@@ -595,6 +661,8 @@ def parse_trace(
             result = _parse_otel_genai(lines, label, exclude_failed)
         elif fmt == AZURE_COPILOT_AGENT:
             result = _parse_azure_copilot_agent(lines, label, exclude_failed)
+        elif fmt == BAILIAN:
+            result = _parse_bailian(lines, label)
         else:
             result = _parse_aiperf_single_turn(lines, label)
     entries, rows_total, origin_s, extra = result
@@ -619,6 +687,7 @@ _TIMESTAMP_UNITS = {
     WEKA: "s",
     OTEL_GENAI: "ns",
     AZURE_COPILOT_AGENT: "iso8601",
+    BAILIAN: "s",
 }
 
 
@@ -679,11 +748,14 @@ def _require_non_decreasing(
 class _BlockIndex:
     """Check that each hash id names one block, as a shared prefix needs.
 
-    An id must always sit at the same position after the same id, and a
-    partial last block must always have the same length.
+    A partial last block must always have the same length. When ids are
+    chained to their prefix, as in Mooncake and Weka, an id must also always
+    sit at the same position after the same id. Bailian hashes each block's
+    content alone, so the same id may sit anywhere.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, chained: bool = True) -> None:
+        self._chained = chained
         self._position: dict[int, int] = {}
         self._predecessor: dict[int, int | None] = {}
         self._partial_length: dict[int, int] = {}
@@ -695,21 +767,24 @@ class _BlockIndex:
         position = self._position
         predecessor = self._predecessor
         partial_length = self._partial_length
+        chained = self._chained
         last = len(hash_ids) - 1
         for index, block in enumerate(hash_ids):
-            before = hash_ids[index - 1] if index else None
-            seen_at = position.setdefault(block, index)
-            if seen_at != index:
-                raise TraceFormatError(
-                    f"{where}: hash_id {block} is at block {index} here and at "
-                    f"block {seen_at} elsewhere, so it cannot name a shared prefix"
-                )
-            seen_after = predecessor.setdefault(block, before)
-            if seen_after != before:
-                raise TraceFormatError(
-                    f"{where}: hash_id {block} follows {before} here and "
-                    f"{seen_after} elsewhere, so it cannot name a shared prefix"
-                )
+            if chained:
+                before = hash_ids[index - 1] if index else None
+                seen_at = position.setdefault(block, index)
+                if seen_at != index:
+                    raise TraceFormatError(
+                        f"{where}: hash_id {block} is at block {index} here and "
+                        f"at block {seen_at} elsewhere, so it cannot name a "
+                        "shared prefix"
+                    )
+                seen_after = predecessor.setdefault(block, before)
+                if seen_after != before:
+                    raise TraceFormatError(
+                        f"{where}: hash_id {block} follows {before} here and "
+                        f"{seen_after} elsewhere, so it cannot name a shared prefix"
+                    )
             if index == last and last_length < block_size:
                 known = partial_length.setdefault(block, last_length)
                 if known != last_length or block in self._full_block:
@@ -2088,6 +2163,138 @@ def _parse_azure_copilot_agent(
         {
             "sessions": len(sessions),
             "excluded": {reason: n for reason, n in excluded.items() if n},
+            "details": details,
+        },
+    )
+
+
+_BAILIAN_UNRESOLVED = {
+    "cached_tokens": (
+        "Bailian records no cached token count; hash_ids give only a derived "
+        "upper bound on prefix reuse"
+    ),
+    "request_end": (
+        "no completion time is recorded, so the idle gap between turns is "
+        "unknown and a later turn is sent not before its own timestamp"
+    ),
+    "request_type": (
+        "type is counted but not replayed: image, file and search requests are "
+        "sent as text prompts of their input_length"
+    ),
+}
+
+
+@dataclass(slots=True)
+class _BailianChat:
+    session: int
+    turn: int
+    followed: bool = False
+
+
+def _parse_bailian(lines: _HashingLines, label: str) -> _ParseResult:
+    sessions: list[list[_Request]] = []
+    chats: dict[int, _BailianChat] = {}
+    types: dict[str, int] = {}
+    blocks = _BlockIndex(chained=False)
+    previous: float | None = None
+    for line, row in _json_rows(lines, label):
+        where = f"{label}:{line}"
+        keys = set(row)
+        if keys != _BAILIAN_KEYS:
+            detail = []
+            if missing := sorted(_BAILIAN_KEYS - keys):
+                detail.append(f"missing {', '.join(missing)}")
+            if unknown := sorted(keys - _BAILIAN_KEYS):
+                detail.append(f"unknown {', '.join(unknown)}")
+            raise TraceFormatError(
+                f"{where}: a Bailian row has exactly chat_id, parent_chat_id, "
+                "timestamp, input_length, output_length, type, turn and hash_ids "
+                f"({'; '.join(detail)})"
+            )
+        chat_id = _int_field(row, "chat_id", where, minimum=0)
+        if chat_id in chats:
+            raise TraceFormatError(
+                f"{where}: chat_id {chat_id} appears on an earlier line"
+            )
+        parent_id = _int_field(row, "parent_chat_id", where, minimum=-1)
+        turn = _int_field(row, "turn", where, minimum=1)
+        arrival_s = _seconds(row, "timestamp", where)
+        _require_non_decreasing(arrival_s, previous, where, "timestamp")
+        previous = arrival_s
+        input_length = _int_field(row, "input_length", where, minimum=1)
+        output_length = _int_field(row, "output_length", where, minimum=1)
+        kind = row["type"]
+        if not isinstance(kind, str) or not kind:
+            raise TraceFormatError(f"{where}: type must be a non-empty string")
+        hash_ids = _hash_id_list(row, where)
+        expected_blocks = -(-input_length // BAILIAN_BLOCK_SIZE)
+        if len(hash_ids) != expected_blocks:
+            raise TraceFormatError(
+                f"{where}: hash_ids has {len(hash_ids)} blocks but input_length "
+                f"{input_length} needs {expected_blocks} blocks of "
+                f"{BAILIAN_BLOCK_SIZE} tokens"
+            )
+        last_length = input_length - (expected_blocks - 1) * BAILIAN_BLOCK_SIZE
+        blocks.check(hash_ids, last_length, BAILIAN_BLOCK_SIZE, where)
+        if parent_id == -1:
+            if turn != 1:
+                raise TraceFormatError(
+                    f"{where}: a root request (parent_chat_id -1) must be turn 1, "
+                    f"got {turn}"
+                )
+            session = len(sessions)
+            sessions.append([])
+        else:
+            parent = chats.get(parent_id)
+            if parent is None:
+                raise TraceFormatError(
+                    f"{where}: parent_chat_id {parent_id} does not appear on an "
+                    "earlier line, so the session cannot be rebuilt; keep each "
+                    "session whole when cutting a trace"
+                )
+            if parent.followed:
+                raise TraceFormatError(
+                    f"{where}: chat_id {parent_id} already has a follow-up; a "
+                    "session that branches cannot be replayed one request at "
+                    "a time"
+                )
+            if turn != parent.turn + 1:
+                raise TraceFormatError(
+                    f"{where}: turn {turn} follows turn {parent.turn} of "
+                    f"parent_chat_id {parent_id}; expected {parent.turn + 1}"
+                )
+            parent.followed = True
+            session = parent.session
+        chats[chat_id] = _BailianChat(session=session, turn=turn)
+        types[kind] = types.get(kind, 0) + 1
+        sessions[session].append(
+            _Request(
+                line=line,
+                position=0,
+                start=arrival_s,
+                end=None,
+                input_tokens=input_length,
+                output_tokens=output_length,
+                hash_ids=hash_ids,
+            )
+        )
+    if not sessions:
+        raise TraceFormatError(f"{label}: the trace has no rows")
+    entries, timing = _session_entries(sessions, 1)
+    details: dict[str, Any] = {
+        "session_key": "parent_chat_id links walked to a root (parent_chat_id -1)",
+        "hash_id_scope": "global: hash ids are numbered across the whole file",
+        "request_types": dict(sorted(types.items())),
+        "later_requests": timing,
+        "unresolved": dict(_BAILIAN_UNRESOLVED),
+    }
+    return (
+        tuple(entries),
+        len(entries),
+        entries[0].arrival_s,
+        {
+            "sessions": len(sessions),
+            "block_size": BAILIAN_BLOCK_SIZE,
             "details": details,
         },
     )

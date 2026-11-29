@@ -879,3 +879,109 @@ def test_azure_copilot_agent_keeps_a_call_without_a_cached_count(
     trace = parse_trace(path, "azure-copilot-agent")
     assert [e.cached_tokens for e in trace.entries] == [None]
     assert trace.details["recorded_cached_prompt_tokens"]["calls_without_it"] == 1
+
+
+BAILIAN = FIXTURES / "bailian_small.jsonl"
+
+
+def test_bailian_sessions_follow_parent_links() -> None:
+    trace = parse_trace(BAILIAN, "bailian")
+    assert trace.timestamp_unit == "s"
+    assert trace.block_size == 16
+    assert trace.rows_total == 5
+    assert trace.sessions == 3
+    assert trace.origin_s == 0.0
+    entries = trace.entries
+    assert [(e.line, e.session, e.turn, e.line_turn) for e in entries] == [
+        (1, 0, 0, 0),
+        (3, 0, 1, 0),
+        (5, 0, 2, 0),
+        (2, 1, 0, 0),
+        (4, 2, 0, 0),
+    ]
+    assert [e.arrival_s for e in entries] == [0.0, 0.0, 0.0, 0.5, 3.0]
+    assert [e.input_tokens for e in entries] == [40, 56, 70, 20, 32]
+    assert [e.output_tokens for e in entries] == [10, 8, 12, 5, 6]
+    # Line 4 holds ids 1 and 0 at other positions than line 1: Bailian hashes
+    # each block's content alone.
+    assert entries[4].hash_ids == (1, 0)
+    assert {e.block_scope for e in entries} == {None}
+    assert {e.cached_tokens for e in entries} == {None}
+    assert [e.delay_s for e in entries] == [None] * 5
+    assert [e.not_before_s for e in entries] == [None, 2.25, 3.0, None, None]
+    details = trace.details
+    assert details["request_types"] == {"image": 1, "search": 1, "text": 3}
+    assert details["later_requests"] == {
+        "delay_after_recorded_end": 0,
+        "not_before_start_after_overlap": 0,
+        "not_before_start_no_recorded_end": 2,
+    }
+    assert set(details["unresolved"]) == {
+        "cached_tokens",
+        "request_end",
+        "request_type",
+    }
+    source = json.dumps(trace.source_dict())
+    assert source.count("5f7439c51ec248a0c585f7d90a41a6f57773b912") == 1
+    assert "bailian_trace.py" in source
+
+
+def _bailian_row(**fields: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "chat_id": 0,
+        "parent_chat_id": -1,
+        "timestamp": 0.0,
+        "input_length": 20,
+        "output_length": 5,
+        "type": "text",
+        "turn": 1,
+        "hash_ids": [0, 1],
+    }
+    row.update(fields)
+    return row
+
+
+def _child(**fields: Any) -> dict[str, Any]:
+    child = {"chat_id": 1, "parent_chat_id": 0, "turn": 2, "hash_ids": [0, 2]}
+    return _bailian_row(**{**child, **fields})
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        ([{**_bailian_row(), "session_id": 1}], "unknown session_id"),
+        ([{k: v for k, v in _bailian_row().items() if k != "turn"}], "missing turn"),
+        ([_bailian_row(), _bailian_row(hash_ids=[3, 4])], "chat_id 0 appears"),
+        ([_bailian_row(), _child(parent_chat_id=7)], "parent_chat_id 7 does not"),
+        ([_child(), _bailian_row()], "parent_chat_id 0 does not"),
+        (
+            [_bailian_row(), _child(), _child(chat_id=2, hash_ids=[0, 3])],
+            "chat_id 0 already has a follow-up",
+        ),
+        ([_bailian_row(), _child(turn=3)], "expected 2"),
+        ([_bailian_row(turn=2)], "must be turn 1"),
+        ([_bailian_row(timestamp=1.0), _child(timestamp=0.5)], "goes backwards"),
+        ([_bailian_row(timestamp="0")], "non-negative number of seconds"),
+        ([_bailian_row(input_length=40)], "needs 3 blocks of 16"),
+        ([_bailian_row(input_length=0, hash_ids=[])], "input_length must be"),
+        ([_bailian_row(type="")], "type must be a non-empty string"),
+        (
+            [_bailian_row(), _child(input_length=24, hash_ids=[0, 1])],
+            "names a 8-token block here",
+        ),
+    ],
+)
+def test_bailian_refusals(
+    tmp_path: Path, rows: list[dict[str, Any]], message: str
+) -> None:
+    path = _write(tmp_path, "".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(TraceFormatError, match=message):
+        parse_trace(path, "bailian")
+
+
+def test_bailian_refuses_block_size_and_exclude_failed() -> None:
+    with pytest.raises(TraceFormatError, match="16-token blocks"):
+        parse_trace(BAILIAN, "bailian", block_size=32)
+    assert parse_trace(BAILIAN, "bailian", block_size=16).block_size == 16
+    with pytest.raises(TraceFormatError, match="--exclude-failed applies"):
+        parse_trace(BAILIAN, "bailian", exclude_failed=True)

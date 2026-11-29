@@ -37,6 +37,7 @@ from .artifact import (
     write_text,
 )
 from .formats import (
+    BAILIAN,
     MOONCAKE,
     MOONCAKE_BLOCK_SIZE,
     TRACE_FORMATS,
@@ -101,7 +102,7 @@ def _add_trace_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Tokens per hash_ids block for mooncake traces (default "
             f"{MOONCAKE_BLOCK_SIZE}, as in the published Mooncake traces). A "
-            "Weka trace declares its own block_size"
+            "Weka trace declares its own block_size and a Bailian trace uses 16"
         ),
     )
     parser.add_argument(
@@ -153,8 +154,8 @@ def _add_schedule_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Session traces only (aiperf-multi-turn, weka, otel-genai, "
-            "burstgpt-sessions, azure-copilot-agent): keep only the first N "
-            "sessions after the window"
+            "burstgpt-sessions, azure-copilot-agent, bailian): keep only the "
+            "first N sessions after the window"
         ),
     )
     parser.add_argument(
@@ -409,7 +410,7 @@ def trace_stats(trace: ParsedTrace) -> dict[str, Any]:
     declared = [e.input_tokens for e in entries if e.input_tokens is not None]
     if len(declared) == len(entries):
         stats["input_tokens"] = _distribution(declared)
-    if trace.format in (MOONCAKE, WEKA) and trace.block_size:
+    if trace.format in (MOONCAKE, WEKA, BAILIAN) and trace.block_size:
         reuse = prefix_reuse(entries, trace.block_size)
         blocks = sum(len(e.hash_ids or ()) for e in entries)
         reusable = sum(tokens for _, tokens in reuse)
@@ -417,7 +418,7 @@ def trace_stats(trace: ParsedTrace) -> dict[str, Any]:
             "provenance": MetricProvenance.DERIVED.value,
             "basis": (
                 "whole trace, unbounded cache, block-aligned reuse"
-                if trace.format == MOONCAKE
+                if trace.format in (MOONCAKE, BAILIAN)
                 else "within each conversation, unbounded cache, block-aligned "
                 "reuse; tokens past the last hashed block are never counted"
             ),

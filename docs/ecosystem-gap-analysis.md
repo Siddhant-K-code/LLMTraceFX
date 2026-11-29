@@ -639,6 +639,29 @@ and 6 with zero prompt or completion tokens. Kept calls record 21.9 billion
 cached of 24.9 billion prompt tokens. 173 sessions in that file start
 before its `date`, some in January, so `validate` counts them.
 
+`--format bailian` reads the Qwen Bailian usage traces
+(`alibaba-edu/qwen-bailian-usagetraces-anon` README at `5f7439c`). Each line
+is a request, and `parent_chat_id` links a request to the one before it, as
+in AIPerf's `bailian_trace` loader (`ai-dynamo/aiperf` at `ebcdc98`). In all
+four files at that commit a parent comes earlier in the file, has at most one
+follow-up and sits one `turn` before it, so a parent link that breaks any of
+these is refused. `input_length` includes the earlier turns, so each request
+is one prompt of its declared length. `hash_ids` name 16-token blocks by their
+content alone: in `qwen_traceA_blksz_16.jsonl` the same id appears at
+different positions, so the Mooncake position and predecessor checks do not
+apply, and prefix reuse now counts a block only when its whole prefix was seen
+earlier. That leaves Mooncake and Weka, whose ids are chained, unchanged and
+lowers the traceA estimate from 58.1% to 58.0% and traceB from 54.6% to 53.8%.
+The trace has no request end and no cached tokens, so later turns wait for
+the previous one and their own start, and both are recorded as unresolved.
+
+| File at `5f7439c` | Requests | Sessions | Max turns | Reusable prefix, at most |
+|---|---|---|---|---|
+| `qwen_coder_blksz_16.jsonl` | 43,011 | 26,406 | 54 | 66.5% |
+| `qwen_thinking_blksz_16.jsonl` | 10,812 | 9,612 | 16 | 46.2% |
+| `qwen_traceA_blksz_16.jsonl` | 43,058 | 23,101 | 37 | 58.0% |
+| `qwen_traceB_blksz_16.jsonl` | 172,800 | 172,800 | 1 | 53.8% |
+
 ### Evidence viewer Space
 
 `spaces/evidence-viewer/` is a Gradio app for Hugging Face Spaces. It shows a
@@ -1022,6 +1045,10 @@ which `--format azure-copilot-agent` reads, and BurstGPT v2.0 added a
   sessions and keeps each call's recorded cached prompt tokens next to the
   provider's (follow up 14, checked against the
   [spec at `6ada330`](https://github.com/Azure/AzurePublicDataset/blob/6ada3303f998fabc0ce5f7dca2c7cb568e4e77d0/GitHubCopilotCodingAgentDataset2026.md)).
+- `replay --format bailian` replays Qwen Bailian usage traces as sessions
+  linked by `parent_chat_id`, with 16-token `hash_ids` for prefix sharing
+  (follow up 14, checked against the
+  [README at `5f7439c`](https://github.com/alibaba-edu/qwen-bailian-usagetraces-anon/blob/5f7439c51ec248a0c585f7d90a41a6f57773b912/README.md#data-specification-of-the-traces)).
 - GenAI cache and reasoning token attributes: `export otlp` writes
   `gen_ai.usage.cache_read.input_tokens`,
   `gen_ai.usage.cache_write.input_tokens` and
@@ -1297,9 +1324,9 @@ Ranked by value to the evidence model against cost:
     See "Built from this refresh".
 14. **Azure Copilot agent traces, Bailian traces and BurstGPT sessions in
     `replay` (M, M, S).** These are the newest public traces with sessions
-    and cached token counts. **BurstGPT sessions and Azure Copilot agent
-    traces built** as `--format burstgpt-sessions` and
-    `--format azure-copilot-agent`; Bailian is open.
+    and cached token counts. **Built** as `--format burstgpt-sessions`,
+    `--format azure-copilot-agent` and `--format bailian`. See "Built from
+    this refresh".
 15. **Benchmark Report v0.2 export (M).** llm-d uses it to compare harnesses,
     so it is a route into that tooling.
 16. **Client and server token reconciliation, and cost per token in sweeps

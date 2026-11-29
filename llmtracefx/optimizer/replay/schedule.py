@@ -49,6 +49,7 @@ from .formats import (
     AIPERF_MULTI_TURN,
     AIPERF_UPSTREAM,
     AZURE_COPILOT_AGENT,
+    BAILIAN,
     BURSTGPT,
     BURSTGPT_SESSIONS,
     CACHED_TOKEN_FORMATS,
@@ -472,6 +473,11 @@ _PREFIX_FORMATS = {
         "numbers ids per conversation; an upper bound that assumes an "
         "unbounded cache and block-aligned reuse"
     ),
+    BAILIAN: (
+        "leading hash_ids whose whole prefix was already seen earlier in the "
+        "selected requests, since Bailian hashes each block's content alone; "
+        "an upper bound that assumes an unbounded cache and block-aligned reuse"
+    ),
 }
 
 
@@ -523,6 +529,12 @@ def _structure(trace_format: str) -> str:
         )
     if trace_format == OTEL_GENAI:
         return "none: each prompt is seeded by its span; no prefix sharing is inferred"
+    if trace_format == BAILIAN:
+        return (
+            "hash_ids: each block id maps to fixed text, so shared ids share "
+            "bytes; a later turn that repeats its session's earlier ids starts "
+            "with the same text"
+        )
     if trace_format == AZURE_COPILOT_AGENT:
         return (
             "none: each prompt is seeded by its call; calls of a session share "
@@ -640,20 +652,28 @@ def _require_whole_sessions(
 def prefix_reuse(
     entries: Sequence[TraceEntry], block_size: int
 ) -> list[tuple[int, int]]:
-    """Leading blocks per entry already seen earlier, and their token count."""
-    seen: set[tuple[int | None, int]] = set()
+    """Leading blocks per entry already seen earlier, and their token count.
+
+    A block counts only when the whole prefix up to it was seen, so ids that
+    name a block's content alone, as in Bailian, are matched as a prefix.
+    """
+    roots: dict[int | None, int] = {}
+    children: dict[tuple[int, int], int] = {}
     result: list[tuple[int, int]] = []
     for entry in entries:
         reused = reusable = 0
-        scope = entry.block_scope
-        keys = [(scope, block) for block in entry.hash_ids or ()]
+        node = roots.setdefault(entry.block_scope, -1 - len(roots))
+        matching = True
         input_tokens = entry.input_tokens or 0
-        for position, key in enumerate(keys):
-            if key not in seen:
-                break
-            reused += 1
-            reusable += min(block_size, input_tokens - position * block_size)
-        seen.update(keys)
+        for position, block in enumerate(entry.hash_ids or ()):
+            child = children.get((node, block))
+            if child is None:
+                matching = False
+                child = children[(node, block)] = len(children)
+            elif matching:
+                reused += 1
+                reusable += min(block_size, input_tokens - position * block_size)
+            node = child
         result.append((reused, reusable))
     return result
 
