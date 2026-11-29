@@ -577,8 +577,9 @@ rejects before dispatch, such as an over-long prompt, ends no span, so
 `failed_requests` stays unresolved and `gate` does not use these files. Spans
 without a finish reason and all spans of `n > 1` requests (SGLang traces a
 prefix-cache warmup for those that looks like a sample) are listed there too.
-A span with no output token keeps only `e2e_ms` and `inference_time_ms`. The model comes from `gen_ai.response.model`; `--model`
-fills it in when no span names it and is refused if it differs. Spans from a
+A span with no output token keeps only `e2e_ms` and `inference_time_ms`.
+The model comes from `gen_ai.response.model`; `--model` fills it in when no
+span names it and is refused if it differs. Spans from a
 prefill or decode server of a disaggregated deployment are not mapped.
 
 Imported artifacts work with `gate` only. Gate N baseline imports against N
