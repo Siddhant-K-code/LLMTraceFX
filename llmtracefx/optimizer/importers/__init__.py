@@ -2,8 +2,9 @@
 
 ``import_benchmark_file`` reads a ``vllm bench serve --save-result`` JSON file,
 an AIPerf ``profile_export_aiperf.json`` file, one benchmark from a GuideLLM
-``benchmarks.json`` report or one run from a SGLang ``bench_serving`` JSONL
-file and returns an :class:`ImportedBenchmark`.
+``benchmarks.json`` report, one run from a SGLang ``bench_serving`` JSONL
+file or a ``trtllm-bench --report_json`` file and returns an
+:class:`ImportedBenchmark`.
 ``import_aiperf_records_file`` reads AIPerf's per-request
 ``profile_export.jsonl`` with its summary and computes the statistics itself.
 The perf gate accepts the written artifact. Only the standard library is
@@ -37,6 +38,7 @@ from .artifact import (
     SERVER_REPORTED,
     SGLANG_BENCH_TOOL,
     SUPPORTED_TOOLS,
+    TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
     BenchmarkImportError,
     ImportedArtifactError,
@@ -53,6 +55,7 @@ from .artifact import (
 )
 from .guidellm import import_guidellm, looks_like_guidellm_report
 from .sglang_bench import import_sglang_bench, looks_like_sglang_bench
+from .trtllm_bench import import_trtllm_bench, looks_like_trtllm_bench
 from .vllm_bench import import_vllm_bench, looks_like_vllm_bench
 
 __all__ = [
@@ -68,6 +71,7 @@ __all__ = [
     "SERVER_REPORTED",
     "SGLANG_BENCH_TOOL",
     "SUPPORTED_TOOLS",
+    "TRTLLM_BENCH_TOOL",
     "VLLM_BENCH_TOOL",
     "BenchmarkImportError",
     "ImportedArtifactError",
@@ -90,12 +94,14 @@ _TOOL_LABELS = {
     AIPERF_TOOL: "an AIPerf profile_export_aiperf.json file",
     GUIDELLM_TOOL: "a GuideLLM benchmarks.json report",
     SGLANG_BENCH_TOOL: "a SGLang bench_serving --output-file JSONL file",
+    TRTLLM_BENCH_TOOL: "a trtllm-bench --report_json file",
 }
 _COMMANDS = {
     VLLM_BENCH_TOOL: "vllm-bench",
     AIPERF_TOOL: "aiperf",
     GUIDELLM_TOOL: "guidellm",
     SGLANG_BENCH_TOOL: "sglang-bench",
+    TRTLLM_BENCH_TOOL: "trtllm-bench",
 }
 _SELECTABLE = (GUIDELLM_TOOL, SGLANG_BENCH_TOOL)
 
@@ -116,6 +122,8 @@ def _detected_tool(data: object) -> str | None:
         return AIPERF_TOOL
     if looks_like_guidellm_report(data):
         return GUIDELLM_TOOL
+    if looks_like_trtllm_bench(data):
+        return TRTLLM_BENCH_TOOL
     return None
 
 
@@ -138,24 +146,31 @@ def _records_hint(path: Path) -> str:
 
 
 def import_benchmark_file(
-    path: str | Path, tool: str, *, benchmark: int | None = None
+    path: str | Path,
+    tool: str,
+    *,
+    benchmark: int | None = None,
+    concurrency: int | None = None,
 ) -> ImportedBenchmark:
     """Read one source file written by ``tool`` and map it.
 
     ``benchmark`` picks one benchmark from a GuideLLM report or one run from
     a SGLang JSONL file that holds several; other tools write one run per
-    file and refuse it.
+    file and refuse it. ``concurrency`` declares the ``--concurrency`` a
+    trtllm-bench run used, which its report does not record.
 
     Raises :class:`BenchmarkImportError` when the file is unreadable,
     malformed, from another tool, of an unsupported schema, or mixes runs.
     """
-    if tool not in (VLLM_BENCH_TOOL, AIPERF_TOOL, GUIDELLM_TOOL, SGLANG_BENCH_TOOL):
+    if tool not in _COMMANDS:
         raise BenchmarkImportError(f"unsupported tool {tool!r}")
     if benchmark is not None and tool not in _SELECTABLE:
         raise BenchmarkImportError(
             "--benchmark applies only to GuideLLM reports and SGLang "
             "bench_serving files"
         )
+    if concurrency is not None and tool != TRTLLM_BENCH_TOOL:
+        raise BenchmarkImportError("--concurrency applies only to trtllm-bench")
     path = Path(path)
     raw, text = _read_source(path)
     if looks_like_aiperf_records(text):
@@ -190,6 +205,14 @@ def import_benchmark_file(
                 filename=path.name,
                 importer_version=version_,
                 run=benchmark,
+            )
+        if tool == TRTLLM_BENCH_TOOL:
+            return import_trtllm_bench(
+                data,
+                sha256=sha256,
+                filename=path.name,
+                importer_version=version_,
+                concurrency=concurrency,
             )
         if tool == GUIDELLM_TOOL:
             return import_guidellm(

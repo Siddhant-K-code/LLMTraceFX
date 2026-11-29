@@ -35,6 +35,10 @@ SGLang bench_serving does not write a failed request count. With
 counts ``failed_requests`` as entries minus completed requests and labels
 that total ``derived``.
 
+trtllm-bench writes no report when a request fails, and reports token counts
+as per-request averages. LLMTraceFX records ``failed_requests`` as 0 and the
+token totals as average times requests, and labels those totals ``derived``.
+
 The optional ``speculative`` section holds the speculative decoding
 acceptance a tool read from the server's own counters (``vllm bench serve``
 does this). Those values are server side and cover every request the server
@@ -78,12 +82,14 @@ AIPERF_TOOL = "aiperf"
 GUIDELLM_TOOL = "guidellm"
 AIPERF_RECORDS_TOOL = "aiperf-records"
 SGLANG_BENCH_TOOL = "sglang-bench-serving"
+TRTLLM_BENCH_TOOL = "trtllm-bench"
 SUPPORTED_TOOLS = (
     VLLM_BENCH_TOOL,
     AIPERF_TOOL,
     AIPERF_RECORDS_TOOL,
     GUIDELLM_TOOL,
     SGLANG_BENCH_TOOL,
+    TRTLLM_BENCH_TOOL,
 )
 SLO_TARGETS = ("ttft_ms", "tpot_ms", "e2e_ms")
 
@@ -178,15 +184,30 @@ METRIC_DIRECTIONS: dict[str, dict[str, str]] = {
         "request_goodput": HIGHER_IS_BETTER,
         "slo_attainment": HIGHER_IS_BETTER,
     },
+    TRTLLM_BENCH_TOOL: {
+        "request_latency_ms": LOWER_IS_BETTER,
+        "ttft_ms": LOWER_IS_BETTER,
+        "tpot_ms": LOWER_IS_BETTER,
+        "generation_throughput_per_user": HIGHER_IS_BETTER,
+        "request_throughput": HIGHER_IS_BETTER,
+        "output_throughput": HIGHER_IS_BETTER,
+        "total_token_throughput": HIGHER_IS_BETTER,
+        "output_throughput_per_gpu": HIGHER_IS_BETTER,
+        "batch_full_output_throughput": HIGHER_IS_BETTER,
+        "output_throughput_per_user": HIGHER_IS_BETTER,
+    },
 }
 
 # Statistics LLMTraceFX computes itself are ``derived``; everything else in
 # an imported artifact was computed or reported by the source tool.
 _METRIC_PROVENANCE = {AIPERF_RECORDS_TOOL: DERIVED}
 _TOTAL_PROVENANCE = {AIPERF_RECORDS_TOOL: DERIVED}
-# Totals LLMTraceFX counts itself from per-request lists in the source file.
+# Totals LLMTraceFX computes itself rather than reads from the source file.
 _DERIVED_TOTALS: dict[str, frozenset[str]] = {
     SGLANG_BENCH_TOOL: frozenset({"failed_requests"}),
+    TRTLLM_BENCH_TOOL: frozenset(
+        {"failed_requests", "total_input_tokens", "total_output_tokens"}
+    ),
 }
 # Metrics LLMTraceFX summarises from per-request values the server reported.
 SERVER_METRICS: dict[str, frozenset[str]] = {

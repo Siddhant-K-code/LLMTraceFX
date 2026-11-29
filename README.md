@@ -357,6 +357,7 @@ uv run llmtracefx-optimizer import vllm-bench vllm-result.json --output runs/bas
 uv run llmtracefx-optimizer import aiperf profile_export_aiperf.json --output runs/base-0.json
 uv run llmtracefx-optimizer import guidellm benchmarks.json --benchmark 0 --output runs/base-0.json
 uv run llmtracefx-optimizer import sglang-bench result.jsonl --output runs/base-0.json
+uv run llmtracefx-optimizer import trtllm-bench report.json --concurrency 8 --output runs/base-0.json
 ```
 
 `vllm-bench` reads the file written by `vllm bench serve --save-result`.
@@ -457,6 +458,34 @@ API key, other server settings, prompts and outputs are never copied. Checked ag
 [`b6d4389`](https://github.com/sgl-project/sglang/tree/b6d4389a77970e31817536c3e182256fae6a6f73)
 (v0.5.23).
 
+`trtllm-bench` reads the file `trtllm-bench throughput` or `latency` writes
+with `--report_json`
+([`reporting.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/dataclasses/reporting.py#L433-L645)).
+The report does not record `--concurrency`, so pass the value the run used
+with `--concurrency N` (0 or less for unlimited). Without it the concurrency
+is unresolved and `gate` does not use the file, and a value below the
+report's measured average of concurrent requests is refused. Statistics are
+copied as `imported_derived` in the units trtllm-bench writes:
+`request_latency_ms` and, for streamed runs only, `ttft_ms`, `tpot_ms` and
+`generation_throughput_per_user`, each with p50, p90, p95, p99, minimum,
+maximum and average, plus `request_throughput`, `output_throughput`,
+`total_token_throughput`, `output_throughput_per_gpu` and
+`batch_full_output_throughput`. pN is the value at sorted index
+`int(n * N / 100)`, so p99 is the maximum for 100 or fewer requests
+([`statistics.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/dataclasses/statistics.py#L103-L135)).
+trtllm-bench writes no report when a request fails
+([`asynchronous.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/utils/asynchronous.py#L235-L246)), so
+`failed_requests` is 0, labelled `derived`. The token totals are the reported
+per-request averages times the request count, also `derived`. The load is the
+declared concurrency and the dataset's request count and input and output
+length minimum, maximum and average. When fewer requests completed than the
+dataset held, `--duration` stopped the run
+([`throughput.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/throughput.py#L192-L198)); the report does
+not record the duration, so `gate` does not use the run. Engine and parallel
+settings and the GPU name are kept as run metadata and do not block a
+comparison. A multi-turn request counts once, covering all its turns. Checked
+against TensorRT-LLM [`e6ecd28`](https://github.com/NVIDIA/TensorRT-LLM/tree/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8).
+
 Imported artifacts work with `gate` only. Gate N baseline imports against N
 candidate imports from the same tool, model, endpoint and load, naming a metric
 and statistic:
@@ -468,7 +497,8 @@ uv run llmtracefx-optimizer gate --baseline runs/base --candidate runs/head \
 
 The metric names differ per tool: `ttft_ms.p99` for vLLM bench,
 `time_to_first_token.p99` for AIPerf, `time_to_first_token_ms.p99` for
-GuideLLM and `ttft_ms.p99` for SGLang.
+GuideLLM, `ttft_ms.p99` for SGLang and `request_latency_ms.p99` or
+`ttft_ms.p99` for trtllm-bench.
 
 Runs are comparable only when their total input tokens match, and for latency
 metrics their total output tokens too. Use a fixed dataset and seed, and for
@@ -1589,7 +1619,7 @@ count. Runs must use the same GPUs and attribution status. A successful run
 with no usable value makes the gate inconclusive rather than being dropped.
 
 The baseline and candidate can also be directories of imported vLLM bench,
-AIPerf, GuideLLM or SGLang artifacts (see
+AIPerf, GuideLLM, SGLang or trtllm-bench artifacts (see
 [Import results from other benchmark tools](#import-results-from-other-benchmark-tools)),
 with a metric such as `ttft_ms.p99`.
 

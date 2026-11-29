@@ -78,13 +78,13 @@ research pass and are less thoroughly verified.
     `sweep-api`.**
 
 Importers for `vllm bench serve --save-result` JSON, AIPerf
-`profile_export_aiperf.json`, GuideLLM `benchmarks.json` and SGLang
-`bench_serving` JSONL let users bring existing results into LLMTraceFX without
-rerunning. All four formats carry percentile fields (`p99_ttft_ms`, per metric
-`avg`, `p50`, `p99`, or `percentiles.p99`). These are statistics another tool computed, so they feed
+`profile_export_aiperf.json`, GuideLLM `benchmarks.json`, SGLang
+`bench_serving` JSONL and `trtllm-bench --report_json` let users bring existing
+results into LLMTraceFX without rerunning. All five formats carry percentile
+fields (`p99_ttft_ms`, per metric `avg`, `p50`, `p99`, or `percentiles.p99`). These are statistics another tool computed, so they feed
 the perf gate rather than `compare`, and they carry their own provenance
 labels. See "`import vllm-bench`, `import aiperf` and `import guidellm`"
-below, and `import sglang-bench` after it.
+below, and `import sglang-bench` and `import trtllm-bench` after it.
 
 ## What LLMTraceFX already does that others do not
 
@@ -376,6 +376,33 @@ runs record 0 input tokens ([`serving.py`](https://github.com/sgl-project/sglang
 input throughputs are then left out and the run is unresolved. Output tokens
 are the server's `completion_tokens`, or the requested length when the
 server reported none.
+
+`llmtracefx-optimizer import trtllm-bench <file> [--concurrency N]` reads the
+`--report_json` file `trtllm-bench throughput` or `latency` writes, checked
+against TensorRT-LLM `e6ecd28`. The file is `get_statistics_dict` dumped as
+JSON ([`reporting.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/dataclasses/reporting.py#L433-L645),
+[write](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/__init__.py#L152-L160)) and holds one run. trtllm-bench
+has already converted to ms and per second, so values are copied as written.
+`streaming_metrics` (TTFT, TPOT and per-user generation speed) is written only
+for streamed runs ([`reporting.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/dataclasses/reporting.py#L563-L601)),
+so its presence is the streaming flag. The report does not record
+`--concurrency`, `--duration`, `--beam_width` or sampler options. Concurrency
+comes from `--concurrency` at import, and a declared value below the measured
+`avg_num_concurrent_requests` is refused because requests are timed inside
+the concurrency semaphore
+([`asynchronous.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/utils/asynchronous.py#L105-L110)).
+Without it, concurrency is unresolved and the gate refuses the run. Any task
+error raises before a report is written
+([`asynchronous.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/utils/asynchronous.py#L235-L246)), so
+`failed_requests` is 0 and labelled `derived`. Token totals are
+`avg_input_length` and `avg_output_length` times `num_requests`, also
+`derived`, and refused when the product is not a whole number. Requests cut
+by the `--duration` deadline are dropped from the report
+([`throughput.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/bench/benchmark/throughput.py#L192-L198)), so a report with
+fewer completed requests than `dataset.num_requests` has an unresolved
+duration. The `latency` subcommand writes the same shape and cannot be told
+apart from `throughput`. Engine dtype, quantization, parallel sizes, batch
+limits and the GPU name are run metadata, not part of the gate key.
 
 Imported artifacts go to `gate`, not `compare`. `compare` reads sealed
 `workloads run` directories and only compares systems that ran the identical
@@ -810,16 +837,16 @@ values, not diffed.
 - llm-d's Benchmark Report v0.2.1 is the closest thing to a shared result
   format, with converters from GuideLLM, inference-perf, vLLM bench and AIPerf
   ([`schema.py`](https://github.com/llm-d/llm-d-benchmark/blob/0fb187fbd34d571ee97c2383375a2e3b2491aa40/benchmark-report/llmd_benchmark_report/artifacts/benchmark_report/v0_2/schema.py)).
-- `import` covers vLLM bench, AIPerf, GuideLLM (report versions 1 and 2) and
-  SGLang bench_serving. SGLang's bench now lives in
+- `import` covers vLLM bench, AIPerf, GuideLLM (report versions 1 and 2),
+  SGLang bench_serving and trtllm-bench. SGLang's bench now lives in
   `sglang/benchmark/serving.py`, fetches `/server_info` into its result and
   has a `--cache-report` option
   ([`serving.py`](https://github.com/sgl-project/sglang/blob/b6d4389a77970e31817536c3e182256fae6a6f73/python/sglang/benchmark/serving.py)).
   GuideLLM `benchmarks.json` is version 2
   ([`report.py`](https://github.com/vllm-project/guidellm/blob/c3204f37c5dbd51b5a4f3154c79894d5d2470d21/src/guidellm/benchmark/schemas/report.py#L35-L45))
   and is now read by `import guidellm`; SGLang's JSONL is read by
-  `import sglang-bench`. `trtllm-bench` and `llama-bench -o jsonl` have their
-  own JSON reports.
+  `import sglang-bench` and the `trtllm-bench --report_json` file by
+  `import trtllm-bench`. `llama-bench -o jsonl` has its own JSON report.
 
 #### Trace replay formats
 
@@ -941,6 +968,9 @@ ignores and `--format burstgpt-sessions` groups by.
   `bench_serving` JSONL file, derives failed requests from the
   `--output-details` error list and gates on the copied statistics
   (follow up 10).
+- trtllm-bench import: `import trtllm-bench` reads a `--report_json` file,
+  takes the concurrency the report omits from `--concurrency` and gates on
+  the copied statistics (follow up 10).
 - vLLM bench server timings: `import vllm-bench` reads the per-request
   `server_ttfts` and `server_queue_times` lists that `--save-detailed` writes
   when the server runs with `--enable-per-request-metrics`, and summarises
@@ -1084,7 +1114,8 @@ Ranked by value to the evidence model against cost:
     (M each).** Each brings results users already have into `gate`.
     **GuideLLM built as `import guidellm`** (summary statistics; reading its
     per-request lists is a follow-up). **SGLang bench built as
-    `import sglang-bench`.**
+    `import sglang-bench`.** **`trtllm-bench` built as
+    `import trtllm-bench`.**
 11. **Native Ollama collector (M).** Its `/api/*` responses carry load,
     prompt and eval durations and the new cached count, which the OpenAI
     route drops. **Built as `collect-ollama` and `sweep-ollama`.**

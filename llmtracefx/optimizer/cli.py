@@ -124,6 +124,7 @@ from .importers import (
     AIPERF_TOOL,
     GUIDELLM_TOOL,
     SGLANG_BENCH_TOOL,
+    TRTLLM_BENCH_TOOL,
     VLLM_BENCH_TOOL,
     BenchmarkImportError,
     ImportedBenchmark,
@@ -1048,6 +1049,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         "aiperf": AIPERF_TOOL,
         "guidellm": GUIDELLM_TOOL,
         "sglang-bench": SGLANG_BENCH_TOOL,
+        "trtllm-bench": TRTLLM_BENCH_TOOL,
     }[args.import_command]
     source = Path(args.source)
     records = getattr(args, "records", None)
@@ -1069,7 +1071,10 @@ def _cmd_import(args: argparse.Namespace) -> int:
             raise BenchmarkImportError("--output must not overwrite an input file")
         if records is None:
             imported = import_benchmark_file(
-                source, tool, benchmark=getattr(args, "benchmark", None)
+                source,
+                tool,
+                benchmark=getattr(args, "benchmark", None),
+                concurrency=getattr(args, "concurrency", None),
             )
         else:
             imported = import_aiperf_records_file(source, records, slo=slo)
@@ -3573,8 +3578,8 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser = subparsers.add_parser(
         "import",
         help=(
-            "Convert a saved vLLM bench serve, AIPerf, GuideLLM or SGLang "
-            "bench_serving result into an imported benchmark artifact that "
+            "Convert a saved vLLM bench serve, AIPerf, GuideLLM, SGLang "
+            "bench_serving or trtllm-bench result into an imported benchmark artifact that "
             "`gate` accepts. Values keep "
             "the source tool's provenance; nothing is measured or guessed."
         ),
@@ -3587,6 +3592,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("aiperf", "an AIPerf profile_export_aiperf.json file"),
         ("guidellm", "a GuideLLM benchmarks.json report"),
         ("sglang-bench", "a SGLang bench_serving --output-file JSONL file"),
+        ("trtllm-bench", "a trtllm-bench --report_json file"),
     ):
         import_tool_parser = import_subparsers.add_parser(
             name,
@@ -3640,6 +3646,18 @@ def build_parser() -> argparse.ArgumentParser:
                 help=(
                     "Which run to import, counted from 0, when the file holds "
                     "more than one line (bench_serving appends each run)"
+                ),
+            )
+        if name == "trtllm-bench":
+            import_tool_parser.add_argument(
+                "--concurrency",
+                type=int,
+                default=None,
+                metavar="N",
+                help=(
+                    "The --concurrency the run used, which the report does not "
+                    "record (0 or less for unlimited). Without it the gate "
+                    "will not use the file."
                 ),
             )
         import_tool_parser.set_defaults(func=_cmd_import)
