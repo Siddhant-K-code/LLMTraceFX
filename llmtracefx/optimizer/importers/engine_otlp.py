@@ -129,6 +129,10 @@ class EngineLayout:
     )
     """(How many spans are one of several sequences of a request, the run
     key that counts them, and why their prompt tokens are not summed)."""
+    unique_id_key: str | None = None
+    """An attribute one request span alone should carry; every span whose
+    value another span shares is skipped, with ``shared_id_why``."""
+    shared_id_why: str = ""
     first_token_metrics: tuple[str, ...] = ()
     """Metrics that hold only if the first token was timed as the layout
     describes, which the span does not show; mapped only on confirmation."""
@@ -366,8 +370,20 @@ def import_engine_otlp(
         UNKNOWN: [],
     }
     why: dict[str, Counter[str]] = {SKIPPED: Counter(), UNKNOWN: Counter()}
+
+    def request_id(attributes: Mapping[str, Any]) -> int | str | None:
+        value = attributes.get(layout.unique_id_key or "")
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            return None
+        return value
+
+    ids = Counter(request_id(attributes) for attributes in spans)
     for attributes in spans:
-        kind, reason = layout.outcome(attributes)
+        key = request_id(attributes)
+        if key is not None and ids[key] > 1:
+            kind, reason = SKIPPED, layout.shared_id_why
+        else:
+            kind, reason = layout.outcome(attributes)
         outcomes[kind].append(attributes)
         if kind in why:
             why[kind][reason or "no reason given"] += 1
@@ -945,9 +961,11 @@ TRTLLM_LAYOUT = EngineLayout(
         "per-request values are measured_native.",
         "Only requests that finished with stop or length are summarised; "
         "run.failed_request_spans counts the cancelled and timed out ones.",
-        "The span does not record best_of. With best_of above n, TensorRT-LLM "
-        "samples more candidates than it returns, and the span holds the "
-        "values of the candidate that finished the request.",
+        "The span does not record best_of or beam search. Under beam search "
+        "TensorRT-LLM writes one span per beam, all with the same "
+        "gen_ai.request.id, so spans that share a request id are skipped. "
+        "With sampling and best_of above n, a span holds the values of the "
+        "candidate that finished the request.",
         "The span does not name the server role. Spans that show a "
         "disaggregated deployment are skipped; import the trace of an "
         "aggregated server.",
@@ -964,6 +982,11 @@ TRTLLM_LAYOUT = EngineLayout(
     input_tokens="gen_ai.usage.prompt_tokens",
     output_tokens="gen_ai.usage.completion_tokens",
     outcome=_trtllm_outcome,
+    unique_id_key="gen_ai.request.id",
+    shared_id_why=(
+        "share a gen_ai.request.id with another span (one span per beam under "
+        "beam search, or a request id a restarted server reused)"
+    ),
     failed_unresolved=(
         "TensorRT-LLM writes a span only for a request that finished with "
         "perf metrics, so a request that failed or ran without them is not in "

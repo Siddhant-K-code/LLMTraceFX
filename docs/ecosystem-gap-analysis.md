@@ -1237,10 +1237,13 @@ which `--format azure-copilot-agent` reads, and BurstGPT v2.0 added a
   `n > 1` spans carry one candidate's tokens with another's latencies and are
   skipped, as are spans that show a disaggregated deployment: `not_finished`,
   `length` with `max_tokens` 1 as a context server ends
-  ([`llm.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/llmapi/llm.py#L878-L884)),
-  or a nonzero KV cache transfer time. The span names neither the server
-  role nor `best_of`, so a trace should come from an aggregated server. The
-  span names no model, so `--model` is required.
+  ([`llm.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/llmapi/llm.py#L879-L885)),
+  or a nonzero KV cache transfer time. Beam search writes one span per beam
+  with the same request id
+  ([`result.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8/tensorrt_llm/executor/result.py#L731-L740)),
+  so spans that share a request id are skipped. The span names neither the
+  server role nor `best_of`, so a trace should come from an aggregated server.
+  The span names no model, so `--model` is required.
 
 ## Follow ups not built here
 

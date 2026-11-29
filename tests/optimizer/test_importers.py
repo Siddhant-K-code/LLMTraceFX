@@ -2078,7 +2078,6 @@ TRTLLM_OTLP = FIXTURES / "trtllm_otlp.jsonl"
 def trtllm_attributes(**overrides):
     attributes = {
         "gen_ai.request.n": {"intValue": "1"},
-        "gen_ai.request.id": {"stringValue": "1"},
         "gen_ai.usage.prompt_tokens": {"intValue": "10"},
         "gen_ai.usage.completion_tokens": {"intValue": "5"},
         "gen_ai.latency.time_to_first_token": {"doubleValue": 0.1},
@@ -2096,7 +2095,12 @@ def trtllm_trace(tmp_path, *spans, name="llm_request"):
     path.write_text(
         "\n".join(
             json.dumps(
-                otlp_span(attributes, name=name, scope="trt.llm", span_id=f"s{i}")
+                otlp_span(
+                    {"gen_ai.request.id": {"intValue": str(i + 1)}, **attributes},
+                    name=name,
+                    scope="trt.llm",
+                    span_id=f"s{i}",
+                )
             )
             for i, attributes in enumerate(spans)
         )
@@ -2205,6 +2209,23 @@ def test_trtllm_otlp_outcomes(tmp_path, changes, kind, reason):
             "unknown": "request_spans_without_outcome",
         }[kind]
         assert key in imported.run
+
+
+def test_trtllm_otlp_skips_spans_that_share_a_request_id(tmp_path):
+    beam = {"gen_ai.request.id": {"intValue": "7"}}
+    path = trtllm_trace(
+        tmp_path,
+        trtllm_attributes(),
+        trtllm_attributes(**beam),
+        trtllm_attributes(**beam),
+    )
+    imported = import_engine_otlp_file(path, TRTLLM_OTLP_TOOL, model="m")
+
+    assert imported.totals["completed_requests"].value == 1
+    assert imported.totals["total_input_tokens"].value == 10
+    assert imported.metrics["ttft_ms"].sample_count == 1
+    assert imported.run["skipped_request_spans"].startswith("2: ")
+    assert "one span per beam" in imported.unresolved["failed_requests"]
 
 
 def test_trtllm_otlp_refuses_disaggregated_server_and_foreign_spans(tmp_path):

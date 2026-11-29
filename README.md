@@ -606,10 +606,12 @@ stays unresolved and `gate` does not use these files. Spans without a finish
 reason, `n > 1` spans (they mix the candidates' values) and spans that show a
 disaggregated deployment (`not_finished`, `length` with `max_tokens` 1 as a
 context server ends, or a nonzero `gen_ai.latency.kv_cache_transfer_time`)
-are listed there too. The span names neither the server role nor `best_of`,
-so import the trace of an aggregated server, and note that with `best_of`
-above `n` a span holds the candidate that finished the request. The span
-does not name the model, so `--model` is required.
+are listed there too. Beam search writes one span per beam with the same
+`gen_ai.request.id`, so spans that share a request id are skipped as well.
+The span names neither the server role nor `best_of`, so import the trace of
+an aggregated server, and note that with sampling and `best_of` above `n` a
+span holds the candidate that finished the request. The span does not name
+the model, so `--model` is required.
 
 Imported artifacts work with `gate` only. Gate N baseline imports against N
 candidate imports from the same tool, model, endpoint and load, naming a metric
