@@ -108,9 +108,9 @@ def _add_trace_arguments(parser: argparse.ArgumentParser) -> None:
         "--exclude-failed",
         action="store_true",
         help=(
-            "BurstGPT: drop rows with 0 request or 0 response tokens. OTel "
-            "GenAI: drop failed inference spans. Either way, count them by "
-            "reason instead of refusing the trace"
+            "BurstGPT (both formats): drop rows with 0 request or 0 response "
+            "tokens. OTel GenAI: drop failed inference spans. Either way, "
+            "count them by reason instead of refusing the trace"
         ),
     )
 
@@ -151,8 +151,8 @@ def _add_schedule_arguments(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help=(
-            "Session traces only (aiperf-multi-turn, weka, otel-genai): keep "
-            "only the first N sessions after the window"
+            "Session traces only (aiperf-multi-turn, weka, otel-genai, "
+            "burstgpt-sessions): keep only the first N sessions after the window"
         ),
     )
     parser.add_argument(
@@ -160,14 +160,20 @@ def _add_schedule_arguments(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         dest="models",
-        help="BurstGPT only: keep rows whose Model matches exactly. Repeatable.",
+        help=(
+            "BurstGPT only: keep rows whose Model matches exactly. Repeatable. "
+            "With burstgpt-sessions it must keep whole sessions"
+        ),
     )
     parser.add_argument(
         "--log-type",
         action="append",
         default=[],
         dest="log_types",
-        help="BurstGPT only: keep rows whose Log Type matches exactly. Repeatable.",
+        help=(
+            "BurstGPT only: keep rows whose Log Type matches exactly. "
+            "Repeatable. With burstgpt-sessions it must keep whole sessions"
+        ),
     )
     parser.add_argument(
         "--prompt-salt",
@@ -458,6 +464,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             "  later requests: "
             + ", ".join(f"{count} {basis}" for basis, count in later.items())
         )
+    unresolved = details.get("unresolved")
+    if unresolved:
+        print(f"  unresolved: {', '.join(unresolved)}")
     skipped = details.get("skipped_spans")
     if skipped:
         print(

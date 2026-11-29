@@ -16,6 +16,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "replay"
 MOONCAKE = FIXTURES / "mooncake_small.jsonl"
 BURST_V1 = FIXTURES / "burstgpt_v1_small.csv"
 BURST_V3 = FIXTURES / "burstgpt_v3_small.csv"
+BURST_SESSIONS = FIXTURES / "burstgpt_sessions_small.csv"
 AIPERF = FIXTURES / "aiperf_single_turn.jsonl"
 
 
@@ -249,6 +250,75 @@ def test_burstgpt_every_row_excluded_is_refused(tmp_path: Path) -> None:
     text = "Timestamp,Request tokens,Response tokens\n1,0,0\n"
     with pytest.raises(TraceFormatError, match="every row was excluded"):
         parse_trace(_write(tmp_path, text, "t.csv"), "burstgpt", exclude_failed=True)
+
+
+def test_burstgpt_sessions_group_by_session_id_and_time_later_turns() -> None:
+    with pytest.raises(TraceFormatError, match="--exclude-failed"):
+        parse_trace(BURST_SESSIONS, "burstgpt-sessions")
+    trace = parse_trace(BURST_SESSIONS, "burstgpt-sessions", exclude_failed=True)
+    assert trace.rows_total == 7
+    assert trace.excluded == {EXCLUDED_ZERO_RESPONSE: 1}
+    assert trace.sessions == 3
+    assert trace.origin_s == 5.0
+    entries = trace.entries
+    # The API row is a session of its own; line 6 failed and is not a turn.
+    assert [e.line for e in entries] == [2, 3, 5, 8, 4, 7]
+    assert [e.session for e in entries] == [0, 1, 1, 1, 2, 2]
+    assert [e.turn for e in entries] == [0, 0, 1, 2, 0, 1]
+    assert [e.arrival_s for e in entries] == [5.0, 10.0, 10.0, 10.0, 11.0, 11.0]
+    assert [e.delay_s for e in entries] == [None, None, 1.5, None, None, 2.0]
+    assert [e.not_before_s for e in entries] == [None, None, None, 14.25, None, None]
+    assert [e.model for e in entries][4:] == ["GPT-4", "ChatGPT"]
+    assert entries[0].log_type == "API log"
+    details = trace.details
+    assert details["rows_without_session_id"] == 1
+    assert details["request_end"] == "Timestamp plus Elapsed time"
+    assert details["later_requests"] == {
+        "delay_after_recorded_end": 2,
+        "not_before_start_after_overlap": 1,
+        "not_before_start_no_recorded_end": 0,
+    }
+    assert set(details["unresolved"]) == {"cached_tokens", "prefix_sharing"}
+    source = trace.source_dict()
+    assert source["upstream"]["commit"].startswith("d895a53")
+    assert source["upstream"]["release"] == "v2.0"
+    assert "c-secret" not in json.dumps(source)
+
+
+def test_burstgpt_sessions_needs_session_id_column() -> None:
+    with pytest.raises(TraceFormatError, match="needs the Session ID column"):
+        parse_trace(BURST_V1, "burstgpt-sessions", exclude_failed=True)
+
+
+def test_burstgpt_sessions_crlf_without_elapsed_time(tmp_path: Path) -> None:
+    text = (
+        "Timestamp,Session ID,Request tokens,Response tokens\r\n"
+        "1,a,10,2\r\n2,a,20,3\r\n"
+    )
+    trace = parse_trace(_write(tmp_path, text, "t.csv"), "burstgpt-sessions")
+    assert [e.not_before_s for e in trace.entries] == [None, 2.0]
+    assert trace.details["request_end"] is None
+    assert "request_end" in trace.details["unresolved"]
+    assert trace.details["later_requests"]["not_before_start_no_recorded_end"] == 1
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "message"),
+    [
+        ("-1", "Elapsed time must be"),
+        ("", "Elapsed time must be"),
+        ("9" * 20, "Elapsed time is out of range"),
+    ],
+)
+def test_burstgpt_sessions_refuses_bad_elapsed_time(
+    tmp_path: Path, elapsed: str, message: str
+) -> None:
+    text = (
+        "Timestamp,Session ID,Elapsed time,Request tokens,Response tokens\n"
+        f"1,a,{elapsed},2,3\n"
+    )
+    with pytest.raises(TraceFormatError, match=message):
+        parse_trace(_write(tmp_path, text, "t.csv"), "burstgpt-sessions")
 
 
 def test_aiperf_single_turn_fixture() -> None:

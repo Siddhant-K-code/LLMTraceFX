@@ -159,6 +159,7 @@ def test_validate_and_plan_a_multi_turn_trace(
 
 WEKA = str(FIXTURES / "weka_small.jsonl")
 OTEL = str(FIXTURES / "otel_genai_small.jsonl")
+BURST_SESSIONS = str(FIXTURES / "burstgpt_sessions_small.csv")
 
 
 def test_validate_reports_session_trace_timing(
@@ -174,6 +175,11 @@ def test_validate_reports_session_trace_timing(
     assert "7 read, 4 replayable" in out
     assert "skipped spans: 1 (no gen_ai.operation.name), 1 execute_tool" in out
     assert "hash blocks" not in out
+    argv = ["replay", "validate", BURST_SESSIONS, "--format", "burstgpt-sessions"]
+    assert _run([*argv, "--exclude-failed"]) == 0
+    out = capsys.readouterr().out
+    assert "sessions: 3, turns per session median 2, max 3" in out
+    assert "unresolved: cached_tokens, prefix_sharing" in out
 
 
 def test_plan_writes_session_trace_schedules(tmp_path: Path) -> None:

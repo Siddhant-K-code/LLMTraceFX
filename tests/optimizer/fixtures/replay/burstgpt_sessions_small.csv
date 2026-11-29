@@ -1,0 +1,8 @@
+Timestamp,Session ID,Elapsed time,Model,Request tokens,Response tokens,Total tokens,Log Type
+5.0,,3,ChatGPT,40,10,50,API log
+10.0,c-secret-1,2,ChatGPT,100,20,120,Conversation log
+11.0,c-secret-2,1,GPT-4,50,5,55,Conversation log
+13.5,c-secret-1,1,ChatGPT,140,30,170,Conversation log
+14.0,c-secret-1,0,ChatGPT,180,0,180,Conversation log
+14.0,c-secret-2,2,ChatGPT,70,9,79,Conversation log
+14.25,c-secret-1,1,ChatGPT,200,15,215,Conversation log
