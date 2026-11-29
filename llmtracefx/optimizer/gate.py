@@ -14,8 +14,8 @@ the groups, because they are usually what the pull request changed.
 
 The gate also accepts imported benchmark artifacts written by
 ``llmtracefx-optimizer import``. Their values are summary statistics that
-vLLM bench, AIPerf, GuideLLM, SGLang bench_serving or trtllm-bench
-computed, or that
+vLLM bench, AIPerf, GuideLLM, SGLang bench_serving, trtllm-bench or
+llama-bench computed, or that
 LLMTraceFX computed from AIPerf's per-request records, so the metric names one statistic
 (``ttft_ms.p99``), each imported file counts as one run, and imported
 artifacts are never mixed with records or with another tool's imports.
@@ -52,6 +52,7 @@ from .importers.artifact import (
     AIPERF_RECORDS_TOOL,
     HIGHER_IS_BETTER,
     IMPORTED_BENCHMARK_KIND,
+    LLAMA_BENCH_TOOL,
     MAX_IMPORTED_ARTIFACT_BYTES,
     METRIC_DIRECTIONS,
     SERVER_METRICS,
@@ -64,6 +65,7 @@ from .importers.artifact import (
     parse_json_document,
 )
 from .importers.guidellm import looks_like_guidellm_report
+from .importers.llama_bench import looks_like_llama_bench
 from .importers.sglang_bench import looks_like_sglang_bench
 from .importers.trtllm_bench import looks_like_trtllm_bench
 from .importers.vllm_bench import looks_like_vllm_bench
@@ -292,6 +294,7 @@ def _read_input(file: Path) -> GateInput:
         (looks_like_guidellm_report, "guidellm"),
         (lambda _: looks_like_sglang_bench(text), "sglang-bench"),
         (looks_like_trtllm_bench, "trtllm-bench"),
+        (lambda _: looks_like_llama_bench(text), "llama-bench"),
     ):
         if looks_like(data):
             raise GateInputError(
@@ -302,8 +305,8 @@ def _read_input(file: Path) -> GateInput:
         record = ExperimentRecord.from_json(text)
     except SchemaValidationError as exc:
         raise GateInputError(
-            f"{file}: {exc} (raw vllm bench, AIPerf, GuideLLM, SGLang or "
-            "trtllm-bench results must be "
+            f"{file}: {exc} (raw vllm bench, AIPerf, GuideLLM, SGLang, "
+            "trtllm-bench or llama-bench results must be "
             "converted with `llmtracefx-optimizer import` first)"
         ) from exc
     try:
@@ -484,6 +487,7 @@ _EXAMPLE_METRIC = {
     "guidellm": "time_to_first_token_ms.p99 or requests_per_second.mean",
     SGLANG_BENCH_TOOL: "ttft_ms.p99 or request_throughput.value",
     TRTLLM_BENCH_TOOL: "request_latency_ms.p99 or output_throughput.value",
+    LLAMA_BENCH_TOOL: "tokens_per_second.mean or repetition_time_ms.mean",
 }
 # Failed requests count as missed SLOs in goodput, so a run with failures
 # still has a faithful goodput value.

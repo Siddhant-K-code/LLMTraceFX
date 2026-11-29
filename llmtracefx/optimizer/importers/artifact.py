@@ -39,6 +39,10 @@ trtllm-bench writes no report when a request fails, and reports token counts
 as per-request averages. LLMTraceFX records ``failed_requests`` as 0 and the
 token totals as average times requests, and labels those totals ``derived``.
 
+llama-bench repeats one test on a single sequence and writes per-repetition
+times. LLMTraceFX counts each repetition as one completed request, so every
+``llama-bench`` total (repetitions, tokens and duration) is ``derived``.
+
 The optional ``speculative`` section holds the speculative decoding
 acceptance a tool read from the server's own counters (``vllm bench serve``
 does this). Those values are server side and cover every request the server
@@ -83,6 +87,7 @@ GUIDELLM_TOOL = "guidellm"
 AIPERF_RECORDS_TOOL = "aiperf-records"
 SGLANG_BENCH_TOOL = "sglang-bench-serving"
 TRTLLM_BENCH_TOOL = "trtllm-bench"
+LLAMA_BENCH_TOOL = "llama-bench"
 SUPPORTED_TOOLS = (
     VLLM_BENCH_TOOL,
     AIPERF_TOOL,
@@ -90,6 +95,7 @@ SUPPORTED_TOOLS = (
     GUIDELLM_TOOL,
     SGLANG_BENCH_TOOL,
     TRTLLM_BENCH_TOOL,
+    LLAMA_BENCH_TOOL,
 )
 SLO_TARGETS = ("ttft_ms", "tpot_ms", "e2e_ms")
 
@@ -196,12 +202,16 @@ METRIC_DIRECTIONS: dict[str, dict[str, str]] = {
         "batch_full_output_throughput": HIGHER_IS_BETTER,
         "output_throughput_per_user": HIGHER_IS_BETTER,
     },
+    LLAMA_BENCH_TOOL: {
+        "tokens_per_second": HIGHER_IS_BETTER,
+        "repetition_time_ms": LOWER_IS_BETTER,
+    },
 }
 
 # Statistics LLMTraceFX computes itself are ``derived``; everything else in
 # an imported artifact was computed or reported by the source tool.
 _METRIC_PROVENANCE = {AIPERF_RECORDS_TOOL: DERIVED}
-_TOTAL_PROVENANCE = {AIPERF_RECORDS_TOOL: DERIVED}
+_TOTAL_PROVENANCE = {AIPERF_RECORDS_TOOL: DERIVED, LLAMA_BENCH_TOOL: DERIVED}
 # Totals LLMTraceFX computes itself rather than reads from the source file.
 _DERIVED_TOTALS: dict[str, frozenset[str]] = {
     SGLANG_BENCH_TOOL: frozenset({"failed_requests"}),

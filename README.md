@@ -358,6 +358,7 @@ uv run llmtracefx-optimizer import aiperf profile_export_aiperf.json --output ru
 uv run llmtracefx-optimizer import guidellm benchmarks.json --benchmark 0 --output runs/base-0.json
 uv run llmtracefx-optimizer import sglang-bench result.jsonl --output runs/base-0.json
 uv run llmtracefx-optimizer import trtllm-bench report.json --concurrency 8 --output runs/base-0.json
+uv run llmtracefx-optimizer import llama-bench bench.jsonl --benchmark 1 --output runs/base-0.json
 ```
 
 `vllm-bench` reads the file written by `vllm bench serve --save-result`.
@@ -490,6 +491,36 @@ settings and the GPU name are kept as run metadata and do not block a
 comparison. A multi-turn request counts once, covering all its turns. Checked
 against TensorRT-LLM [`e6ecd28`](https://github.com/NVIDIA/TensorRT-LLM/tree/e6ecd280fd1f77cad6496f81a7194afe29f8d5e8).
 
+`llama-bench` reads the file llama.cpp `llama-bench -o json` or `-o jsonl`
+writes
+([`llama-bench.cpp`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L1802-L1851)).
+Each test (for example `pp512` or `tg128`) is one set of settings repeated
+`-r` times on one sequence, and a file usually holds several, so pick one with
+`--benchmark INDEX`, counted from 0. The refusal lists the tests and the
+settings that differ between them. `tokens_per_second` is the mean (`avg_ts`)
+and, with 2 or more repetitions, the sample standard deviation (`stddev_ts`)
+of the per-repetition rates, `(n_prompt + n_gen) / time`, so it is not total
+tokens over total time
+([`llama-bench.cpp`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L1563-L1577)).
+`repetition_time_ms` is `avg_ns` divided by 1e6. Both are `imported_derived`.
+`stddev_ns` is not imported because llama-bench computes it in unsigned
+integers that overflow for long repetitions
+([`llama-bench.cpp`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L102-L118)).
+The importer checks `avg_ns`, `avg_ts`, `stddev_ts` and every `samples_ts`
+value against `samples_ns` and refuses a file where they disagree. llama-bench exits without
+writing a test when a repetition fails
+([`llama-bench.cpp`](https://github.com/ggml-org/llama.cpp/blob/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d/tools/llama-bench/llama-bench.cpp#L2508-L2534)),
+so `failed_requests` is 0, labelled `derived`. Repetitions count as
+completed requests, and the token totals are `n_prompt` and `n_gen` times the
+repetition count, also `derived`. The load is `n_prompt`, `n_gen`, `n_depth`
+and the repetition count. The model id is the model file name without its
+directory plus llama.cpp's model type. The llama.cpp build, thread, batch,
+offload, KV cache and flash attention settings and the CPU and GPU names are
+run metadata and do not block a comparison, so `gate` can compare two builds
+or two settings on the same test. The file does not record warmup, `--numa`,
+`--prio` or `--delay`. Checked against llama.cpp
+[`f8caa5e`](https://github.com/ggml-org/llama.cpp/tree/f8caa5ea30b5775512906ae3b7ee53b21a7a6e1d) (b12535).
+
 Imported artifacts work with `gate` only. Gate N baseline imports against N
 candidate imports from the same tool, model, endpoint and load, naming a metric
 and statistic:
@@ -501,8 +532,8 @@ uv run llmtracefx-optimizer gate --baseline runs/base --candidate runs/head \
 
 The metric names differ per tool: `ttft_ms.p99` for vLLM bench,
 `time_to_first_token.p99` for AIPerf, `time_to_first_token_ms.p99` for
-GuideLLM, `ttft_ms.p99` for SGLang and `request_latency_ms.p99` or
-`ttft_ms.p99` for trtllm-bench.
+GuideLLM, `ttft_ms.p99` for SGLang, `request_latency_ms.p99` or
+`ttft_ms.p99` for trtllm-bench and `tokens_per_second.mean` for llama-bench.
 
 Runs are comparable only when their total input tokens match, and for latency
 metrics their total output tokens too. Use a fixed dataset and seed, and for
@@ -1623,7 +1654,7 @@ count. Runs must use the same GPUs and attribution status. A successful run
 with no usable value makes the gate inconclusive rather than being dropped.
 
 The baseline and candidate can also be directories of imported vLLM bench,
-AIPerf, GuideLLM, SGLang or trtllm-bench artifacts (see
+AIPerf, GuideLLM, SGLang, trtllm-bench or llama-bench artifacts (see
 [Import results from other benchmark tools](#import-results-from-other-benchmark-tools)),
 with a metric such as `ttft_ms.p99`.
 

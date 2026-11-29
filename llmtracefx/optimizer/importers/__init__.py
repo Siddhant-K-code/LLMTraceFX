@@ -3,7 +3,8 @@
 ``import_benchmark_file`` reads a ``vllm bench serve --save-result`` JSON file,
 an AIPerf ``profile_export_aiperf.json`` file, one benchmark from a GuideLLM
 ``benchmarks.json`` report, one run from a SGLang ``bench_serving`` JSONL
-file or a ``trtllm-bench --report_json`` file and returns an
+file, a ``trtllm-bench --report_json`` file or one test from a llama.cpp
+``llama-bench -o json`` or ``-o jsonl`` file and returns an
 :class:`ImportedBenchmark`.
 ``import_aiperf_records_file`` reads AIPerf's per-request
 ``profile_export.jsonl`` with its summary and computes the statistics itself.
@@ -33,6 +34,7 @@ from .artifact import (
     IMPORTED_BENCHMARK_KIND,
     IMPORTED_DERIVED,
     IMPORTED_REPORTED,
+    LLAMA_BENCH_TOOL,
     MAX_IMPORTED_ARTIFACT_BYTES,
     METRIC_DIRECTIONS,
     SERVER_REPORTED,
@@ -54,6 +56,7 @@ from .artifact import (
     read_imported_benchmark,
 )
 from .guidellm import import_guidellm, looks_like_guidellm_report
+from .llama_bench import import_llama_bench, looks_like_llama_bench
 from .sglang_bench import import_sglang_bench, looks_like_sglang_bench
 from .trtllm_bench import import_trtllm_bench, looks_like_trtllm_bench
 from .vllm_bench import import_vllm_bench, looks_like_vllm_bench
@@ -66,6 +69,7 @@ __all__ = [
     "IMPORTED_BENCHMARK_KIND",
     "IMPORTED_DERIVED",
     "IMPORTED_REPORTED",
+    "LLAMA_BENCH_TOOL",
     "MAX_IMPORTED_ARTIFACT_BYTES",
     "METRIC_DIRECTIONS",
     "SERVER_REPORTED",
@@ -95,6 +99,7 @@ _TOOL_LABELS = {
     GUIDELLM_TOOL: "a GuideLLM benchmarks.json report",
     SGLANG_BENCH_TOOL: "a SGLang bench_serving --output-file JSONL file",
     TRTLLM_BENCH_TOOL: "a trtllm-bench --report_json file",
+    LLAMA_BENCH_TOOL: "a llama-bench -o json or -o jsonl file",
 }
 _COMMANDS = {
     VLLM_BENCH_TOOL: "vllm-bench",
@@ -102,8 +107,11 @@ _COMMANDS = {
     GUIDELLM_TOOL: "guidellm",
     SGLANG_BENCH_TOOL: "sglang-bench",
     TRTLLM_BENCH_TOOL: "trtllm-bench",
+    LLAMA_BENCH_TOOL: "llama-bench",
 }
-_SELECTABLE = (GUIDELLM_TOOL, SGLANG_BENCH_TOOL)
+_SELECTABLE = (GUIDELLM_TOOL, SGLANG_BENCH_TOOL, LLAMA_BENCH_TOOL)
+# Tools whose files are read as text: JSONL, or JSON written by llama-bench.
+_TEXT_TOOLS = (SGLANG_BENCH_TOOL, LLAMA_BENCH_TOOL)
 
 
 def importer_version() -> str | None:
@@ -154,9 +162,9 @@ def import_benchmark_file(
 ) -> ImportedBenchmark:
     """Read one source file written by ``tool`` and map it.
 
-    ``benchmark`` picks one benchmark from a GuideLLM report or one run from
-    a SGLang JSONL file that holds several; other tools write one run per
-    file and refuse it. ``concurrency`` declares the ``--concurrency`` a
+    ``benchmark`` picks one benchmark from a GuideLLM report, one run from
+    a SGLang JSONL file or one test from a llama-bench file that holds
+    several; other tools write one run per file and refuse it. ``concurrency`` declares the ``--concurrency`` a
     trtllm-bench run used, which its report does not record.
 
     Raises :class:`BenchmarkImportError` when the file is unreadable,
@@ -166,8 +174,8 @@ def import_benchmark_file(
         raise BenchmarkImportError(f"unsupported tool {tool!r}")
     if benchmark is not None and tool not in _SELECTABLE:
         raise BenchmarkImportError(
-            "--benchmark applies only to GuideLLM reports and SGLang "
-            "bench_serving files"
+            "--benchmark applies only to GuideLLM reports, SGLang "
+            "bench_serving files and llama-bench files"
         )
     if concurrency is not None and tool != TRTLLM_BENCH_TOOL:
         raise BenchmarkImportError("--concurrency applies only to trtllm-bench")
@@ -178,11 +186,13 @@ def import_benchmark_file(
     data: object = None
     if looks_like_sglang_bench(text):
         detected: str | None = SGLANG_BENCH_TOOL
-    elif tool == SGLANG_BENCH_TOOL:
+    elif looks_like_llama_bench(text):
+        detected = LLAMA_BENCH_TOOL
+    elif tool in _TEXT_TOOLS:
         try:
             detected = _detected_tool(parse_json_document(text, str(path)))
         except BenchmarkImportError:
-            detected = None  # Let the SGLang parser report the error.
+            detected = None  # Let the tool's parser report the error.
     else:
         data = parse_json_document(text, str(path))
         detected = _detected_tool(data)
@@ -205,6 +215,14 @@ def import_benchmark_file(
                 filename=path.name,
                 importer_version=version_,
                 run=benchmark,
+            )
+        if tool == LLAMA_BENCH_TOOL:
+            return import_llama_bench(
+                text,
+                sha256=sha256,
+                filename=path.name,
+                importer_version=version_,
+                test=benchmark,
             )
         if tool == TRTLLM_BENCH_TOOL:
             return import_trtllm_bench(

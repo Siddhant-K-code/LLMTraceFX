@@ -14,6 +14,7 @@ from llmtracefx.optimizer.importers import (
     GUIDELLM_TOOL,
     IMPORTED_DERIVED,
     IMPORTED_REPORTED,
+    LLAMA_BENCH_TOOL,
     SERVER_REPORTED,
     SGLANG_BENCH_TOOL,
     TRTLLM_BENCH_TOOL,
@@ -134,10 +135,12 @@ def test_aiperf_v1_7_layout_and_no_secrets():
         ("guidellm_v2.json", GUIDELLM_TOOL),
         ("sglang_bench.jsonl", SGLANG_BENCH_TOOL),
         ("trtllm_bench.json", TRTLLM_BENCH_TOOL),
+        ("llama_bench.jsonl", LLAMA_BENCH_TOOL),
     ],
 )
 def test_artifact_round_trips(tmp_path, fixture, tool):
-    benchmark = 0 if tool in (GUIDELLM_TOOL, SGLANG_BENCH_TOOL) else None
+    selectable = (GUIDELLM_TOOL, SGLANG_BENCH_TOOL, LLAMA_BENCH_TOOL)
+    benchmark = 0 if tool in selectable else None
     imported = import_benchmark_file(FIXTURES / fixture, tool, benchmark=benchmark)
     out = write(tmp_path, imported.to_json(), "artifact.json")
     assert read_imported_benchmark(out).to_dict() == imported.to_dict()
@@ -248,6 +251,14 @@ def trtllm(edit=None) -> dict:
     if edit is not None:
         edit(data)
     return data
+
+
+def llama(edit=None, line: int = 0) -> str:
+    """One llama-bench test as a JSONL line."""
+    data = json.loads((FIXTURES / "llama_bench.jsonl").read_text().splitlines()[line])
+    if edit is not None:
+        edit(data)
+    return json.dumps(data) + "\n"
 
 
 def two_phase_profiling():
@@ -444,6 +455,76 @@ def two_phase_profiling():
         ),
         (TRTLLM_BENCH_TOOL, load("vllm_default.json"), "use `import vllm-bench`"),
         (VLLM_BENCH_TOOL, trtllm(), "use `import trtllm-bench`"),
+        (
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(samples_ts=d["samples_ts"][:4])),
+            "as long as samples_ns",
+        ),
+        (
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(samples_ns=[])),
+            "samples_ns must be a non-empty list",
+        ),
+        (
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d["samples_ns"].__setitem__(0, 0)),
+            "samples_ns must hold integers > 0",
+        ),
+        (
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(avg_ns=d["avg_ns"] + 1)),
+            "avg_ns is not the mean",
+        ),
+        (
+            # Total tokens over total time is a different statistic.
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(avg_ts=2560 * 1e9 / sum(d["samples_ns"]))),
+            "avg_ts is not the mean",
+        ),
+        (
+            # Population instead of sample standard deviation.
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(stddev_ts=d["stddev_ts"] * (4 / 5) ** 0.5)),
+            "stddev_ts is not the sample standard deviation",
+        ),
+        (
+            # A pp512+tg128 test whose rates count only the generated tokens.
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(n_gen=128), line=0),
+            r"samples_ts\[0\] is not",
+        ),
+        (
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(n_prompt=0, n_gen=0)),
+            "n_prompt \\+ n_gen must be at least 1",
+        ),
+        (
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(n_depth=-1)),
+            "n_depth must be an integer >= 0",
+        ),
+        (
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(model_filename="")),
+            "model_filename must be a non-empty string",
+        ),
+        (
+            LLAMA_BENCH_TOOL,
+            llama(lambda d: d.update(n_threads=[12])),
+            "n_threads must be a string, number, boolean or null",
+        ),
+        (LLAMA_BENCH_TOOL, "[\n" + llama(), "unterminated"),
+        (
+            LLAMA_BENCH_TOOL,
+            llama().replace('"stddev_ts": 8.893699', '"stddev_ts": nan'),
+            "inf or nan",
+        ),
+        (LLAMA_BENCH_TOOL, "[{}]", "item 0 is not a llama-bench test"),
+        (LLAMA_BENCH_TOOL, "", "holds no llama-bench test"),
+        (LLAMA_BENCH_TOOL, load("vllm_default.json"), "use `import vllm-bench`"),
+        (VLLM_BENCH_TOOL, llama(), "use `import llama-bench`"),
+        (SGLANG_BENCH_TOOL, llama(), "use `import llama-bench`"),
+        (TRTLLM_BENCH_TOOL, "[" + llama() + "]", "use `import llama-bench`"),
     ],
 )
 def test_refuses_bad_inputs(tmp_path, tool, source, message):
@@ -1069,9 +1150,7 @@ def test_guidellm_unresolved_load_and_bad_index(tmp_path):
 
     with pytest.raises(BenchmarkImportError, match="out of range"):
         import_benchmark_file(FIXTURES / "guidellm_v2.json", GUIDELLM_TOOL, benchmark=2)
-    with pytest.raises(
-        BenchmarkImportError, match="only to GuideLLM reports and SGLang"
-    ):
+    with pytest.raises(BenchmarkImportError, match="only to GuideLLM reports, SGLang"):
         import_benchmark_file(
             FIXTURES / "vllm_default.json", VLLM_BENCH_TOOL, benchmark=0
         )
@@ -1371,6 +1450,147 @@ def test_cli_import_trtllm_bench(tmp_path, capsys):
         cli.main(["import", "trtllm-bench", source])
     assert exc.value.code == 0
     assert "load settings unresolved" in capsys.readouterr().err
+
+
+def test_llama_bench_maps_one_test():
+    imported = import_benchmark_file(
+        FIXTURES / "llama_bench.jsonl", LLAMA_BENCH_TOOL, benchmark=0
+    )
+    assert imported.source.tool == LLAMA_BENCH_TOOL
+    # The llama.cpp build is the engine under test, so it is not the tool
+    # version and the gate can compare builds.
+    assert imported.source.tool_version is None
+    assert imported.run["build_commit"] == "f8caa5e"
+    assert imported.run["build_number"] == "12535"
+    assert (
+        imported.model_id
+        == "Llama-3.2-1B-Instruct-Q4_K_M.gguf (llama 1B Q4_K - Medium)"
+    )
+    assert "/models" not in imported.to_json()
+    assert imported.endpoint == {}
+    assert imported.load == {
+        "n_prompt": 512,
+        "n_gen": 0,
+        "n_depth": 0,
+        "repetitions": 5,
+    }
+    assert imported.load_unresolved == ()
+    totals = {
+        name: (t.value, t.unit, t.provenance) for name, t in imported.totals.items()
+    }
+    assert totals == {
+        "completed_requests": (5, "repetitions", DERIVED),
+        "failed_requests": (0, "repetitions", DERIVED),
+        "total_input_tokens": (2560, "tokens", DERIVED),
+        "total_output_tokens": (0, "tokens", DERIVED),
+        "duration": (pytest.approx(991.122624), "ms", DERIVED),
+    }
+    rate = imported.metrics["tokens_per_second"]
+    assert (rate.unit, rate.direction, rate.provenance) == (
+        "tokens/s",
+        "higher_is_better",
+        IMPORTED_DERIVED,
+    )
+    assert {k: (v.value, v.source_key) for k, v in rate.stats.items()} == {
+        "mean": (2582.954151, "avg_ts"),
+        "std": (8.893699, "stddev_ts"),
+    }
+    time = imported.metrics["repetition_time_ms"]
+    assert time.unit == "ms" and time.direction == "lower_is_better"
+    assert {k: (v.value, v.source_key) for k, v in time.stats.items()} == {
+        "mean": (198.224524, "avg_ns")
+    }
+    assert any("divides by 1e6" in note for note in time.notes)
+    assert imported.run["test"] == "pp512"
+    assert imported.run["cpu_strict"] == "false"
+    assert imported.run["flash_attn"] == "-1"
+    assert "--no-warmup" in imported.run["not_recorded"]
+    assert imported.unmapped_keys == ()
+
+
+def test_llama_bench_json_array_matches_jsonl(tmp_path):
+    lines = (FIXTURES / "llama_bench.jsonl").read_text().splitlines()
+    array = "[\n" + ",\n".join(f"  {line}" for line in lines) + "\n]\n"
+    path = write(tmp_path, array, "bench.json")
+    from_array = import_benchmark_file(path, LLAMA_BENCH_TOOL, benchmark=1)
+    from_lines = import_benchmark_file(
+        FIXTURES / "llama_bench.jsonl", LLAMA_BENCH_TOOL, benchmark=1
+    )
+    strip = lambda item: {**item.to_dict(), "source": None}  # noqa: E731
+    assert strip(from_array) == strip(from_lines)
+    assert from_array.run["test"] == "tg128"
+    assert from_array.totals["total_output_tokens"].value == 640
+
+
+def test_llama_bench_selects_tests_and_lists_differences(tmp_path):
+    path = FIXTURES / "llama_bench.jsonl"
+    with pytest.raises(BenchmarkImportError, match=r"2 tests.*0: pp512; 1: tg128\)"):
+        import_benchmark_file(path, LLAMA_BENCH_TOOL)
+    with pytest.raises(BenchmarkImportError, match="out of range"):
+        import_benchmark_file(path, LLAMA_BENCH_TOOL, benchmark=2)
+    with pytest.raises(BenchmarkImportError, match="only to trtllm-bench"):
+        import_benchmark_file(path, LLAMA_BENCH_TOOL, benchmark=0, concurrency=1)
+    sweep = llama() + llama(
+        lambda d: d.update(
+            n_threads=4, n_depth=4096, split_mode="row", model_filename="/m/b.gguf"
+        )
+    )
+    with pytest.raises(
+        BenchmarkImportError,
+        match=(
+            r"0: pp512 model_filename=Llama-3.2-1B-Instruct-Q4_K_M.gguf "
+            r'n_threads=12 split_mode="layer"; '
+            r'1: pp512 @ d4096 model_filename=b.gguf n_threads=4 split_mode="row"'
+        ),
+    ):
+        import_benchmark_file(write(tmp_path, sweep, "sweep.jsonl"), LLAMA_BENCH_TOOL)
+
+
+def test_llama_bench_single_repetition_and_windows_path(tmp_path):
+    def one_rep(data):
+        data.update(
+            samples_ns=data["samples_ns"][:1],
+            samples_ts=data["samples_ts"][:1],
+            avg_ns=data["samples_ns"][0],
+            avg_ts=1e9 * 512 / data["samples_ns"][0],
+            stddev_ts=0,
+            model_filename="C:\\models\\tiny.gguf",
+            future_field="x",
+        )
+
+    imported = import_benchmark_file(write(tmp_path, llama(one_rep)), LLAMA_BENCH_TOOL)
+    # llama-bench writes 0 for one repetition; that is not a measured spread.
+    assert set(imported.metrics["tokens_per_second"].stats) == {"mean"}
+    assert imported.load["repetitions"] == 1
+    assert imported.model_id == "tiny.gguf (llama 1B Q4_K - Medium)"
+    assert imported.unmapped_keys == ("future_field",)
+
+
+def test_artifact_reader_refuses_relabelled_llama_bench_totals():
+    imported = import_benchmark_file(
+        FIXTURES / "llama_bench.jsonl", LLAMA_BENCH_TOOL, benchmark=0
+    )
+    for name in ("completed_requests", "duration"):
+        bad = imported.to_dict()
+        bad["totals"][name]["provenance"] = IMPORTED_REPORTED
+        with pytest.raises(ImportedArtifactError):
+            ImportedBenchmark.from_dict(bad)
+
+
+def test_cli_import_llama_bench(tmp_path, capsys):
+    out = tmp_path / "artifact.json"
+    source = str(FIXTURES / "llama_bench.jsonl")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(
+            ["import", "llama-bench", source, "--benchmark", "1", "--output", str(out)]
+        )
+    assert exc.value.code == 0
+    assert read_imported_benchmark(out).load["n_gen"] == 128
+    assert "tokens_per_second [tokens/s]" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["import", "llama-bench", source])
+    assert exc.value.code == 2
+    assert "--benchmark INDEX" in capsys.readouterr().err
 
 
 SERVER_TTFTS = [0.18342, 0.21197, 0.19026, 0.17951, 0.20088, 0.18873, 0.19745, 0.18419]
