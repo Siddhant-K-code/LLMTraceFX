@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import jsonschema
 import pytest
 
 from llmtracefx.optimizer import cli
@@ -26,6 +25,14 @@ from llmtracefx.optimizer.load.sweep import (
     sweep_document,
     sweep_plan_document,
 )
+
+# jsonschema is not a declared dependency. It arrives with the legacy extra,
+# which CI and `make install-dev` install. Without it, the shared checks keep
+# the unit assertions and the dedicated schema test below skips visibly.
+try:
+    import jsonschema
+except ImportError:  # pragma: no cover - depends on installed extras
+    jsonschema = None
 
 SCHEMA = json.loads(
     (
@@ -112,12 +119,27 @@ def _aggregate(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def _assert_valid(report: dict[str, Any]) -> None:
-    jsonschema.Draft202012Validator(SCHEMA).validate(report)
+    if jsonschema is not None:
+        jsonschema.Draft202012Validator(SCHEMA).validate(report)
     aggregate = _aggregate(report)
     for (group, field), units in EXPECTED_UNITS.items():
         stats = aggregate.get(group, {}).get(field)
         if stats is not None:
             assert stats["units"] == units, (group, field)
+
+
+def test_reports_validate_against_upstream_schema(tmp_path: Path) -> None:
+    validator = pytest.importorskip("jsonschema").Draft202012Validator(SCHEMA)
+    closed = _sweep(tmp_path / "closed", _sender())
+    rate = _sweep(
+        tmp_path / "rate",
+        _sender(prompt_tokens=None, output_tokens=None),
+        points=build_points(request_rates=[200.0], seed=3),
+        mode="request_rate",
+    )
+    for sweep in (closed, rate):
+        for point in build_benchmark_reports(sweep).points:
+            validator.validate(point.report)
 
 
 def test_closed_loop_points_map_to_valid_reports(tmp_path: Path) -> None:
