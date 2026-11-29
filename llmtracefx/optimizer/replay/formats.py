@@ -108,6 +108,7 @@ import re
 import stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from operator import attrgetter
 from pathlib import Path
 from typing import IO, Any
 
@@ -724,7 +725,12 @@ def _parse_burstgpt(
     log_type_at = index.get("Log Type")
     session_at = index.get("Session ID")
     elapsed_at = index.get("Elapsed time")
-    groups: dict[str | int, list[_Request]] = {}
+    # Only rows with a Session ID go through the dict; real files hold
+    # millions of rows without one.
+    by_session_id: dict[str, _OpenSession] = {}
+    session_count = 0
+    rows_without_session_id = 0
+    timing = _later_counts()
     entries: list[TraceEntry] = []
     excluded: dict[str, int] = {}
     first_excluded_line: int | None = None
@@ -798,22 +804,38 @@ def _parse_burstgpt(
                 end = arrival_s + float(elapsed_text)
                 if not math.isfinite(end) or end > _MAX_EXACT_INT:
                     raise TraceFormatError(f"{where}: Elapsed time is out of range")
-            # A row without a Session ID is its own session. Its key is the
-            # line number, an int, so it never collides with a Session ID.
+            # Timestamp never decreases, so numbering sessions by their first
+            # kept row orders them by start, as _session_entries does. A row
+            # without a Session ID is its own session.
             session_id = row[session_at]
-            key: str | int = session_id if session_id else line
-            groups.setdefault(key, []).append(
-                _Request(
+            state = by_session_id.get(session_id) if session_id else None
+            delay_s = not_before_s = None
+            if state is None:
+                state = _OpenSession(index=session_count, start=arrival_s)
+                session_count += 1
+                if session_id:
+                    by_session_id[session_id] = state
+                else:
+                    rows_without_session_id += 1
+            else:
+                delay_s, not_before_s = _later_timing(state.end, arrival_s, 1, timing)
+            entries.append(
+                TraceEntry(
                     line=line,
-                    position=0,
-                    start=arrival_s,
-                    end=end,
+                    arrival_s=state.start,
                     input_tokens=request,
                     output_tokens=response,
                     model=model,
                     log_type=log_type,
+                    session=state.index,
+                    turn=state.turns,
+                    line_turn=0,
+                    delay_s=delay_s,
+                    not_before_s=not_before_s,
                 )
             )
+            state.turns += 1
+            state.end = end
             continue
         entries.append(
             TraceEntry(
@@ -837,7 +859,7 @@ def _parse_burstgpt(
             "a failed request. Pass --exclude-failed to drop and count them, or "
             "use a BurstGPT_without_fails file"
         )
-    if not entries and not groups:
+    if not entries:
         raise TraceFormatError(f"{label}: every row was excluded")
     extra: dict[str, Any] = {
         "excluded": excluded,
@@ -846,17 +868,20 @@ def _parse_burstgpt(
     }
     if not sessions:
         return tuple(entries), rows_total, origin_s, extra
-    entries, timing = _session_entries(list(groups.values()), 1)
+    del by_session_id
+    # Group each session's requests together; the sort is stable, so turns
+    # stay in file order.
+    entries.sort(key=attrgetter("session"))
     unresolved = dict(_BURSTGPT_UNRESOLVED)
     if elapsed_at is None:
         unresolved["request_end"] = (
             "the file has no Elapsed time column, so each later request is "
             "sent not before its own Timestamp"
         )
-    extra["sessions"] = len(groups)
+    extra["sessions"] = session_count
     extra["details"] = {
         "session_key": "Session ID",
-        "rows_without_session_id": sum(1 for key in groups if isinstance(key, int)),
+        "rows_without_session_id": rows_without_session_id,
         "request_end": (None if elapsed_at is None else "Timestamp plus Elapsed time"),
         "later_requests": timing,
         "unresolved": unresolved,
@@ -1102,7 +1127,6 @@ class _Request:
     hash_ids: tuple[int, ...] | None = None
     model: str | None = None
     block_scope: int | None = None
-    log_type: str | None = None
 
 
 _LATER_DELAY = "delay_after_recorded_end"
@@ -1120,7 +1144,7 @@ def _session_entries(
     When the end is unknown, or the requests overlapped, it is sent not
     before its own recorded start instead.
     """
-    timing = {_LATER_DELAY: 0, _LATER_OVERLAP: 0, _LATER_NO_END: 0}
+    timing = _later_counts()
     # sorted() is stable, so sessions that start together keep file order.
     ordered = sorted(sessions, key=lambda requests: requests[0].start)
     entries: list[TraceEntry] = []
@@ -1130,15 +1154,9 @@ def _session_entries(
         for number, request in enumerate(requests):
             delay_s = not_before_s = None
             if previous is not None:
-                if previous.end is None:
-                    timing[_LATER_NO_END] += 1
-                    not_before_s = request.start / per_second
-                elif request.start >= previous.end:
-                    timing[_LATER_DELAY] += 1
-                    delay_s = round((request.start - previous.end) / per_second, 9)
-                else:
-                    timing[_LATER_OVERLAP] += 1
-                    not_before_s = request.start / per_second
+                delay_s, not_before_s = _later_timing(
+                    previous.end, request.start, per_second, timing
+                )
             entries.append(
                 TraceEntry(
                     line=request.line,
@@ -1147,7 +1165,6 @@ def _session_entries(
                     input_tokens=request.input_tokens,
                     hash_ids=request.hash_ids,
                     model=request.model,
-                    log_type=request.log_type,
                     session=session,
                     turn=number,
                     line_turn=request.position,
@@ -1158,6 +1175,37 @@ def _session_entries(
             )
             previous = request
     return entries, timing
+
+
+def _later_counts() -> dict[str, int]:
+    return {_LATER_DELAY: 0, _LATER_OVERLAP: 0, _LATER_NO_END: 0}
+
+
+def _later_timing(
+    previous_end: int | float | None,
+    start: int | float,
+    per_second: int,
+    timing: dict[str, int],
+) -> tuple[float | None, float | None]:
+    """Return ``(delay_s, not_before_s)`` for a later request and count it."""
+    if previous_end is None:
+        timing[_LATER_NO_END] += 1
+        return None, start / per_second
+    if start >= previous_end:
+        timing[_LATER_DELAY] += 1
+        return round((start - previous_end) / per_second, 9), None
+    timing[_LATER_OVERLAP] += 1
+    return None, start / per_second
+
+
+@dataclass(slots=True)
+class _OpenSession:
+    """A session of a streamed format whose later requests may still come."""
+
+    index: int
+    start: float
+    turns: int = 0
+    end: float | None = None
 
 
 def _seconds(row: dict[str, Any], key: str, where: str) -> float:
