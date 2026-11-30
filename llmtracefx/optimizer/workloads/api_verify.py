@@ -1062,6 +1062,53 @@ def _total_ms(record: ExperimentRecord | None) -> float | None:
     return record.timing.total.value
 
 
+def trusted_prior_record(
+    entry: MatrixEntry,
+    *,
+    output_dir: Path,
+    verified_prompt_hash: str,
+    binding_hash: str,
+    workload_version: str,
+    model_id: str,
+) -> ExperimentRecord | None:
+    """The prior result resume would reuse for ``entry``, or ``None``.
+
+    Every condition has to hold: a matching hash over an incomplete
+    directory, or a complete directory whose files were edited after the
+    marker was written, both rerun. Public so that a caller estimating
+    what a resumed run will send asks the same question resume does.
+    """
+    run_dir = _run_dir(entry, output_dir=output_dir)
+    prior = _load_prior_verification(run_dir / "verification.json")
+    if not (
+        prior is not None
+        and prior.status in _TRUSTABLE_RESUME_STATUSES
+        and prior.backend == BACKEND_OPENAI_API
+        and prior.verified_prompt_hash == verified_prompt_hash
+        and prior.run_binding_hash == binding_hash
+        and prior.workload_version == workload_version
+        # The summary must be this row's, not one copied in from another.
+        # Integrity says the bytes are unedited; it says nothing about
+        # which row they describe.
+        and prior.run_id == entry.run_id
+        and artifact_set_is_complete(run_dir / "collection")
+        # Seals final_record.json and verification.json too, which the
+        # collector's own marker does not cover, and asserts the same
+        # identity over the directory as a whole.
+        and run_artifacts_are_complete(run_dir, expected_run_id=entry.run_id)
+    ):
+        return None
+    try:
+        record = ExperimentRecord.read_json(run_dir / "final_record.json")
+    except (OSError, UnicodeError, SchemaValidationError):
+        return None
+    if not _record_is_safe_to_resume(
+        record, expected_run_id=entry.run_id, expected_model_id=model_id
+    ):
+        return None
+    return record
+
+
 def execute_api_row(
     entry: MatrixEntry,
     *,
@@ -1318,50 +1365,28 @@ def execute_api_row(
     )
 
     # 5. Resume only on a complete, hash-verified artifact set from this
-    #    backend. Every condition below has to hold: a matching hash over
-    #    an incomplete directory, or a complete directory whose files were
-    #    edited after the marker was written, both rerun.
+    #    backend.
     if resume:
-        prior = _load_prior_verification(verification_path)
-        if (
-            prior is not None
-            and prior.status in _TRUSTABLE_RESUME_STATUSES
-            and prior.backend == BACKEND_OPENAI_API
-            and prior.verified_prompt_hash == verified_hash
-            and prior.run_binding_hash == binding_hash
-            and prior.workload_version == workload.version
-            # The summary must be this row's, not one copied in from
-            # another. Integrity says the bytes are unedited; it says
-            # nothing about which row they describe.
-            and prior.run_id == entry.run_id
-            and artifact_set_is_complete(collection_dir)
-            # Seals final_record.json and verification.json too, which the
-            # collector's own marker does not cover, and asserts the same
-            # identity over the directory as a whole.
-            and run_artifacts_are_complete(run_dir, expected_run_id=entry.run_id)
-        ):
-            try:
-                trusted_record = ExperimentRecord.read_json(final_record_path)
-            except (OSError, UnicodeError, SchemaValidationError):
-                trusted_record = None
-            if trusted_record is not None and not _record_is_safe_to_resume(
-                trusted_record,
-                expected_run_id=entry.run_id,
-                expected_model_id=binding.model_id,
-            ):
-                trusted_record = None
-            if trusted_record is not None:
-                return _finish(
-                    RowStatus.SKIPPED,
-                    "trusted prior completed artifact set (hash-verified and "
-                    "complete); not re-executed",
-                    final_record=trusted_record,
-                    verified_hash=verified_hash,
-                    binding_hash=binding_hash,
-                    resumed=True,
-                    wrote_collection=True,
-                    artifacts_verified=True,
-                )
+        trusted_record = trusted_prior_record(
+            entry,
+            output_dir=output_dir,
+            verified_prompt_hash=verified_hash,
+            binding_hash=binding_hash,
+            workload_version=workload.version,
+            model_id=binding.model_id,
+        )
+        if trusted_record is not None:
+            return _finish(
+                RowStatus.SKIPPED,
+                "trusted prior completed artifact set (hash-verified and "
+                "complete); not re-executed",
+                final_record=trusted_record,
+                verified_hash=verified_hash,
+                binding_hash=binding_hash,
+                resumed=True,
+                wrote_collection=True,
+                artifacts_verified=True,
+            )
 
     # 6. Execute through the unmodified collector. Resume has declined to
     #    trust whatever was here, so the marker vouching for it is dropped
