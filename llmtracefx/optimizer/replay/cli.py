@@ -30,6 +30,7 @@ from ..server_metrics import (
     diff_snapshots,
     validate_metrics_url,
 )
+from . import prefix_lint
 from .artifact import (
     REQUESTS_FILE,
     RESULT_FILE,
@@ -47,10 +48,6 @@ from .formats import (
     TraceFormatError,
     parse_trace,
 )
-from .prefix_lint import LINT_FORMATS
-from .prefix_lint import exit_code as lint_exit_code
-from .prefix_lint import lint_prefix
-from .prefix_lint import summary_lines as lint_summary_lines
 from .prompts import PromptSaltError, new_salt, validate_salt
 from .run import (
     DEFAULT_MAX_DISPATCH_LAG_S,
@@ -259,7 +256,7 @@ def add_replay_parser(subparsers: Any) -> argparse.ArgumentParser:
     lint.add_argument(
         "--format",
         required=True,
-        choices=LINT_FORMATS,
+        choices=prefix_lint.LINT_FORMATS,
         dest="trace_format",
         help="Trace format. Only OTel GenAI traces carry prompt content.",
     )
@@ -559,15 +556,15 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _cmd_lint_prefix(args: argparse.Namespace) -> int:
     try:
-        document = lint_prefix(Path(args.trace), args.trace_format)
+        document = prefix_lint.lint_prefix(Path(args.trace), args.trace_format)
     except TraceFormatError as exc:
         return _fail(exc)
     if args.json:
         print(json.dumps(document, indent=2, allow_nan=False))
     else:
-        for line in lint_summary_lines(document):
+        for line in prefix_lint.summary_lines(document):
             print(line)
-    return lint_exit_code(document)
+    return prefix_lint.exit_code(document)
 
 
 def schedule_from_args(args: argparse.Namespace, trace: ParsedTrace) -> ReplaySchedule:
