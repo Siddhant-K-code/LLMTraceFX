@@ -174,6 +174,22 @@ def test_export_is_deterministic(tmp_path: Path) -> None:
     assert first == second
 
 
+def test_otlp_carries_the_fingerprint_and_served_host_only_when_reported(
+    tmp_path: Path,
+) -> None:
+    record, evidence = api_run(tmp_path)
+    names = ("openai.response.system_fingerprint", "llmtracefx.api.response_provider")
+
+    def exported(evidence: dict[str, Any]) -> dict[str, Any]:
+        model = build_trace(record, api_evidence=evidence)
+        root_attrs = attrs(spans_of(json.loads(render_otlp_json_line(model)))[0])
+        return {name: root_attrs[name] for name in names if name in root_attrs}
+
+    assert exported(evidence) == {}
+    served = {**evidence, "system_fingerprint": "fp_1", "response_provider": "Novita"}
+    assert exported(served) == dict(zip(names, ("fp_1", "Novita"), strict=True))
+
+
 def test_time_to_first_chunk_counts_reasoning_output(tmp_path: Path) -> None:
     with_reasoning, evidence = api_run(tmp_path / "a")
     reasoning_attrs = attrs(
