@@ -9,13 +9,12 @@
       "trips": []
     },
     {
-      "case": "vllm-bench-requests-missing",
+      "case": "vllm-bench-dataset-short",
       "tool": "vllm-bench",
-      "source": "vllm_requests_missing.json",
+      "source": "vllm_dataset_short.json",
       "checked": ["request-count-mismatch", "first-token-after-end"],
-      "trips": ["request-count-mismatch"],
-      "reference": "kubernetes-sigs/inference-perf#913",
-      "note": "num_prompts is 24 but 16 completed and 0 failed."
+      "trips": [],
+      "note": "num_prompts is 24 but 16 completed and 0 failed. num_prompts is a cap: with --no-oversample or a timed trace a shorter dataset ends the run early, and the file does not say which, so only a total above it trips."
     },
     {
       "case": "vllm-bench-ttft-after-e2el",
@@ -47,6 +46,14 @@
       "trips": ["request-count-mismatch"],
       "reference": "kubernetes-sigs/inference-perf#913",
       "note": "The profiling phase declares 600 requests; 200 completed and 0 failed."
+    },
+    {
+      "case": "aiperf-legacy-fixed-schedule",
+      "tool": "aiperf",
+      "source": "aiperf_legacy_fixed_schedule.json",
+      "checked": ["first-token-after-end"],
+      "trips": [],
+      "note": "AIPerf before 0.9 sets request_count to the trace's size under --fixed-schedule, then drops entries outside the start and end offsets, so 12 of 64 is expected and the count is not checked."
     },
     {
       "case": "aiperf-records-clean",
@@ -121,14 +128,13 @@
       "trips": []
     },
     {
-      "case": "guidellm-requests-missing",
+      "case": "guidellm-dataset-short",
       "tool": "guidellm",
-      "source": "guidellm_requests_missing.json",
+      "source": "guidellm_dataset_short.json",
       "benchmark": 0,
       "checked": ["request-count-mismatch", "first-token-after-end"],
-      "trips": ["request-count-mismatch"],
-      "reference": "kubernetes-sigs/inference-perf#913",
-      "note": "max_requests is 80; 64 completed and none failed or were cut off."
+      "trips": [],
+      "note": "max_requests is 80; 64 completed and none failed or were cut off. max_requests is a cap and a finite --data file ends the run first, so only a total above it trips."
     },
     {
       "case": "guidellm-ttft-after-latency",

@@ -76,11 +76,11 @@ def test_readme_lists_every_rule():
 
 
 def test_findings_name_the_numbers():
-    item = import_benchmark_file(CORPUS / "vllm_requests_missing.json", VLLM_BENCH_TOOL)
+    item = import_benchmark_file(CORPUS / "aiperf_requests_missing.json", "aiperf")
     [finding] = item.conformance.findings
     assert finding.rule == REQUEST_COUNT_MISMATCH
-    assert "load.num_prompts declares 24 requests" in finding.message
-    assert "8 request(s) are missing" in finding.message
+    assert "load.requests declares 600 requests" in finding.message
+    assert "400 request(s) are missing" in finding.message
 
     item = import_benchmark_file(CORPUS / "vllm_ttft_after_e2el.json", VLLM_BENCH_TOOL)
     [finding] = item.conformance.findings
@@ -114,8 +114,28 @@ def test_duration_bound_aiperf_run_skips_the_request_count(tmp_path):
     assert conformance.status == "pass"
 
 
+@pytest.mark.parametrize(
+    "inputs, checked",
+    [
+        ({"custom_dataset_type": "single_turn"}, True),
+        ({"custom_dataset_type": "mooncake_trace"}, False),
+        ({"custom_dataset_type": "weka_trace"}, False),
+        ({"fixed_schedule": True}, False),
+    ],
+)
+def test_legacy_aiperf_trace_runs_skip_the_request_count(tmp_path, inputs, checked):
+    data = json.loads((IMPORTERS / "aiperf_legacy.json").read_text())
+    data["input_config"]["input"].update(inputs)
+    data["input_config"]["loadgen"]["request_count"] = 80
+    source = tmp_path / "aiperf.json"
+    source.write_text(json.dumps(data))
+    conformance = import_benchmark_file(source, "aiperf").conformance
+    assert (REQUEST_COUNT_MISMATCH in conformance.rules_checked) is checked
+    assert conformance.status == ("inconclusive" if checked else "pass")
+
+
 def test_artifact_round_trips_and_old_artifacts_parse(tmp_path):
-    item = import_benchmark_file(CORPUS / "vllm_requests_missing.json", VLLM_BENCH_TOOL)
+    item = import_benchmark_file(CORPUS / "aiperf_requests_missing.json", "aiperf")
     data = item.to_dict()
     assert data["conformance"]["status"] == "inconclusive"
     assert ImportedBenchmark.from_dict(data) == item
@@ -154,9 +174,13 @@ def test_malformed_conformance_is_refused(edit, message):
         ImportedBenchmark.from_dict(data)
 
 
-def test_gate_leaves_out_an_inconclusive_run():
+def test_gate_leaves_out_an_inconclusive_run(tmp_path):
     clean = import_benchmark_file(IMPORTERS / "vllm_full.json", VLLM_BENCH_TOOL)
-    bad = import_benchmark_file(CORPUS / "vllm_requests_missing.json", VLLM_BENCH_TOOL)
+    data = json.loads((IMPORTERS / "vllm_full.json").read_text())
+    data["num_prompts"] = 12
+    source = tmp_path / "vllm.json"
+    source.write_text(json.dumps(data))
+    bad = import_benchmark_file(source, VLLM_BENCH_TOOL)
     report = evaluate_gate([clean], [bad], metric="ttft_ms.p99")
     assert any(
         "inconclusive at import: request-count-mismatch: load.num_prompts" in reason

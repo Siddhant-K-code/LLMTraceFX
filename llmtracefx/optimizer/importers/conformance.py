@@ -90,6 +90,9 @@ Outcome = list[str] | None
 _RELATIVE_SLACK = 1.001
 _ABSOLUTE_SLACK_MS = 1.0
 _MS = {"ms": 1.0, "s": 1000.0}
+# Legacy AIPerf dataset loaders that never replay on a file's own schedule.
+# Trace loaders keep being added, so anything else is treated as a trace.
+_AIPERF_UNTIMED_DATASETS = frozenset({None, "single_turn", "multi_turn", "random_pool"})
 _LOCATION_STAT = re.compile(
     r"(mean|avg|average|median|min|minimum|max|maximum|p\d+(\.\d+)?)"
 )
@@ -124,11 +127,18 @@ def _guidellm_declared(load: Mapping[str, object]) -> int | None:
     return _whole(raw)
 
 
-def _declared_requests(item: ImportedBenchmark) -> tuple[int, str] | None:
+def _declared_requests(item: ImportedBenchmark) -> tuple[int, str, bool] | None:
+    """Return the declared count, its load key, and whether the run must reach it.
+
+    vLLM's num_prompts and GuideLLM's max_requests are caps: a dataset shorter
+    than the cap ends the run early (vLLM with --no-oversample or a timed
+    trace), and neither file says so. Only a total above a cap is checked.
+    """
     load = item.load
     tool = item.source.tool
+    exact = True
     if tool == VLLM_BENCH_TOOL:
-        key = "num_prompts"
+        key, exact = "num_prompts", False
     elif tool in (AIPERF_TOOL, AIPERF_RECORDS_TOOL):
         # A duration or session limit stops the run before the count does.
         if load.get("layout") == "phases":
@@ -139,17 +149,23 @@ def _declared_requests(item: ImportedBenchmark) -> tuple[int, str] | None:
                 return None
         elif load.get("layout") == "loadgen":
             key = "request_count"
-            if load.get("benchmark_duration") is not None:
+            if (
+                load.get("benchmark_duration") is not None
+                or load.get("timing_mode") == "fixed_schedule"
+                or load.get("custom_dataset_type") not in _AIPERF_UNTIMED_DATASETS
+            ):
                 return None
         else:
             return None
     elif tool == GUIDELLM_TOOL:
         declared = _guidellm_declared(load)
-        return None if declared is None else (declared, "constraint.max_requests")
+        if declared is None:
+            return None
+        return declared, "constraint.max_requests", False
     else:
         return None
     declared = _whole(load.get(key))
-    return None if declared is None else (declared, key)
+    return None if declared is None else (declared, key, exact)
 
 
 def check_request_count(item: ImportedBenchmark) -> Outcome:
@@ -161,9 +177,9 @@ def check_request_count(item: ImportedBenchmark) -> Outcome:
     }
     if declared is None or "completed" not in parts or "failed" not in parts:
         return None
-    count, key = declared
+    count, key, exact = declared
     sent = sum(parts.values())
-    if sent == count:
+    if sent == count or (sent < count and not exact):
         return []
     stated = ", ".join(f"{name} {value:g}" for name, value in parts.items())
     gap = (

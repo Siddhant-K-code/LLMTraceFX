@@ -210,10 +210,30 @@ def _phase_load(phases: Any) -> tuple[dict[str, LoadValue], list[str]]:
     return load, unresolved
 
 
-def _loadgen_load(loadgen: Any) -> tuple[dict[str, LoadValue], list[str]]:
+def _legacy_dataset(inputs: Any) -> dict[str, LoadValue]:
+    # The loadgen layout has no phase type. Before 0.9 a run replays its file
+    # on the file's own schedule when --fixed-schedule is set or the dataset
+    # is a timestamped trace, and request_count is then the file's size.
+    if inputs is None:
+        return {}
+    if not isinstance(inputs, dict):
+        raise BenchmarkImportError("input_config.input must be an object")
+    found: dict[str, LoadValue] = {}
+    fixed = inputs.get("fixed_schedule")
+    if fixed is not None and not isinstance(fixed, bool):
+        raise BenchmarkImportError("input_config.input.fixed_schedule must be a bool")
+    if fixed:
+        found["timing_mode"] = "fixed_schedule"
+    dataset = _str(inputs.get("custom_dataset_type"), "input.custom_dataset_type")
+    if dataset is not None:
+        found["custom_dataset_type"] = dataset
+    return found
+
+
+def _loadgen_load(loadgen: Any, inputs: Any) -> tuple[dict[str, LoadValue], list[str]]:
     if not isinstance(loadgen, dict):
         raise BenchmarkImportError("input_config.loadgen must be an object")
-    load: dict[str, LoadValue] = {"layout": "loadgen"}
+    load: dict[str, LoadValue] = {"layout": "loadgen", **_legacy_dataset(inputs)}
     for key in (
         "concurrency",
         "request_rate",
@@ -224,7 +244,8 @@ def _loadgen_load(loadgen: Any) -> tuple[dict[str, LoadValue], list[str]]:
         if key in loadgen:
             load[key] = _load_number(loadgen[key], f"loadgen.{key}")
     unresolved: list[str] = []
-    if not {"concurrency", "request_rate"} & set(load):
+    scheduled = load.get("timing_mode") == "fixed_schedule"
+    if not scheduled and not {"concurrency", "request_rate"} & set(load):
         unresolved.append("concurrency or request_rate")
     if not {"request_count", "benchmark_duration"} & set(load):
         unresolved.append("request_count or benchmark_duration")
@@ -235,7 +256,7 @@ def _load(config: dict[str, Any]) -> tuple[dict[str, LoadValue], list[str]]:
     if "phases" in config:
         return _phase_load(config["phases"])
     if "loadgen" in config:
-        return _loadgen_load(config["loadgen"])
+        return _loadgen_load(config["loadgen"], config.get("input"))
     return {}, ["input_config.phases or input_config.loadgen"]
 
 

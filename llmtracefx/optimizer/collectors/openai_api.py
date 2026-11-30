@@ -1554,7 +1554,7 @@ _RESERVED_BODY_FIELDS = frozenset(
 _CACHE_SALT_PATTERN = re.compile(r"[A-Za-z0-9_-]{22,256}")
 _HEADER_NAME_PATTERN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")
 """An RFC 9110 token, bounded so a name stays a label rather than a payload."""
-_HEADER_VALUE_PATTERN = re.compile(r"[\x21-\x7e](?:[\x20-\x7e]{0,254}[\x21-\x7e])?")
+HEADER_VALUE_PATTERN = re.compile(r"[\x21-\x7e](?:[\x20-\x7e]{0,254}[\x21-\x7e])?")
 """Visible ASCII with inner spaces: no CR or LF, so a value cannot inject a
 header line, and no outer whitespace, which servers strip anyway."""
 _COLLECTOR_HEADERS = frozenset(
@@ -1610,7 +1610,7 @@ def _validated_extra_headers(headers: Any) -> tuple[tuple[str, str], ...]:
                 f"extra_headers[{index}]: {name} is given twice"
             )
         seen.add(folded)
-        if not _HEADER_VALUE_PATTERN.fullmatch(value):
+        if not HEADER_VALUE_PATTERN.fullmatch(value):
             raise OpenAIStreamCollectorError(
                 f"extra_headers[{index}]: the {name} value must be 1 to 256 "
                 "visible ASCII characters"

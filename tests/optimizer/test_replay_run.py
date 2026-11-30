@@ -557,6 +557,27 @@ def test_session_header_needs_a_multi_turn_trace(
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize(
+    "run_id, message",
+    [
+        ("café", "--run-id must be ASCII"),
+        ("r" * 300, "--run-id is 300 characters and can be at most 253 here"),
+    ],
+)
+def test_session_header_refuses_a_run_id_it_cannot_send(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], run_id: str, message: str
+) -> None:
+    with fake_openai_server() as server:
+        argv = _argv(server.endpoint, tmp_path / "out")
+        argv[2:5] = [MULTI, "--format", "aiperf-multi-turn"]
+        argv += ["--session-header", "X-Session-ID", "--run-id", run_id]
+        assert _run(argv) == 1
+        assert server.bodies == []
+    err = capsys.readouterr().err
+    assert message in err and "--session-header sends --run-id, -s and" in err
+    assert not (tmp_path / "out").exists()
+
+
 def test_cached_tokens_by_turn_are_reported_per_turn(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

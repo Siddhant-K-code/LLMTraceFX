@@ -191,6 +191,12 @@ def aiperf(**changes):
     return data
 
 
+def legacy_aiperf(**inputs):
+    data = load("aiperf_legacy.json")
+    data["input_config"]["input"].update(inputs)
+    return data
+
+
 def guidellm(edit=None):
     data = load("guidellm_v2.json")
     if edit is not None:
@@ -323,6 +329,7 @@ def two_phase_profiling():
             "no successful requests",
         ),
         (AIPERF_TOOL, two_phase_profiling(), "2 phases"),
+        (AIPERF_TOOL, legacy_aiperf(fixed_schedule="yes"), "fixed_schedule must be"),
         (GUIDELLM_TOOL, guidellm(), r"2 benchmarks.*0: concurrent streams=4; 1: "),
         (
             GUIDELLM_TOOL,

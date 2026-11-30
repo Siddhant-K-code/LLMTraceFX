@@ -700,7 +700,7 @@ before.
 
 | Rule | Tools | Trips when | Upstream report |
 | --- | --- | --- | --- |
-| `request-count-mismatch` | `vllm-bench`, `aiperf`, `aiperf-records`, `guidellm` | completed, failed and incomplete requests do not add up to the request count the run declares (`num_prompts`, AIPerf's profiling `requests` or `request_count`, GuideLLM's `max_requests`). Runs that a duration, session count, schedule or warmup and cooldown window could stop early are not checked | [kubernetes-sigs/inference-perf#913](https://github.com/kubernetes-sigs/inference-perf/issues/913) |
+| `request-count-mismatch` | `vllm-bench`, `aiperf`, `aiperf-records`, `guidellm` | completed, failed and incomplete requests do not add up to the request count the run declares (AIPerf's profiling `requests` or `request_count`), or add up to more than a cap (vLLM's `num_prompts`, GuideLLM's `max_requests`; a dataset shorter than the cap ends those runs early). Runs that a duration, session count, fixed schedule, trace dataset or warmup and cooldown window could stop early are not checked | [kubernetes-sigs/inference-perf#913](https://github.com/kubernetes-sigs/inference-perf/issues/913) |
 | `first-token-after-end` | `vllm-bench`, `sglang-bench`, `trtllm-bench`, `guidellm`, `aiperf`, `aiperf-records` | a TTFT statistic is later than the same end-to-end latency statistic, beyond 0.1% plus 1 ms of rounding. When TTFT may cover fewer requests than latency (GuideLLM, AIPerf summaries) only the maximums are compared; `aiperf-records` checks each record | |
 | `warmup-prompt-reuse` | `aiperf-records` | a profiling record re-sends a warmup record's `conversation_id`, so the server's prefix cache already holds the prompt. Checked when every record has a `conversation_id` and there is a warmup phase | [ai-dynamo/aiperf#1656](https://github.com/ai-dynamo/aiperf/issues/1656) |
 | `timestamps-out-of-order` | `aiperf-records` | a successful profiling record's `request_ack_ns` is before its `request_start_ns` or after its `request_end_ns` | |
@@ -1681,8 +1681,9 @@ Two flags make a replay behave more like agent traffic:
 
 - `--session-header NAME` sends the header `NAME: <run-id>-s<session>` on
   every request of a session, so a router that pins a session to one replica
-  can do so. It needs a multi-turn format. The header name is recorded; its
-  values are not.
+  can do so. It needs a multi-turn format, and `--run-id` must then be
+  printable ASCII short enough for the value to fit in 256 characters. The
+  header name is recorded; its values are not.
 - `--cache-salt` sends vLLM's `cache_salt` request field with a value drawn
   at random for each run, so the run cannot reuse prefix cache left by other
   tenants or earlier runs. The value is held in memory only and is redacted
