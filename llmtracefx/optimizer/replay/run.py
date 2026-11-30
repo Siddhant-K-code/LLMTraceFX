@@ -45,6 +45,8 @@ from ..load.api_worker import (
     make_api_sender,
     preflight,
     request_rows,
+    stream_conformance_note,
+    stream_conformance_summary,
 )
 from ..load.cli import is_loopback_endpoint
 from ..load.dispatcher import (
@@ -702,6 +704,11 @@ def build_result(
                 [row.e2e_ms for row in succeeded if row.e2e_ms is not None]
             ),
         },
+        **(
+            {}
+            if (conformance := stream_conformance_summary(sent)) is None
+            else {"stream_conformance": conformance}
+        ),
         "timing": {
             "provenance": MetricProvenance.DERIVED.value,
             "planned_duration_s": summary["planned_duration_s"],
@@ -809,6 +816,9 @@ def summary_lines(document: Mapping[str, Any]) -> list[str]:
                 f"{name.upper()} ms: p50 {stats['p50']:.1f}, p90 {stats['p90']:.1f}, "
                 f"p99 {stats['p99']:.1f} (measured)"
             )
+    stream_note = stream_conformance_note(document.get("stream_conformance"))
+    if stream_note is not None:
+        lines.append(stream_note)
     lag = document["dispatch"]["diagnostics"]["dispatch_lag"]
     if lag is not None:
         lines.append(

@@ -37,6 +37,7 @@ from .api_worker import (
     ApiRequestSpec,
     RequestRow,
     request_rows,
+    stream_conformance_summary,
 )
 from .artifact import SWEEP_KIND, SWEEP_PLAN_KIND, SWEEP_SCHEMA_VERSION
 from .dispatcher import (
@@ -464,11 +465,15 @@ def summarize_point(
     latency, server-reported, throughput, goodput and, when present, token
     reconciliation and cost.
 
+    ``stream_conformance`` is present when any measured stream was checked;
     ``token_reconciliation`` is present when any row carries a client token
     count; ``cost`` is present when ``pricing`` is given.
     """
     rows = request_rows(report)
     measured = [row for row in rows if row.index >= warmup_requests]
+    stream: dict[str, Any] = {}
+    if (conformance := stream_conformance_summary(measured)) is not None:
+        stream["stream_conformance"] = conformance
     accounting: dict[str, Any] = {}
     if has_client_counts(rows):
         accounting["token_reconciliation"] = token_reconciliation(
@@ -506,7 +511,7 @@ def summarize_point(
             "sent": len(warmup_sent),
             "succeeded": sum(1 for row in warmup_sent if _succeeded(row)),
             "selection": "the first requests of the point in dispatch order",
-            "excluded_from": [*WARMUP_EXCLUDED_FROM, *accounting],
+            "excluded_from": [*WARMUP_EXCLUDED_FROM, *stream, *accounting],
         }
     return {
         **point.to_dict(),
@@ -535,6 +540,7 @@ def summarize_point(
             if (server_reported := server_reported_summary(measured)) is None
             else {"server_reported": server_reported}
         ),
+        **stream,
         "throughput": throughput_summary(measured),
         "goodput": (
             None if slo is None else summarize_goodput(measured, slo).to_dict()
