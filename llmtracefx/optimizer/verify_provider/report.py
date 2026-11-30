@@ -1,0 +1,531 @@
+"""Turn a verification's artifacts into paired verdicts, offline.
+
+Nothing here sends a request or reads a credential. Every row is trusted
+only when its artifacts pass the same integrity checks resume applies and
+its recorded binding hash equals the one this configuration and matrix
+produce today, so evidence from an edited providers file, a changed
+prompt or a different endpoint is never mixed into the comparison. The
+latest attempt of each row is what counts: a row that failed and was
+rerun is reported as the rerun answered.
+"""
+
+from __future__ import annotations
+
+import json
+import statistics
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from .._artifact_io import (
+    MAX_EVIDENCE_ARTIFACT_BYTES,
+    ArtifactReadError,
+    read_bounded_regular_text,
+    reject_non_finite_json_constant,
+)
+from ..collectors._shared import atomic_write_text
+from ..collectors.openai_api import artifact_set_is_complete
+from ..collectors.stream_conformance import stream_conformance_from_dict
+from ..workloads import json_schema_subset
+from ..workloads.api_verify import APIRowPlan, plan_api_row, run_artifacts_are_complete
+from ..workloads.evaluators import _loads_or_decode_error
+from ..workloads.matrix import MatrixManifest
+from ..workloads.packs import resolve_workload
+from ..workloads.schema import ToolCallSpec, WorkloadCategory
+from ..workloads.verify import (
+    BACKEND_OPENAI_API,
+    RowSelection,
+    RowStatus,
+    RowVerification,
+    VerifyError,
+    select_entries,
+)
+from .config import ProviderSpec, VerifyProviderConfig
+from .run import provider_output_dir
+from .stats import Comparison, PairedCounts, Verdict, compare
+
+REPORT_SCHEMA_VERSION = "1"
+REPORT_KIND = "llmtracefx.verify_provider_report"
+REPORT_NAME = "verify_report.json"
+
+DEFAULT_ALPHA = 0.05
+DEFAULT_MARGIN = 0.05
+
+CAVEAT = (
+    "A verdict compares the answers these rows received in this run with "
+    "the reference's. It detects a change in behaviour; it never proves "
+    "which model or weights an endpoint serves."
+)
+
+PRIMARY_METRIC = "pass"
+METRICS = (
+    PRIMARY_METRIC,
+    "request_succeeded",
+    "not_truncated",
+    "tool_call_triggered",
+    "tool_call_schema_valid",
+)
+METRIC_DESCRIPTIONS = {
+    "pass": "the row's own grader passed the answer; a provider error fails it",
+    "request_succeeded": "the provider returned a complete answer, not an error",
+    "not_truncated": "the answer did not stop at max_tokens (answered rows only)",
+    "tool_call_triggered": "a tool_call row was answered with a tool call",
+    "tool_call_schema_valid": (
+        "the first tool call names a declared tool and its arguments satisfy "
+        "that tool's schema; expected values are not checked"
+    ),
+}
+
+#: Statuses whose artifact set carries the provider's answer. UNSUPPORTED
+#: rows were never sent, and a pre-request FAILED row has no marker.
+_EVIDENCE_STATUSES = frozenset(
+    {RowStatus.COMPLETED, RowStatus.SKIPPED, RowStatus.FAILED, RowStatus.INCONCLUSIVE}
+)
+
+
+class VerifyProviderReportError(Exception):
+    """The report cannot be built."""
+
+
+class RowState(str, Enum):  # noqa: UP042 (str() must stay unchanged)
+    TRUSTED = "trusted"
+    MISSING = "missing"
+    """No attempt was recorded for this row."""
+    UNTRUSTED = "untrusted"
+    """An attempt exists but fails integrity, identity or binding checks."""
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True)
+class RowEvidence:
+    """What one trusted row says about one provider."""
+
+    run_id: str
+    status: RowStatus
+    metrics: Mapping[str, bool | None]
+    finish_reason_code: str | None
+    failure_category: str | None
+    response_model: str | None
+    prompt_tokens: int | None
+    cost_usd: float | None
+    stream_rules_tripped: tuple[str, ...]
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        text = read_bounded_regular_text(path, MAX_EVIDENCE_ARTIFACT_BYTES)
+        data = json.loads(text, parse_constant=reject_non_finite_json_constant)
+    except (OSError, ArtifactReadError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _text(data: Mapping[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _count(data: Mapping[str, Any], key: str) -> int | None:
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _first_call_fits_a_declared_schema(spec: ToolCallSpec, call: Any) -> bool:
+    if not isinstance(call, dict):
+        return False
+    name, arguments = call.get("name"), call.get("arguments")
+    if not isinstance(name, str) or not isinstance(arguments, str):
+        return False
+    tool = spec.tool(name)
+    if tool is None:
+        return False
+    try:
+        value = _loads_or_decode_error(
+            arguments if arguments.strip() else "{}", strict=True
+        )
+        return isinstance(value, dict) and not json_schema_subset.validate(
+            value, tool["parameters"]
+        )
+    except (json.JSONDecodeError, RecursionError):
+        return False
+
+
+def _row_evidence(
+    plan: APIRowPlan,
+    verification: RowVerification,
+    evidence: Mapping[str, Any],
+    *,
+    tool_spec: ToolCallSpec | None,
+) -> RowEvidence:
+    status = verification.status
+    succeeded = evidence.get("success") is True
+    finish_code = _text(evidence, "finish_reason_code")
+
+    graded: bool | None
+    if status in (RowStatus.COMPLETED, RowStatus.SKIPPED):
+        graded = (
+            verification.outcome_success
+            if isinstance(verification.outcome_success, bool)
+            else None
+        )
+    elif status is RowStatus.FAILED:
+        graded = False
+    else:
+        graded = None
+
+    triggered: bool | None = None
+    schema_valid: bool | None = None
+    if tool_spec is not None and succeeded:
+        calls = evidence.get("tool_calls")
+        calls = calls if isinstance(calls, list) else []
+        triggered = bool(calls)
+        schema_valid = triggered and _first_call_fits_a_declared_schema(
+            tool_spec, calls[0]
+        )
+
+    usage = evidence.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    cost = usage.get("cost_usd")
+    failure = evidence.get("failure")
+    try:
+        conformance = stream_conformance_from_dict(evidence.get("stream_conformance"))
+    except ValueError:
+        conformance = None
+
+    return RowEvidence(
+        run_id=plan.entry.run_id,
+        status=status,
+        metrics={
+            "pass": graded,
+            "request_succeeded": succeeded,
+            "not_truncated": (finish_code != "length") if succeeded else None,
+            "tool_call_triggered": triggered,
+            "tool_call_schema_valid": schema_valid,
+        },
+        finish_reason_code=finish_code if succeeded else None,
+        failure_category=(
+            _text(failure, "category") if isinstance(failure, dict) else None
+        ),
+        response_model=_text(evidence, "response_model"),
+        prompt_tokens=_count(usage, "prompt_tokens"),
+        cost_usd=(
+            float(cost)
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool)
+            else None
+        ),
+        stream_rules_tripped=() if conformance is None else conformance.tripped,
+    )
+
+
+def load_row(
+    plan: APIRowPlan, *, manifest: MatrixManifest
+) -> tuple[RowState, RowEvidence | None]:
+    """Classify one planned row and read its evidence when trusted."""
+    if plan.unsupported:
+        return RowState.UNSUPPORTED, None
+    if plan.path_rejected or not plan.verification_path.exists():
+        return RowState.MISSING, None
+    entry = plan.entry
+    try:
+        verification = RowVerification.read_json(plan.verification_path)
+    except (OSError, UnicodeError, json.JSONDecodeError, VerifyError):
+        return RowState.UNTRUSTED, None
+    run_dir = plan.verification_path.parent
+    if not (
+        plan.binding_hash is not None
+        and verification.status in _EVIDENCE_STATUSES
+        and verification.backend == BACKEND_OPENAI_API
+        and verification.run_id == entry.run_id
+        and verification.verified_prompt_hash == entry.prompt.prompt_hash
+        and verification.workload_version == entry.workload_version
+        and verification.run_binding_hash == plan.binding_hash
+        and artifact_set_is_complete(plan.collection_dir)
+        and run_artifacts_are_complete(run_dir, expected_run_id=entry.run_id)
+    ):
+        return RowState.UNTRUSTED, None
+    evidence = _read_json_object(plan.collection_dir / "api_evidence.json")
+    if evidence is None or evidence.get("run_id") != entry.run_id:
+        return RowState.UNTRUSTED, None
+    tool_spec: ToolCallSpec | None = None
+    if entry.category == WorkloadCategory.TOOL_CALL.value:
+        try:
+            spec = resolve_workload(entry.workload_id, manifest.workload_pack).spec
+        except KeyError:
+            return RowState.UNTRUSTED, None
+        tool_spec = spec if isinstance(spec, ToolCallSpec) else None
+    return RowState.TRUSTED, _row_evidence(
+        plan, verification, evidence, tool_spec=tool_spec
+    )
+
+
+@dataclass(frozen=True)
+class ProviderEvidence:
+    spec: ProviderSpec
+    states: Mapping[str, RowState]
+    rows: Mapping[str, RowEvidence]
+    """Trusted rows by run id."""
+
+    def summary(self, *, role: str) -> dict[str, Any]:
+        state_counts = Counter(state.value for state in self.states.values())
+        rows = list(self.rows.values())
+        metrics: dict[str, Any] = {}
+        for metric in METRICS:
+            values = [row.metrics[metric] for row in rows]
+            observed = [value for value in values if value is not None]
+            if observed:
+                metrics[metric] = {
+                    "n": len(observed),
+                    "successes": sum(observed),
+                    "rate": round(sum(observed) / len(observed), 6),
+                }
+        costs = [row.cost_usd for row in rows if row.cost_usd is not None]
+        return {
+            "label": self.spec.label,
+            "role": role,
+            "provider": self.spec.to_dict(),
+            "rows": {
+                state.value: state_counts.get(state.value, 0) for state in RowState
+            },
+            "statuses": dict(sorted(Counter(row.status.value for row in rows).items())),
+            "metrics": metrics,
+            "finish_reasons": _tally(
+                row.finish_reason_code or "unrecognized"
+                for row in rows
+                if row.metrics["request_succeeded"]
+            ),
+            "failure_categories": _tally(
+                row.failure_category or "unknown"
+                for row in rows
+                if not row.metrics["request_succeeded"]
+            ),
+            "response_models": _tally(
+                row.response_model or "not reported" for row in rows
+            ),
+            "stream_rules_tripped": _tally(
+                rule for row in rows for rule in row.stream_rules_tripped
+            ),
+            "reported_cost_usd": round(sum(costs), 6) if costs else None,
+            "rows_reporting_cost": len(costs),
+        }
+
+
+def _tally(values: Any) -> dict[str, int]:
+    return dict(sorted(Counter(values).items()))
+
+
+def _prompt_token_agreement(
+    candidate: ProviderEvidence, reference: ProviderEvidence
+) -> dict[str, Any]:
+    """How the candidate's prompt token counts differ from the reference's.
+
+    The same prompt sent to the same model through the same chat template
+    tokenizes to the same count, so a persistent difference points at a
+    different tokenizer, template or injected system text.
+    """
+    differences = [
+        cand.prompt_tokens - ref.prompt_tokens
+        for run_id, cand in candidate.rows.items()
+        if (ref := reference.rows.get(run_id)) is not None
+        and cand.prompt_tokens is not None
+        and ref.prompt_tokens is not None
+    ]
+    if not differences:
+        return {"pairs": 0}
+    return {
+        "pairs": len(differences),
+        "equal": sum(1 for value in differences if value == 0),
+        "differ": sum(1 for value in differences if value != 0),
+        "median_difference": statistics.median(differences),
+        "min_difference": min(differences),
+        "max_difference": max(differences),
+    }
+
+
+def _paired(
+    candidate: ProviderEvidence, reference: ProviderEvidence, metric: str
+) -> PairedCounts:
+    pairs: list[tuple[bool, bool]] = []
+    for run_id, cand in candidate.rows.items():
+        ref = reference.rows.get(run_id)
+        if ref is None:
+            continue
+        cand_value, ref_value = cand.metrics[metric], ref.metrics[metric]
+        if cand_value is not None and ref_value is not None:
+            pairs.append((cand_value, ref_value))
+    return PairedCounts.from_pairs(pairs)
+
+
+def collect_evidence(
+    config: VerifyProviderConfig,
+    manifest: MatrixManifest,
+    *,
+    manifest_dir: Path,
+    matrix_path: Path,
+    output_dir: Path,
+    selection: RowSelection,
+) -> tuple[ProviderEvidence, ...]:
+    entries = select_entries(manifest, selection)
+    collected: list[ProviderEvidence] = []
+    for spec in config.providers:
+        directory = provider_output_dir(output_dir, spec.label)
+        states: dict[str, RowState] = {}
+        rows: dict[str, RowEvidence] = {}
+        for entry in entries:
+            # No environment: the expected hash never depends on a key,
+            # and a report must not need one.
+            plan = plan_api_row(
+                entry,
+                manifest_dir=manifest_dir,
+                matrix_path=matrix_path,
+                output_dir=directory,
+                binding=spec.binding,
+                environ={},
+                workload_pack=manifest.workload_pack,
+            )
+            state, row = load_row(plan, manifest=manifest)
+            states[entry.run_id] = state
+            if row is not None:
+                rows[entry.run_id] = row
+        collected.append(ProviderEvidence(spec=spec, states=states, rows=rows))
+    return tuple(collected)
+
+
+def build_report(
+    config: VerifyProviderConfig,
+    manifest: MatrixManifest,
+    *,
+    manifest_dir: Path,
+    matrix_path: Path,
+    output_dir: Path,
+    selection: RowSelection,
+    alpha: float = DEFAULT_ALPHA,
+    margin: float = DEFAULT_MARGIN,
+) -> dict[str, Any]:
+    """Compare every candidate with the reference, row by row."""
+    evidence = collect_evidence(
+        config,
+        manifest,
+        manifest_dir=manifest_dir,
+        matrix_path=matrix_path,
+        output_dir=output_dir,
+        selection=selection,
+    )
+    reference, candidates = evidence[0], evidence[1:]
+    family = len(candidates)
+    comparisons: list[dict[str, Any]] = []
+    for candidate in candidates:
+        results: dict[str, Comparison] = {
+            metric: compare(
+                _paired(candidate, reference, metric),
+                alpha=alpha,
+                margin=margin,
+                comparisons=family,
+            )
+            for metric in METRICS
+        }
+        comparisons.append(
+            {
+                "candidate": candidate.spec.label,
+                "verdict": results[PRIMARY_METRIC].verdict.value,
+                "metrics": {
+                    metric: result.to_dict()
+                    for metric, result in results.items()
+                    if result.counts.n
+                },
+                "prompt_tokens": _prompt_token_agreement(candidate, reference),
+            }
+        )
+    verdicts = {item["verdict"] for item in comparisons}
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "kind": REPORT_KIND,
+        "caveat": CAVEAT,
+        "model_id": manifest.model_id,
+        "rows_selected": len(next(iter(evidence)).states),
+        "reference": config.reference,
+        "sampling": config.sampling.to_dict(),
+        "alpha": alpha,
+        "margin": margin,
+        "correction": "bonferroni across candidates",
+        "primary_metric": PRIMARY_METRIC,
+        "metric_definitions": dict(METRIC_DESCRIPTIONS),
+        "providers": [
+            reference.summary(role="reference"),
+            *(candidate.summary(role="candidate") for candidate in candidates),
+        ],
+        "comparisons": comparisons,
+        "degraded": Verdict.DEGRADED.value in verdicts,
+    }
+
+
+def write_report(report: Mapping[str, Any], output_dir: Path) -> Path:
+    path = output_dir / REPORT_NAME
+    output_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(report, indent=2, allow_nan=False) + "\n")
+    return path
+
+
+def _percent(value: float | None) -> str:
+    return "n/a" if value is None else f"{value * 100:+.1f} pp"
+
+
+def render_text(report: Mapping[str, Any]) -> str:
+    lines = [
+        f"verify-provider: {report['rows_selected']} row(s), reference "
+        f"'{report['reference']}', margin {report['margin'] * 100:.1f} pp, "
+        f"alpha {report['alpha']} ({report['correction']})",
+        "",
+        f"  {'provider':<28} {'trusted':>7} {'missing':>7} {'untrusted':>9} "
+        f"{'pass':>12}",
+    ]
+    for provider in report["providers"]:
+        rows = provider["rows"]
+        passed = provider["metrics"].get(PRIMARY_METRIC)
+        pass_text = "n/a" if passed is None else f"{passed['successes']}/{passed['n']}"
+        label = provider["label"] + (
+            " (ref)" if provider["role"] == "reference" else ""
+        )
+        lines.append(
+            f"  {label:<28} {rows['trusted']:>7} {rows['missing']:>7} "
+            f"{rows['untrusted']:>9} {pass_text:>12}"
+        )
+    for item in report["comparisons"]:
+        lines.append("")
+        lines.append(f"  {item['candidate']} vs {report['reference']}:")
+        if PRIMARY_METRIC not in item["metrics"]:
+            lines.append(
+                f"   *{PRIMARY_METRIC:<24} no row has a trusted answer from both: "
+                f"{item['verdict']}"
+            )
+        for metric, result in item["metrics"].items():
+            interval = result["interval"]
+            interval_text = (
+                "no interval"
+                if interval is None
+                else f"[{_percent(interval[0])}, {_percent(interval[1])}]"
+            )
+            note = (
+                f"; about {result['projected_pairs']} pairs would decide it"
+                if result["projected_pairs"]
+                else ""
+            )
+            marker = "*" if metric == PRIMARY_METRIC else " "
+            lines.append(
+                f"   {marker}{metric:<24} {_percent(result['difference']):>10} "
+                f"over {result['pairs']} pairs, "
+                f"{result['confidence'] * 100:.1f}% {interval_text}: "
+                f"{result['verdict']}{note}"
+            )
+        tokens = item["prompt_tokens"]
+        if tokens["pairs"]:
+            lines.append(
+                f"    prompt tokens: {tokens['equal']}/{tokens['pairs']} equal to "
+                f"the reference, median difference {tokens['median_difference']}"
+            )
+    lines.extend(["", f"  * primary metric. {report['caveat']}"])
+    return "\n".join(lines)

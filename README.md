@@ -2021,6 +2021,35 @@ Then run `tune`, `tune-report`, or `optimize` against the verified result
 directory. The example policy files under `examples/optimizer/` are labelled
 examples and contain no benchmark claim.
 
+### Compare providers that serve one model
+
+`verify-provider` sends the same matrix rows to a reference endpoint and to
+one or more candidates serving the same model, with sampling pinned once for
+all of them, and pairs the answers row by row. List the providers in a JSON
+file (each names an `api_key_env`, never a key), then:
+
+```bash
+uv run llmtracefx-optimizer verify-provider run \
+  --config providers.json \
+  --matrix output/matrix/manifest.json \
+  --output-dir output/verify \
+  --max-cost-usd 2
+
+uv run llmtracefx-optimizer verify-provider report \
+  --config providers.json \
+  --matrix output/matrix/manifest.json \
+  --output-dir output/verify
+```
+
+`report` gives each candidate an interval for the difference in pass rate
+against the reference and a verdict against a margin chosen before the run:
+`equivalent_within_margin`, `degraded`, `exceeds_reference`, `inconclusive`
+(with the number of pairs that would decide it) or `unsupported`. It exits 2
+when a candidate is `degraded`. A verdict detects a change in behaviour; it
+never proves which model an endpoint serves. See
+[`docs/verify-provider.md`](docs/verify-provider.md) for the providers file,
+the statistics and resume.
+
 ## Perf gate in CI
 
 Commit baseline `record.json` files for a workload, produce candidate records
@@ -2124,7 +2153,8 @@ The console scripts below come from `pyproject.toml`.
 
 Under `llmtracefx-optimizer`, the per-backend collectors are `collect-mlx`,
 `collect-api` and `collect-ollama`, and the load sweeps are `sweep-api`,
-`sweep-llama-cpp`, `sweep-mlx` and `sweep-ollama`.
+`sweep-llama-cpp`, `sweep-mlx` and `sweep-ollama`. `verify-provider` compares
+providers that serve one model.
 
 Use `uv run llmtracefx-optimizer --help`,
 `uv run llmtracefx-cache-audit --help`, and

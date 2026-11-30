@@ -213,6 +213,7 @@ from .tune.policy import TunePolicy, TunePolicyError
 from .tune.report import GroupOutcome, TuneReport, TuneReportValidationError
 from .tune.report_html import render_tune_report_html
 from .tune.tuner import tune
+from .verify_provider.cli import add_verify_provider_parser
 from .workloads.aggregate import summarize_results, write_summary
 from .workloads.api_budget import BudgetError, BudgetGate, BudgetPlan
 from .workloads.api_profiles import (
@@ -4033,6 +4034,7 @@ def build_parser() -> argparse.ArgumentParser:
     export_report_parser.set_defaults(func=_cmd_export_benchmark_report)
 
     add_replay_parser(subparsers)
+    add_verify_provider_parser(subparsers)
 
     native_mtp_parser = subparsers.add_parser(
         "native-mtp",
