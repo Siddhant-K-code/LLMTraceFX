@@ -48,6 +48,7 @@ from .api_worker import (
     make_api_sender,
     preflight,
     request_config,
+    stream_conformance_note,
 )
 from .artifact import SWEEP_FILE_NAME, SWEEP_PLAN_FILE_NAME
 from .dispatcher import (
@@ -708,6 +709,9 @@ def _point_line(point: dict[str, Any]) -> str:
             )
         else:
             parts.append("goodput withheld")
+    stream_note = stream_conformance_note(point.get("stream_conformance"))
+    if stream_note is not None:
+        parts.append(stream_note)
     scheduling = point["scheduling"]
     if scheduling["status"] != "ok":
         parts.append(f"scheduling degraded ({', '.join(scheduling['reasons'])})")

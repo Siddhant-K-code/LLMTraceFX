@@ -474,6 +474,30 @@ holds Benchmark Reports is refused, so points from two sweeps never mix.
 - **The measured window** for a point runs from the first dispatch to the
   last completion. Rates divide by it.
 
+## Stream conformance
+
+Each streamed request is checked with the same rules `collect-api` applies
+(see [Stream conformance](../README.md#stream-conformance) in the README).
+The row's `stream_rules_tripped` lists the rules its stream tripped; it is
+empty when none did and null when no rule applied (the request failed or the
+answer was empty). A tripped rule does not fail the request, but it withholds
+the timings it makes wrong:
+
+- `buffered-stream`: `ttft_ms`, `first_content_ms` and so `tpot_ms` are null,
+  and `tpot_status` is `unavailable`. The first event the client saw was the
+  proxy's flush, not the first token.
+- `reasoning-in-content`: `first_content_ms` is null. TTFT already counts
+  reasoning, so it stands.
+
+The values are left out of the latency percentiles, and a stated TTFT or
+TPOT target for that request is `unverifiable` in goodput, so it widens the
+bounds instead of counting as met or missed. Each point with a checked stream
+has a `stream_conformance` block: `checked` is the number of measured
+requests at least one rule applied to and `tripped` counts each rule. A short
+stream is not checked for buffering, so `checked` is an upper bound on the
+streams each rule saw. The CLI line names any rule that tripped. `replay run`
+writes the same block to its result, over every sent request.
+
 ## Confidence intervals
 
 A percentile from 64 requests is an estimate, and two points or two runs can
@@ -507,7 +531,8 @@ The first requests of a point can pay one-time costs: connection setup,
 graph capture, cache allocation, or a cold prefix cache. With
 `--warmup-requests N` those N requests, in dispatch order, are sent as part
 of the point and kept in `requests` and `counts`, but left out of
-`latency`, `server_reported`, `throughput` and `goodput`. The measured
+`latency`, `server_reported`, `stream_conformance`, `throughput` and
+`goodput`. The measured
 window starts at the first measured dispatch.
 
 - N must be below `--requests-per-point`, and the default is 0.
@@ -532,7 +557,7 @@ Every dispatched request gets one verdict, checked in this order:
    errors such as timeouts.
 2. `missed`: a stated target was exceeded.
 3. `unverifiable`: a stated target could not be checked because the value is
-   missing.
+   missing or was withheld by a stream conformance rule.
 4. `met`: every stated target was checked and met.
 
 A response of one token or less has no TPOT. It counts as meeting the TPOT

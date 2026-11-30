@@ -31,6 +31,7 @@ from llmtracefx.optimizer.load.api_worker import (
     preflight,
     request_config,
     request_rows,
+    stream_conformance_summary,
 )
 from llmtracefx.optimizer.load.dispatcher import ClosedLoop, TimedArrivals, dispatch
 
@@ -82,11 +83,13 @@ class _ScriptedTransport:
         parts: tuple[str, ...] = ("a", "b"),
         status_code: int = 200,
         error: Exception | None = None,
+        one_read: bool = False,
     ) -> None:
         self.usage = usage
         self.parts = parts
         self.status_code = status_code
         self.error = error
+        self.one_read = one_read
         self.bodies: list[dict[str, Any]] = []
         self.headers: list[dict[str, str]] = []
 
@@ -108,7 +111,7 @@ class _ScriptedTransport:
             final["usage"] = self.usage
         chunks.append(f"data: {json.dumps(final)}\n\n".encode())
         chunks.append(b"data: [DONE]\n\n")
-        return _Response(chunks)
+        return _Response([b"".join(chunks)] if self.one_read else chunks)
 
 
 def _run(
@@ -252,6 +255,60 @@ def test_tpot_is_never_guessed(
     assert rows[0].tpot_ms is None
     assert rows[0].output_tokens == tokens
     assert rows[0].prompt_tokens is None and rows[0].cached_prompt_tokens is None
+
+
+USAGE = {"prompt_tokens": 5, "completion_tokens": 20}
+
+
+def test_a_buffered_stream_withholds_its_token_timings(tmp_path: Path) -> None:
+    parts = tuple(f"t{i}" for i in range(20))
+    (row,) = _run(
+        tmp_path,
+        _ScriptedTransport(usage=USAGE, parts=parts, one_read=True),
+        [ApiRequestSpec(prompt="p")],
+    )
+    assert row.success is True and row.stream_rules_tripped == ("buffered-stream",)
+    assert row.ttft_ms is None and row.ttft_source is None
+    assert row.first_content_ms is None
+    assert row.tpot_ms is None and row.tpot_status == TPOT_UNAVAILABLE
+    assert row.e2e_ms is not None and row.output_tokens == 20
+
+    (row,) = _run(
+        tmp_path,
+        _ScriptedTransport(usage=USAGE, parts=parts),
+        [ApiRequestSpec(prompt="p")],
+    )
+    assert row.stream_rules_tripped == ()
+    assert row.ttft_ms is not None and row.first_content_ms is not None
+    assert row.tpot_status == TPOT_DERIVED
+
+
+def test_reasoning_in_content_withholds_only_the_first_content_time(
+    tmp_path: Path,
+) -> None:
+    (row,) = _run(
+        tmp_path,
+        _ScriptedTransport(usage=USAGE, parts=("<think>", "hmm", "</think>", "ok")),
+        [ApiRequestSpec(prompt="p")],
+    )
+    assert row.stream_rules_tripped == ("reasoning-in-content",)
+    assert row.first_content_ms is None
+    assert row.ttft_ms is not None and row.tpot_status == TPOT_DERIVED
+
+
+def test_a_stream_no_rule_applied_to_is_not_counted(tmp_path: Path) -> None:
+    rows = _run(
+        tmp_path,
+        _ScriptedTransport(usage=USAGE, status_code=503),
+        [ApiRequestSpec(prompt="p")],
+    ) + _run(tmp_path, _ScriptedTransport(usage=USAGE), [ApiRequestSpec(prompt="p")])
+    assert [row.stream_rules_tripped for row in rows] == [None, ()]
+    assert stream_conformance_summary(rows) == {
+        "provenance": "derived",
+        "checked": 1,
+        "tripped": {},
+    }
+    assert stream_conformance_summary(rows[:1]) is None
 
 
 def test_client_side_exceptions_are_rows_with_a_type_name(tmp_path: Path) -> None:

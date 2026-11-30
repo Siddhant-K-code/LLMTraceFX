@@ -104,6 +104,11 @@ def test_faithful_run_records_every_request(tmp_path: Path) -> None:
         "total": 16,
     }
     assert result["tokens"]["input_vs_trace"]["requests_compared"] == 4
+    assert result["stream_conformance"] == {
+        "provenance": "derived",
+        "checked": 4,
+        "tripped": {},
+    }
     assert "LOAD_TEST_KEY" in json.dumps(result["target"])
     assert API_KEY not in json.dumps(result)
 
@@ -123,6 +128,26 @@ def test_faithful_run_records_every_request(tmp_path: Path) -> None:
     for path in out.iterdir():
         text = path.read_text()
         assert not any(prompt in text for prompt in prompts)
+
+
+def test_reasoning_sent_as_content_is_counted_and_withheld(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    with fake_openai_server() as server:
+        server.behaviour.content_parts = ("<think>", "hmm", "</think>", "ok")
+        assert _run(_argv(server.endpoint, out)) == 0
+
+    result = read_result(out / RESULT_FILE)
+    assert result["stream_conformance"]["tripped"] == {"reasoning-in-content": 4}
+    assert result["latency_ms"]["ttft"]["count"] == 4
+    for row in _lines(out / REQUESTS_FILE):
+        assert row["stream_rules_tripped"] == ["reasoning-in-content"]
+        assert row["first_content_ms"] is None and row["ttft_ms"] is not None
+    assert (
+        "stream rules tripped: reasoning-in-content 4/4; affected timings withheld"
+        in capsys.readouterr().out
+    )
 
 
 def test_ignore_eos_is_sent_only_when_asked(tmp_path: Path) -> None:

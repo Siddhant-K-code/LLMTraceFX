@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +28,7 @@ from ..collectors.openai_api import (
     build_request_plan,
     stream_chat_completion,
 )
+from ..collectors.stream_conformance import BUFFERED_STREAM, TIMING_RULES
 from ..replay.artifact import TOKENIZER_EXACT
 from ..replay.tokenizer import Encoder
 from ..schema import MetricProvenance
@@ -261,6 +263,12 @@ class RequestRow:
     client_output_tokens: int | None = None
     """This client's own count of the output, or ``None`` when it counted
     nothing. Kept beside ``output_tokens``, never in place of it."""
+    stream_rules_tripped: tuple[str, ...] | None = None
+    """The stream conformance rules this request's stream tripped, empty
+    when none did, ``None`` when no rule applied (no stream, an error or an
+    empty answer). A tripped ``buffered-stream`` withholds ``ttft_ms``,
+    ``first_content_ms`` and so ``tpot_ms``; a tripped
+    ``reasoning-in-content`` withholds ``first_content_ms``."""
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -317,7 +325,22 @@ def row_from_result(
     evidence = result.evidence
     timeline = evidence.timeline
     usage = evidence.usage
-    ttft_ms, ttft_source = _ttft(result)
+    conformance = evidence.stream_conformance
+    tripped = (
+        conformance.tripped
+        if conformance is not None and conformance.rules_checked
+        else None
+    )
+    withheld = frozenset(tripped or ())
+    # A buffered stream reached the client late, so its first-delta time is
+    # the proxy's flush. TTFT counts reasoning, so reasoning sent as content
+    # leaves it valid but makes the first visible content time wrong.
+    ttft_ms, ttft_source = (
+        (None, None) if BUFFERED_STREAM in withheld else _ttft(result)
+    )
+    first_content_ms = (
+        None if withheld & TIMING_RULES else timeline.first_content_token_offset_ms
+    )
     e2e_ms = timeline.completed_offset_ms
     tpot_ms, tpot_status = _tpot(ttft_ms, e2e_ms, usage.completion_tokens)
     completed_offset = (
@@ -342,7 +365,7 @@ def row_from_result(
         finish_reason_code=evidence.finish_reason_code,
         ttft_ms=ttft_ms,
         ttft_source=ttft_source,
-        first_content_ms=timeline.first_content_token_offset_ms,
+        first_content_ms=first_content_ms,
         e2e_ms=e2e_ms,
         output_tokens=usage.completion_tokens,
         prompt_tokens=usage.prompt_tokens,
@@ -355,7 +378,39 @@ def row_from_result(
         prompt_sha256=sha256_text(prompt),
         workload_hash=evidence.plan.workload_hash,
         **_server_reported_fields(result),
+        stream_rules_tripped=tripped,
     )
+
+
+def stream_conformance_summary(rows: Sequence[RequestRow]) -> dict[str, Any] | None:
+    """How many checked streams tripped each rule, or ``None`` when none was.
+
+    A stream is checked when at least one rule applied to it; a short
+    stream is not checked for buffering, so ``checked`` is an upper bound
+    on the streams each rule saw.
+    """
+    checked = [row for row in rows if row.stream_rules_tripped is not None]
+    if not checked:
+        return None
+    tripped = Counter(
+        rule for row in checked for rule in row.stream_rules_tripped or ()
+    )
+    return {
+        "provenance": MetricProvenance.DERIVED.value,
+        "checked": len(checked),
+        "tripped": dict(sorted(tripped.items())),
+    }
+
+
+def stream_conformance_note(summary: Mapping[str, Any] | None) -> str | None:
+    """One line naming the tripped rules, or ``None`` when none tripped."""
+    if summary is None or not summary["tripped"]:
+        return None
+    rules = ", ".join(
+        f"{rule} {count}/{summary['checked']}"
+        for rule, count in summary["tripped"].items()
+    )
+    return f"stream rules tripped: {rules}; affected timings withheld"
 
 
 def client_token_counts(

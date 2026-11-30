@@ -10,9 +10,11 @@ import pytest
 
 from llmtracefx.optimizer.load.api_worker import (
     TPOT_DERIVED,
+    TPOT_UNAVAILABLE,
     ApiRequestSpec,
     RequestRow,
 )
+from llmtracefx.optimizer.load.cli import _point_line
 from llmtracefx.optimizer.load.dispatcher import DispatchContext
 from llmtracefx.optimizer.load.goodput import SloTargets
 from llmtracefx.optimizer.load.sweep import (
@@ -251,6 +253,51 @@ def test_warmup_requests_are_left_out_of_reconciliation_and_cost(
     assert point["cost"]["requests_costed"] == 2
 
 
+def test_stream_rules_are_counted_and_withheld_ttft_bounds_goodput(
+    tmp_path: Path,
+) -> None:
+    inner = _sender()
+    unchecked_or_clean: dict[int, tuple[str, ...] | None] = {1: None, 3: ()}
+
+    def send(spec: ApiRequestSpec, context: DispatchContext) -> RequestRow:
+        row = inner(spec, context)
+        if context.index in unchecked_or_clean:
+            return replace(row, stream_rules_tripped=unchecked_or_clean[context.index])
+        return replace(
+            row,
+            ttft_ms=None,
+            tpot_ms=None,
+            tpot_status=TPOT_UNAVAILABLE,
+            stream_rules_tripped=("buffered-stream",),
+        )
+
+    run = _run(
+        tmp_path,
+        send,
+        points=build_points(concurrency=[1]),
+        slo=SloTargets(ttft_ms=100.0),
+        warmup_requests=1,
+    )
+    (point,) = run_points(run)
+    assert point["stream_conformance"] == {
+        "provenance": "derived",
+        "checked": 2,
+        "tripped": {"buffered-stream": 1},
+    }
+    assert "stream_conformance" in point["warmup"]["excluded_from"]
+    assert point["latency"]["ttft_ms"]["count"] == 2
+    goodput = point["goodput"]
+    assert goodput["request_goodput_fraction"]["value"] is None
+    assert goodput["request_goodput_fraction_bounds"] == {
+        "lower": 2 / 3,
+        "upper": 1.0,
+    }
+    line = _point_line(point)
+    assert (
+        "stream rules tripped: buffered-stream 1/2; affected timings withheld" in line
+    )
+
+
 def test_points_without_warmup_keep_their_shape(tmp_path: Path) -> None:
     (point,) = run_points(
         _run(tmp_path, _sender(), points=build_points(concurrency=[1]))
@@ -258,4 +305,5 @@ def test_points_without_warmup_keep_their_shape(tmp_path: Path) -> None:
     assert "warmup" not in point
     assert "token_reconciliation" not in point
     assert "cost" not in point
+    assert "stream_conformance" not in point
     assert "warmup" not in point["requests"][0]

@@ -1398,7 +1398,10 @@ servers send, each with the network reads to cut it into (`events`,
 `events:N`, `bytes:N` or `whole`), the content, delta counts and tool calls a
 parser must recover, and the rules that must run and trip. Another harness can
 replay the same files against its own stream parser. `sweep-api` and
-`replay run` do not apply these rules yet.
+`replay run` apply the same rules to every request and withhold the timings a
+tripped rule makes wrong; see
+[Stream conformance](docs/load-sweeps.md#stream-conformance) in the sweep
+guide.
 
 #### Viewing a run as a trace
 
