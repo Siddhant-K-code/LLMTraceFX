@@ -90,9 +90,15 @@ jobs:
           code=$?
           set -e
           cat drift.txt
-          echo "code=$code" >> "$GITHUB_OUTPUT"
           { echo '```text'; cat drift.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$code" -eq 1 ]; then exit 1; fi
+          # A usage error also exits 2, so only the report can say a provider
+          # drifted. Any other failure fails the job without opening an issue.
+          if [ "$code" -eq 2 ] && jq -e '.drifted | length > 0' \
+            current/drift_report.json > /dev/null 2>&1; then
+            echo "drifted=true" >> "$GITHUB_OUTPUT"
+          elif [ "$code" -ne 0 ]; then
+            exit "$code"
+          fi
 
       - name: Keep this run as a possible baseline
         if: always()
@@ -103,7 +109,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Open or update the drift issue
-        if: steps.drift.outputs.code == '2'
+        if: steps.drift.outputs.drifted == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

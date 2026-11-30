@@ -64,6 +64,7 @@ from llmtracefx.optimizer.verify_provider.stats import (
     projected_pairs,
     sign_test_p_value,
 )
+from llmtracefx.optimizer.workloads import api_verify
 from llmtracefx.optimizer.workloads.matrix import (
     DECODE_MODE_AUTOREGRESSIVE,
     MatrixManifest,
@@ -914,7 +915,9 @@ def test_a_provider_that_changed_since_the_baseline_has_drifted(tmp_path, nine_r
     assert "cand: drifted_down" in text and "9 newly failing" in text
 
 
-def test_drift_does_not_read_missing_or_reused_rows_as_no_change(tmp_path, bundle):
+def test_drift_does_not_read_missing_or_reused_rows_as_no_change(
+    tmp_path, bundle, monkeypatch
+):
     config = make_config()
     good = stream(GOOD_JSON_ANSWER)
     run(config, bundle, tmp_path / "before", Answers(ref=good, cand=good))
@@ -931,6 +934,17 @@ def test_drift_does_not_read_missing_or_reused_rows_as_no_change(tmp_path, bundl
 
     assert copied["incomplete"] == ["ref", "cand"]
     assert "collected no later than" in by_label(copied)["ref"]["problems"][0]
+
+    # A row the grader could not grade has no pass value to compare.
+    def grader_error(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("grader unavailable")
+
+    monkeypatch.setattr(api_verify, "evaluate_workload", grader_error)
+    run(config, bundle, tmp_path / "ungraded", Answers(ref=good, cand=good))
+    ungraded = drift_report(config, bundle, tmp_path / "before", tmp_path / "ungraded")
+
+    assert ungraded["incomplete"] == ["ref", "cand"]
+    assert by_label(ungraded)["cand"]["problems"] == ["this run: 3 ungraded"]
 
 
 def test_drift_lists_where_rows_were_served_when_it_changed(tmp_path, bundle):

@@ -162,11 +162,18 @@ def drift_comparison(
 
 def _gaps(evidence: ProviderEvidence) -> dict[str, int]:
     counts = Counter(state for state in evidence.states.values())
-    return {
+    gaps = {
         state.value: counts[state]
         for state in (RowState.MISSING, RowState.UNTRUSTED)
         if counts[state]
     }
+    # A trusted row the grader could not grade has no pass value to pair.
+    ungraded = sum(
+        1 for row in evidence.rows.values() if row.metrics[PRIMARY_METRIC] is None
+    )
+    if ungraded:
+        gaps["ungraded"] = ungraded
+    return gaps
 
 
 def _not_after_baseline(current: ProviderEvidence, baseline: ProviderEvidence) -> int:

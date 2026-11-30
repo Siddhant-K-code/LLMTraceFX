@@ -276,7 +276,7 @@ two tests agree:
 | `drifted_up` | The same, above `+margin` |
 | `within_margin` | The interval lies inside `(-margin, +margin)` |
 | `inconclusive` | Anything else. The report adds how many pairs would decide it |
-| `incomplete` | Rows are missing or untrusted in either run, or this run's rows are not newer than the baseline's |
+| `incomplete` | Rows are missing, untrusted or ungraded in either run, or this run's rows are not newer than the baseline's |
 | `unsupported` | No row has a trusted answer in both runs |
 
 The sign test is exact at any number of rows. The interval is not: with a
@@ -300,7 +300,8 @@ provider that got better has changed too. `--alarm down` exits 2 only on
 `drifted_down`.
 
 Evidence drift cannot check is never read as no change. Missing or untrusted
-rows in either run make a provider `incomplete`. So do rows of this run
+rows in either run make a provider `incomplete`, as do rows whose grader
+raised an error and so have no pass value. So do rows of this run
 collected no later than the baseline's last row, which is what a copy of the
 baseline, or a run resumed from one, contains. Rows recorded by another
 LLMTraceFX version may hash differently and count as untrusted, so pin the
