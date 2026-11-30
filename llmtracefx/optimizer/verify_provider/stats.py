@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from statistics import NormalDist
 from typing import Any
 
@@ -36,7 +36,7 @@ from typing import Any
 MAX_PROJECTED_PAIRS = 1_000_000
 
 
-class Verdict(str, Enum):
+class Verdict(StrEnum):
     """What the paired interval says about one metric for one candidate."""
 
     EQUIVALENT_WITHIN_MARGIN = "equivalent_within_margin"
