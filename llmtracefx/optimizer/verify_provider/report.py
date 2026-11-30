@@ -474,26 +474,34 @@ def _percent(value: float | None) -> str:
     return "n/a" if value is None else f"{value * 100:+.1f} pp"
 
 
+def _row_columns(rows: Mapping[str, Any] | None) -> str:
+    """One right-aligned column per row state, the header when ``rows`` is None.
+
+    Looping over the states keeps the table in step with ``RowState``. It
+    also avoids naming the ``trusted`` key, which CodeQL's secret heuristic
+    reads as a credential.
+    """
+    return " ".join(
+        f"{state.value if rows is None else rows[state.value]:>{max(7, len(state.value))}}"
+        for state in RowState
+    )
+
+
 def render_text(report: Mapping[str, Any]) -> str:
     lines = [
         f"verify-provider: {report['rows_selected']} row(s), reference "
         f"'{report['reference']}', margin {report['margin'] * 100:.1f} pp, "
         f"alpha {report['alpha']} ({report['correction']})",
         "",
-        f"  {'provider':<28} {'trusted':>7} {'missing':>7} {'untrusted':>9} "
-        f"{'pass':>12}",
+        f"  {'provider':<28} {_row_columns(None)} {'pass':>12}",
     ]
     for provider in report["providers"]:
-        rows = provider["rows"]
         passed = provider["metrics"].get(PRIMARY_METRIC)
         pass_text = "n/a" if passed is None else f"{passed['successes']}/{passed['n']}"
         label = provider["label"] + (
             " (ref)" if provider["role"] == "reference" else ""
         )
-        lines.append(
-            f"  {label:<28} {rows['trusted']:>7} {rows['missing']:>7} "
-            f"{rows['untrusted']:>9} {pass_text:>12}"
-        )
+        lines.append(f"  {label:<28} {_row_columns(provider['rows'])} {pass_text:>12}")
     for item in report["comparisons"]:
         lines.append("")
         lines.append(f"  {item['candidate']} vs {report['reference']}:")

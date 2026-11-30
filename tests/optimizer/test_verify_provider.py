@@ -462,7 +462,13 @@ def test_evidence_from_an_edited_providers_file_is_not_compared(tmp_path, bundle
     assert document["comparisons"][0]["verdict"] == Verdict.UNSUPPORTED.value
     assert document["comparisons"][0]["metrics"] == {}
     assert document["degraded"] is False
-    assert "no row has a trusted answer from both: unsupported" in render_text(document)
+    text = render_text(document)
+    assert "no row has a trusted answer from both: unsupported" in text
+    assert [line.split()[-5:] for line in text.splitlines()[2:5]] == [
+        ["trusted", "missing", "untrusted", "unsupported", "pass"],
+        ["3", "0", "0", "0", "3/3"],
+        ["0", "0", "3", "0", "n/a"],
+    ]
 
 
 def test_tampered_evidence_is_not_compared(tmp_path, bundle):
