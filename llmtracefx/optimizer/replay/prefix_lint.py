@@ -26,6 +26,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -90,7 +91,7 @@ def _random_id(token: str) -> bool:
         run = found.group()
         switches = sum(
             1
-            for left, right in zip(run, run[1:])
+            for left, right in pairwise(run)
             if left.isalnum() and right.isalnum() and left.isdigit() != right.isdigit()
         )
         if switches >= _MIN_ID_ALTERNATIONS:
@@ -196,7 +197,7 @@ def _session_key(span: OtelInferenceSpan) -> tuple[str, str]:
 
 
 def _first_difference(left: tuple[str, ...], right: tuple[str, ...]) -> int | None:
-    for index, (a, b) in enumerate(zip(left, right)):
+    for index, (a, b) in enumerate(zip(left, right, strict=False)):
         if a != b:
             return index
     return None
