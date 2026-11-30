@@ -158,6 +158,14 @@ def _collect_ttft(
     samples: dict[TtftBasis, list[float]] = defaultdict(list)
     for run in runs:
         if run.api_evidence is not None:
+            tripped = run.api_evidence.timing_rules_tripped
+            if tripped:
+                noun = "rule" if len(tripped) == 1 else "rules"
+                missing.append(
+                    f"run {run.run_id}: time-to-first-token left out because "
+                    f"stream conformance {noun} {', '.join(tripped)} tripped"
+                )
+                continue
             value = run.api_evidence.client_ttft_ms
             if value is not None:
                 samples[TtftBasis.CLIENT_OBSERVED_STREAM].append(value)

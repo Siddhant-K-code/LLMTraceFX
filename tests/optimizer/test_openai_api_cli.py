@@ -348,6 +348,45 @@ def test_successful_collection_writes_artifacts_and_exits_zero(
         assert API_KEY not in artifact.read_text(encoding="utf-8")
 
 
+def test_a_buffered_stream_is_reported_and_persisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ZAI_API_KEY", API_KEY)
+    deltas = [
+        sse({"id": "c", "choices": [{"index": 0, "delta": {"content": f"w{n} "}}]})
+        for n in range(20)
+    ]
+    buffered = [b"".join([*deltas, *SUCCESS_STREAM[1:]])]
+    monkeypatch.setattr(
+        cli, "UrllibStreamingTransport", lambda: FakeTransport(buffered)
+    )
+
+    assert invoke(base_argv(tmp_path)) == 0
+
+    err = capsys.readouterr().err
+    assert "Stream conformance buffered-stream" in err
+    assert "time-to-first-token out" in err
+    evidence = json.loads(
+        (tmp_path / "artifacts" / "api_evidence.json").read_text(encoding="utf-8")
+    )
+    assert evidence["stream_conformance"]["status"] == "inconclusive"
+    assert [f["rule"] for f in evidence["stream_conformance"]["findings"]] == [
+        "buffered-stream"
+    ]
+
+
+def test_a_conforming_stream_prints_no_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ZAI_API_KEY", API_KEY)
+    monkeypatch.setattr(
+        cli, "UrllibStreamingTransport", lambda: FakeTransport(SUCCESS_STREAM)
+    )
+
+    assert invoke(base_argv(tmp_path)) == 0
+    assert "Stream conformance" not in capsys.readouterr().err
+
+
 def test_failed_collection_exits_non_zero_and_still_writes_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

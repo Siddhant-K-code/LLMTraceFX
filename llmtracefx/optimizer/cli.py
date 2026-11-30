@@ -89,6 +89,8 @@ from .collectors.openai_api import (
     collect_openai_stream,
     redact_text_for_dry_run,
 )
+from .collectors.stream_conformance import TIMING_RULES as STREAM_TIMING_RULES
+from .collectors.stream_conformance import StreamConformance
 from .compare.compare import compare
 from .compare.evidence import CompareEvidenceError
 from .compare.explain import format_compare_report_text
@@ -634,6 +636,7 @@ def _cmd_collect_api(args: argparse.Namespace) -> int:
             ),
         )
 
+    _print_stream_findings(result.evidence.stream_conformance)
     if result.record.outcome.success:
         print(f"API experiment record written to {config.output_dir / 'record.json'}")
         return metrics_status
@@ -645,6 +648,22 @@ def _cmd_collect_api(args: argparse.Namespace) -> int:
     )
     print(f"API collection failed: {_scrub_argv_values(detail)}", file=sys.stderr)
     return 1
+
+
+def _print_stream_findings(conformance: StreamConformance | None) -> None:
+    """Warn about tripped stream rules. The messages hold no caller text."""
+    if conformance is None:
+        return
+    for finding in conformance.findings:
+        effect = (
+            "compare leaves this run's time-to-first-token out"
+            if finding.rule in STREAM_TIMING_RULES
+            else "the run is inconclusive"
+        )
+        print(
+            f"Stream conformance {finding.rule} ({effect}): {finding.message}",
+            file=sys.stderr,
+        )
 
 
 SERVER_METRICS_EVIDENCE_NAME = "server_metrics_evidence.json"

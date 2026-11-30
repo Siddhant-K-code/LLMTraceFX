@@ -70,6 +70,7 @@ def api_evidence_payload(
     endpoint_path: str | None = "/v1/chat/completions",
     system_prompt_hash: str | None = None,
     messages: list[dict[str, Any]] | None = None,
+    stream_conformance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the subset of ``api_evidence.json`` the compare loader reads."""
     request_parameters: dict[str, Any] = {}
@@ -144,6 +145,11 @@ def api_evidence_payload(
         "statistics": {},
         "reasoning_content_returned": reasoning_tokens is not None,
         "reasoning_text_persisted": False,
+        **(
+            {}
+            if stream_conformance is None
+            else {"stream_conformance": stream_conformance}
+        ),
     }
 
 
@@ -369,6 +375,7 @@ def write_api_run(
     success: bool = True,
     quality_score: float | None = 1.0,
     write_run_seal: bool = True,
+    stream_conformance: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> Path:
     """Write one synthetic hosted-API run, sidecar and run seal included."""
@@ -415,6 +422,7 @@ def write_api_run(
             cached_prompt_tokens=cached_prompt_tokens,
             reasoning_tokens=reasoning_tokens,
             first_content_token_offset_ms=first_content_token_offset_ms,
+            stream_conformance=stream_conformance,
         ),
         **kwargs,
     )
