@@ -225,7 +225,8 @@ skip cost nothing. `--max-cost-usd` refuses to start when the bound exceeds
 it, or when a provider with rows to send has no price.
 
 `--dry-run` prints the same plan, writes `verify_plan.json`, and sends
-nothing. It exits 2 when a provider is blocked, for example by an unset key.
+nothing. It exits 2 when something would stop the real run: an unset key, or
+a bound over `--max-cost-usd`.
 
 ## Trust
 

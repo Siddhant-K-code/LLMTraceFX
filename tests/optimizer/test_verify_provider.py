@@ -650,6 +650,15 @@ def test_cli_refuses_a_run_it_cannot_keep_under_the_cost_cap(
     assert message in capsys.readouterr().err
     assert [server.bodies for server in servers] == [[], []]
 
+    dry = invoke(
+        "run", config, bundle, tmp_path / "out", "--max-cost-usd", "0.0001", "--dry-run"
+    )
+
+    assert dry == 2
+    err = capsys.readouterr().err
+    assert "blocked: " in err and message in err
+    assert [server.bodies for server in servers] == [[], []]
+
 
 def test_cli_refuses_a_key_in_the_output_dir_and_an_unknown_provider(
     tmp_path, bundle, servers, capsys

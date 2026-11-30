@@ -256,6 +256,22 @@ def _render_plan(plans: tuple[ProviderPlan, ...], total: Decimal | None) -> str:
     return "\n".join(lines)
 
 
+def _cost_blocker(total: Decimal | None, cap: Decimal | None) -> str | None:
+    if cap is None:
+        return None
+    if total is None:
+        return (
+            "--max-cost-usd needs price_per_million for every provider with "
+            "rows to send; the worst case cannot be bounded without it"
+        )
+    if total > cap:
+        return (
+            f"the worst-case cost {total:.4f} USD exceeds --max-cost-usd "
+            f"{cap}; select fewer rows or providers, or raise it"
+        )
+    return None
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     loaded = _load(args)
     if isinstance(loaded, int):
@@ -298,14 +314,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
     ]
     for label, blocker in blocked:
         print(f"  blocked: {label}: {blocker}", file=sys.stderr)
+    cost_blocker = _cost_blocker(total, args.max_cost_usd)
 
     if args.dry_run:
+        if cost_blocker:
+            print(f"  blocked: {cost_blocker}", file=sys.stderr)
         document = {
             "kind": "llmtracefx.verify_provider_plan",
             "config": config.to_dict(),
             "resume": resume,
             "providers": [plan.to_dict() for plan in plans],
             "cost_upper_bound_usd": None if total is None else str(total),
+            "max_cost_usd": (
+                None if args.max_cost_usd is None else str(args.max_cost_usd)
+            ),
         }
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -315,21 +337,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         except OSError as exc:
             return _fail(f"cannot write {PLAN_NAME}: {exc}")
         print("no network request was performed", file=sys.stderr)
-        return 2 if blocked else 0
+        return 2 if blocked or cost_blocker else 0
 
     if blocked:
         return _fail("resolve the blockers above, or check them with --dry-run")
-    if args.max_cost_usd is not None:
-        if total is None:
-            return _fail(
-                "--max-cost-usd needs price_per_million for every provider with "
-                "rows to send; the worst case cannot be bounded without it"
-            )
-        if total > args.max_cost_usd:
-            return _fail(
-                f"the worst-case cost {total:.4f} USD exceeds --max-cost-usd "
-                f"{args.max_cost_usd}; select fewer rows or providers, or raise it"
-            )
+    if cost_blocker:
+        return _fail(cost_blocker)
 
     counts: dict[str, int] = {}
 
