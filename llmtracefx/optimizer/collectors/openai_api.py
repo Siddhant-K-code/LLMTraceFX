@@ -114,6 +114,7 @@ from .server_reported import (
     ServerReportedMetrics,
 )
 from .sse import SSEDecodeError, SSEDecoder, SSEEvent
+from .stream_conformance import StreamConformance, evaluate_stream
 
 API_EVIDENCE_SCHEMA_VERSION = "1"
 ARTIFACT_MANIFEST_NAME = "artifacts.json"
@@ -3281,6 +3282,9 @@ class APIEvidence:
     """The function calls the model streamed, or None when the request
     offered no tools, in which case the field is absent from the persisted
     evidence."""
+    stream_conformance: StreamConformance | None = None
+    """The stream rules checked and the ones that tripped. A tripped rule
+    marks the run inconclusive; see ``stream_conformance.py``."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3313,6 +3317,11 @@ class APIEvidence:
                 {}
                 if self.tool_calls is None
                 else {"tool_calls": [call.to_dict() for call in self.tool_calls]}
+            ),
+            **(
+                {}
+                if self.stream_conformance is None
+                else {"stream_conformance": self.stream_conformance.to_dict()}
             ),
         }
 
@@ -3391,6 +3400,13 @@ class _StreamAccumulator:
         self.events: list[StreamEventTiming] = []
         self.total_event_count = 0
         self.content_arrival_times: list[float] = []
+        self.generated_event_count = 0
+        self.generated_read_count = 0
+        """Network reads that delivered at least one generated delta.
+        Counted per read rather than per distinct timestamp, because a
+        coarse clock gives separate reads the same time."""
+        self._read_index = 0
+        self._last_generated_read = -1
         self.response_id: str | None = None
         self.provider_request_id: str | None = None
         self.response_model: str | None = None
@@ -3464,6 +3480,7 @@ class _StreamAccumulator:
                 # local CPU into inter-token latency that no observer could
                 # have seen: several deltas can arrive in a single chunk.
                 observed_at = self._clock()
+                self._read_index += 1
                 if self.first_body_chunk_at is None:
                     self.first_body_chunk_at = observed_at
                 if deadline is not None and observed_at >= deadline:
@@ -3499,6 +3516,7 @@ class _StreamAccumulator:
                         break
                 return None
             final_at = self._clock() if observed_at is None else observed_at
+            self._read_index += 1
             for event in decoder.close():
                 failure = self._handle_event(event, final_at, redact=redact)
                 if failure is not None:
@@ -3754,6 +3772,12 @@ class _StreamAccumulator:
                     self.reasoning_observed_from_first_generated_event = bool(reasoning)
                 self.last_generated_token_at = now
 
+        if content or reasoning or tool_characters:
+            self.generated_event_count += 1
+            if self._last_generated_read != self._read_index:
+                self._last_generated_read = self._read_index
+                self.generated_read_count += 1
+
         if content:
             if (
                 self.content_delta_count >= _MAX_CONTENT_DELTA_TIMINGS
@@ -3985,6 +4009,15 @@ class _StreamAccumulator:
         if self.finish_outcome != _FINISH_FAILURE:
             return None
         return self.finish_reason_code
+
+    def stream_conformance(self) -> StreamConformance:
+        return evaluate_stream(
+            content="".join(self.content_parts),
+            generated_events=self.generated_event_count,
+            generated_reads=self.generated_read_count,
+            tools_offered=self._tools_requested,
+            structured_tool_calls=len(self._tool_calls),
+        )
 
     def content_text(self, *, force_boundary: bool = False) -> str:
         """The final answer, scrubbed as one string.
@@ -4792,6 +4825,7 @@ def stream_chat_completion(
         failure=failure,
         server_reported=accumulator.server_reported.result(),
         tool_calls=None if config.tools is None else tool_calls,
+        stream_conformance=accumulator.stream_conformance(),
     )
 
     record = _build_record(

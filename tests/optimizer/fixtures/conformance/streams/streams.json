@@ -1,0 +1,350 @@
+{
+  "format": "llmtracefx-stream-conformance/1",
+  "rules": [
+    "reasoning-in-content",
+    "buffered-stream",
+    "tool-call-in-content"
+  ],
+  "cases": [
+    {
+      "name": "reasoning-content-field",
+      "stream": "reasoning-content-field.sse",
+      "describes": "vLLM with --reasoning-parser: reasoning in delta.reasoning_content, the answer in delta.content",
+      "expect": {
+        "success": true,
+        "content": "A stack is last in, first out.",
+        "content_deltas": 4,
+        "reasoning_deltas": 2,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": []
+      }
+    },
+    {
+      "name": "reasoning-field",
+      "stream": "reasoning-field.sse",
+      "describes": "the newer delta.reasoning key (vLLM 0.10+, OpenRouter, Ollama)",
+      "expect": {
+        "success": true,
+        "content": "A stack is last in, first out.",
+        "content_deltas": 4,
+        "reasoning_deltas": 2,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": []
+      }
+    },
+    {
+      "name": "empty-think-block",
+      "stream": "empty-think-block.sse",
+      "describes": "Qwen3 with enable_thinking false: an empty <think></think> block ahead of the answer is not reasoning",
+      "expect": {
+        "success": true,
+        "content_deltas": 5,
+        "reasoning_deltas": 0,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": []
+      }
+    },
+    {
+      "name": "think-tags-in-content",
+      "stream": "think-tags-in-content.sse",
+      "describes": "a reasoning model served without a reasoning parser: <think> tags arrive in delta.content",
+      "expect": {
+        "success": true,
+        "content_deltas": 9,
+        "reasoning_deltas": 0,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": [
+          "reasoning-in-content"
+        ]
+      }
+    },
+    {
+      "name": "think-close-only",
+      "stream": "think-close-only.sse",
+      "describes": "a template that prefills <think> in the prompt (DeepSeek-R1-0528, Qwen3) with no parser: only the closing tag reaches the output",
+      "expect": {
+        "success": true,
+        "content_deltas": 8,
+        "reasoning_deltas": 0,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": [
+          "reasoning-in-content"
+        ]
+      }
+    },
+    {
+      "name": "think-tags-discussed",
+      "stream": "think-tags-discussed.sse",
+      "describes": "an answer that mentions the tags after opening one is not reasoning markup",
+      "expect": {
+        "success": true,
+        "content_deltas": 4,
+        "reasoning_deltas": 0,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": []
+      }
+    },
+    {
+      "name": "harmony-in-content",
+      "stream": "harmony-in-content.sse",
+      "describes": "gpt-oss without a harmony parser (llama.cpp --reasoning-format none): channel markup in delta.content",
+      "expect": {
+        "success": true,
+        "content_deltas": 7,
+        "reasoning_deltas": 0,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": [
+          "reasoning-in-content"
+        ]
+      }
+    },
+    {
+      "name": "harmony-special-tokens-stripped",
+      "stream": "harmony-special-tokens-stripped.sse",
+      "describes": "gpt-oss decoded with special tokens skipped: the channel names run into the text",
+      "expect": {
+        "success": true,
+        "content_deltas": 7,
+        "reasoning_deltas": 0,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": [
+          "reasoning-in-content"
+        ]
+      }
+    },
+    {
+      "name": "tool-calls-streamed",
+      "stream": "tool-calls-streamed.sse",
+      "describes": "vLLM with a tool-call parser: id and name first, arguments streamed in fragments",
+      "tools": true,
+      "expect": {
+        "success": true,
+        "content_deltas": 0,
+        "tool_calls": [
+          [
+            "get_weather",
+            "{\"city\": \"Paris\"}"
+          ]
+        ],
+        "checked": [],
+        "trips": []
+      }
+    },
+    {
+      "name": "tool-calls-parallel-split-reads",
+      "stream": "tool-calls-parallel-split-reads.sse",
+      "describes": "two calls interleaved by index, read 7 bytes at a time so reads split JSON mid-token",
+      "chunking": "bytes:7",
+      "tools": true,
+      "expect": {
+        "success": true,
+        "content_deltas": 0,
+        "tool_calls": [
+          [
+            "get_weather",
+            "{\"city\": \"Paris\"}"
+          ],
+          [
+            "get_weather",
+            "{\"city\": \"Kyōto\"}"
+          ]
+        ],
+        "checked": [],
+        "trips": []
+      }
+    },
+    {
+      "name": "tool-calls-whole-without-index",
+      "stream": "tool-calls-whole-without-index.sse",
+      "describes": "Gemini's OpenAI-compatible endpoint: each call whole in one delta, no index",
+      "tools": true,
+      "expect": {
+        "success": true,
+        "content_deltas": 0,
+        "tool_calls": [
+          [
+            "get_weather",
+            "{\"city\":\"Paris\"}"
+          ]
+        ],
+        "checked": [],
+        "trips": []
+      }
+    },
+    {
+      "name": "tool-call-in-content-hermes",
+      "stream": "tool-call-in-content-hermes.sse",
+      "describes": "tools offered to a server without --enable-auto-tool-choice: a Hermes <tool_call> block arrives as text",
+      "tools": true,
+      "expect": {
+        "success": true,
+        "content_deltas": 4,
+        "tool_calls": [],
+        "checked": [
+          "reasoning-in-content",
+          "tool-call-in-content"
+        ],
+        "trips": [
+          "tool-call-in-content"
+        ]
+      }
+    },
+    {
+      "name": "tool-call-in-content-mistral",
+      "stream": "tool-call-in-content-mistral.sse",
+      "describes": "a Mistral [TOOL_CALLS] call returned as text because the server's tool-call parser is off",
+      "tools": true,
+      "expect": {
+        "success": true,
+        "content_deltas": 3,
+        "tool_calls": [],
+        "checked": [
+          "reasoning-in-content",
+          "tool-call-in-content"
+        ],
+        "trips": [
+          "tool-call-in-content"
+        ]
+      }
+    },
+    {
+      "name": "tools-offered-plain-answer",
+      "stream": "tools-offered-plain-answer.sse",
+      "describes": "tools offered and the model answers in plain text without calling one",
+      "tools": true,
+      "expect": {
+        "success": true,
+        "content_deltas": 4,
+        "tool_calls": [],
+        "checked": [
+          "reasoning-in-content",
+          "tool-call-in-content"
+        ],
+        "trips": []
+      }
+    },
+    {
+      "name": "tool-call-marker-without-tools",
+      "stream": "tool-call-marker-without-tools.sse",
+      "describes": "the same Hermes text when no tools were offered is just text",
+      "expect": {
+        "success": true,
+        "content_deltas": 3,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": []
+      }
+    },
+    {
+      "name": "unbuffered-stream",
+      "stream": "long-answer.sse",
+      "describes": "24 deltas, one per network read: what an unbuffered server sends",
+      "expect": {
+        "success": true,
+        "content_deltas": 24,
+        "checked": [
+          "reasoning-in-content",
+          "buffered-stream"
+        ],
+        "trips": []
+      }
+    },
+    {
+      "name": "buffered-proxy-whole",
+      "stream": "long-answer.sse",
+      "describes": "the same 24 deltas released in one read, as behind nginx with proxy_buffering on",
+      "chunking": "whole",
+      "expect": {
+        "success": true,
+        "content_deltas": 24,
+        "checked": [
+          "reasoning-in-content",
+          "buffered-stream"
+        ],
+        "trips": [
+          "buffered-stream"
+        ]
+      }
+    },
+    {
+      "name": "buffered-proxy-blocks",
+      "stream": "long-answer.sse",
+      "describes": "the same 24 deltas in two reads, as a proxy flushing fixed-size buffers",
+      "chunking": "events:13",
+      "expect": {
+        "success": true,
+        "content_deltas": 24,
+        "checked": [
+          "reasoning-in-content",
+          "buffered-stream"
+        ],
+        "trips": [
+          "buffered-stream"
+        ]
+      }
+    },
+    {
+      "name": "coalesced-pairs",
+      "stream": "long-answer.sse",
+      "describes": "the same 24 deltas two per read: TCP or TLS coalescing is not buffering",
+      "chunking": "events:2",
+      "expect": {
+        "success": true,
+        "content_deltas": 24,
+        "checked": [
+          "reasoning-in-content",
+          "buffered-stream"
+        ],
+        "trips": []
+      }
+    },
+    {
+      "name": "short-stream-whole",
+      "stream": "short-stream-whole.sse",
+      "describes": "8 deltas in one read: too few to call the stream buffered, so the rule is not checked",
+      "chunking": "whole",
+      "expect": {
+        "success": true,
+        "content_deltas": 8,
+        "checked": [
+          "reasoning-in-content"
+        ],
+        "trips": []
+      }
+    },
+    {
+      "name": "crlf-keepalive-byte-reads",
+      "stream": "crlf-keepalive-byte-reads.sse",
+      "describes": "CRLF line endings, keepalive comments and multibyte UTF-8, read one byte at a time",
+      "chunking": "bytes:1",
+      "expect": {
+        "success": true,
+        "content": "naïve café 日本語 🙂naïve café 日本語 🙂naïve café 日本語 🙂",
+        "content_deltas": 24,
+        "reasoning_deltas": 2,
+        "checked": [
+          "reasoning-in-content",
+          "buffered-stream"
+        ],
+        "trips": []
+      }
+    }
+  ]
+}

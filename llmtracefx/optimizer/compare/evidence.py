@@ -73,6 +73,8 @@ from ..collectors.openai_api import (
     _read_bounded_regular_file,
     artifact_set_is_complete,
 )
+from ..collectors.stream_conformance import TIMING_RULES as STREAM_TIMING_RULES
+from ..collectors.stream_conformance import stream_conformance_from_dict
 from ..load.artifact import find_sweep_artifact, sweep_refusal
 from ..schema import ExperimentRecord
 from ..tune.loader import ExcludedRun, LoadedEvidence, RunEvidence, load_evidence
@@ -234,6 +236,15 @@ class ApiEvidence:
     thinking_type: str | None = None
     messages: tuple[tuple[str, str], ...] = ()
     """``(role, content_sha256)`` per message. Digests only, never text."""
+    stream_rules_tripped: tuple[str, ...] = ()
+    """Stream conformance rules the collector reported as tripped."""
+
+    @property
+    def timing_rules_tripped(self) -> tuple[str, ...]:
+        """Tripped rules that make the client-observed timing unusable."""
+        return tuple(
+            rule for rule in self.stream_rules_tripped if rule in STREAM_TIMING_RULES
+        )
 
     def fingerprint(self) -> dict[str, Any]:
         """Everything this comparison reads out of the sidecar.
@@ -258,6 +269,7 @@ class ApiEvidence:
             "usage_malformed_fields": list(self.usage_malformed_fields),
             "decode_settings": self.decode_settings.to_dict(),
             "client_ttft_ms": self.client_ttft_ms,
+            "stream_rules_tripped": list(self.stream_rules_tripped),
         }
 
     @classmethod
@@ -355,6 +367,11 @@ class ApiEvidence:
                 )
             messages.append((role, digest))
 
+        try:
+            conformance = stream_conformance_from_dict(data.get("stream_conformance"))
+        except ValueError as exc:
+            raise ApiEvidenceError(f"api_evidence.json {exc}") from exc
+
         return cls(
             schema_version=_optional_str(
                 data, "schema_version", context="api_evidence"
@@ -365,6 +382,7 @@ class ApiEvidence:
             endpoint=endpoint,
             thinking_type=thinking_type,
             messages=tuple(messages),
+            stream_rules_tripped=(() if conformance is None else conformance.tripped),
             provider=_optional_str(plan, "provider", context="plan"),
             model_id=_optional_str(plan, "model_id", context="plan"),
             model_revision=_optional_str(plan, "model_revision", context="plan"),

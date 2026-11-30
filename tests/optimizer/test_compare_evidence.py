@@ -211,6 +211,39 @@ def test_api_evidence_requires_a_plan() -> None:
         ApiEvidence.from_dict({"usage": {}})
 
 
+def test_api_evidence_reads_tripped_stream_rules() -> None:
+    evidence = ApiEvidence.from_dict(
+        api_evidence_payload(
+            run_id="r1",
+            stream_conformance={
+                "status": "inconclusive",
+                "rules_checked": ["reasoning-in-content", "tool-call-in-content"],
+                "findings": [
+                    {"rule": "reasoning-in-content", "message": "m"},
+                    {"rule": "tool-call-in-content", "message": "m"},
+                ],
+            },
+        )
+    )
+    assert evidence.stream_rules_tripped == (
+        "reasoning-in-content",
+        "tool-call-in-content",
+    )
+    assert evidence.timing_rules_tripped == ("reasoning-in-content",)
+    assert (
+        ApiEvidence.from_dict(api_evidence_payload(run_id="r2")).stream_rules_tripped
+        == ()
+    )
+
+
+def test_api_evidence_refuses_a_malformed_stream_conformance_block() -> None:
+    payload = api_evidence_payload(
+        run_id="r1", stream_conformance={"rules_checked": [], "findings": "none"}
+    )
+    with pytest.raises(ApiEvidenceError, match="stream_conformance"):
+        ApiEvidence.from_dict(payload)
+
+
 def test_api_evidence_rejects_a_non_integer_token_count() -> None:
     payload = api_evidence_payload(run_id="r1")
     payload["usage"]["prompt_tokens"] = "1000"

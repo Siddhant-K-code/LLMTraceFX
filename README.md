@@ -1132,6 +1132,11 @@ estimated cost metrics where those values exist. It does not:
 - choose a winner when the evidence is tied, within noise, or limited to one
   system.
 
+A hosted run whose stream tripped a timing rule (`reasoning-in-content` or
+`buffered-stream`, see [Stream conformance](#stream-conformance)) keeps its
+other metrics, but its time to first content is left out and the reason is
+listed under the system's missing evidence.
+
 Cost objectives require `--pricing` with a versioned manifest. No rates are
 built in or fetched. Every monetary result is estimated from provider-reported
 usage and the supplied rate entry. The file
@@ -1369,6 +1374,31 @@ both change the request, so both are part of the config hash. A server that
 sends nothing leaves nothing. See
 [Per-request server numbers](docs/load-sweeps.md#per-request-server-numbers)
 for the field mapping and the pinned upstream sources.
+
+#### Stream conformance
+
+`collect-api` checks each stream for three server or proxy behaviours that
+leave a run looking healthy while its timing or tool calls are wrong. A rule
+that trips does not fail the run. `api_evidence.json` gets a
+`stream_conformance` section with status `inconclusive` and the rule's
+message, and `collect-api` prints it. A rule runs only when the stream gives
+it something to judge; the section lists the rules that ran (`pass` when none
+tripped, `not_checked` when none applied). Messages never quote the answer.
+
+| Rule | Trips when | Effect |
+| --- | --- | --- |
+| `reasoning-in-content` | the answer opens with a `<think>` block, holds a `</think>` with no opening tag (a chat template that prefills it), or opens with harmony channel markup (`<\|channel\|>`, `<\|start\|>`, or `analysis...assistantfinal` once the special tokens are stripped). The server's reasoning parser is off or wrong, so the first content token is really the first reasoning token. An empty `<think></think>` is ignored | `compare` leaves out the run's time to first content |
+| `buffered-stream` | 16 or more content, reasoning or tool call events arrived at 8 or more events per network read on average. An unbuffered server sends each event as its own HTTP chunk and each read returns at most one chunk, so a healthy stream averages close to one. Only a server or proxy that holds the stream back (nginx `proxy_buffering on`, a gateway that batches) packs that many into each read, and the client saw them late | `compare` leaves out the run's time to first content |
+| `tool-call-in-content` | tools were offered, no structured `tool_calls` arrived, and the answer holds a tool call marker (Hermes `<tool_call>`, `<\|tool_call\|>`, Mistral `[TOOL_CALLS]`, Llama `<\|python_tag\|>`, DeepSeek `<｜tool▁calls▁begin｜>`). The server's tool parser is off | the run is inconclusive; timing stands |
+
+The cases under
+[`tests/optimizer/fixtures/conformance/streams`](tests/optimizer/fixtures/conformance/streams/streams.json)
+are SSE bodies in the shapes vLLM, SGLang, llama.cpp, Gemini and harmony
+servers send, each with the network reads to cut it into (`events`,
+`events:N`, `bytes:N` or `whole`), the content, delta counts and tool calls a
+parser must recover, and the rules that must run and trip. Another harness can
+replay the same files against its own stream parser. `sweep-api` and
+`replay run` do not apply these rules yet.
 
 #### Viewing a run as a trace
 

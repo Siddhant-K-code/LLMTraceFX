@@ -191,6 +191,44 @@ def test_local_peak_memory_stays_local_only(tmp_path: Path) -> None:
             )
 
 
+def _tripped(rule: str) -> dict[str, object]:
+    return {
+        "status": "inconclusive",
+        "rules_checked": [rule],
+        "findings": [{"rule": rule, "message": "synthetic finding"}],
+    }
+
+
+def test_a_tripped_timing_rule_leaves_the_runs_ttft_out(tmp_path: Path) -> None:
+    write_api_run(tmp_path, "clean", first_content_token_offset_ms=200.0)
+    write_api_run(
+        tmp_path,
+        "buffered",
+        first_content_token_offset_ms=900.0,
+        stream_conformance=_tripped("buffered-stream"),
+    )
+    report = compare(results_dirs=(tmp_path,), policy=_policy())
+    system = report.strata[0].ranked[0]
+    assert system.evidence_count == 2
+    assert system.mean_ttft_ms == pytest.approx(200.0)
+    assert any(
+        "run buffered" in note and "rule buffered-stream tripped" in note
+        for note in system.missing_evidence
+    )
+
+
+def test_a_tripped_non_timing_rule_keeps_the_runs_ttft(tmp_path: Path) -> None:
+    write_api_run(tmp_path, "clean", first_content_token_offset_ms=200.0)
+    write_api_run(
+        tmp_path,
+        "text-call",
+        first_content_token_offset_ms=400.0,
+        stream_conformance=_tripped("tool-call-in-content"),
+    )
+    report = compare(results_dirs=(tmp_path,), policy=_policy())
+    assert report.strata[0].ranked[0].mean_ttft_ms == pytest.approx(300.0)
+
+
 def test_missing_measurements_stay_unavailable_never_zero(tmp_path: Path) -> None:
     write_api_run(tmp_path, "api-1", first_content_token_offset_ms=None)
     report = compare(results_dirs=(tmp_path,), policy=_policy())
