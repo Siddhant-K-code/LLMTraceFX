@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import secrets
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -46,6 +47,10 @@ from .formats import (
     TraceFormatError,
     parse_trace,
 )
+from .prefix_lint import LINT_FORMATS
+from .prefix_lint import exit_code as lint_exit_code
+from .prefix_lint import lint_prefix
+from .prefix_lint import summary_lines as lint_summary_lines
 from .prompts import PromptSaltError, new_salt, validate_salt
 from .run import (
     DEFAULT_MAX_DISPATCH_LAG_S,
@@ -54,6 +59,7 @@ from .run import (
     ReplayOptions,
     ReplayRunError,
     build_result,
+    check_session_header,
     check_target,
     dispatch_schedule,
     exit_code,
@@ -240,6 +246,26 @@ def add_replay_parser(subparsers: Any) -> argparse.ArgumentParser:
     plan.add_argument("--output-dir", required=True)
     plan.set_defaults(func=_cmd_plan)
 
+    lint = commands.add_parser(
+        "lint-prefix",
+        help=(
+            "Find what changes a session's prompt prefix between turns, such "
+            "as a timestamp or reordered tools. Reads OTel GenAI content "
+            "attributes and prints no prompt text. No network access."
+        ),
+        allow_abbrev=False,
+    )
+    lint.add_argument("trace", help="Trace file to read")
+    lint.add_argument(
+        "--format",
+        required=True,
+        choices=LINT_FORMATS,
+        dest="trace_format",
+        help="Trace format. Only OTel GenAI traces carry prompt content.",
+    )
+    lint.add_argument("--json", action="store_true", help="Print the report as JSON")
+    lint.set_defaults(func=_cmd_lint_prefix)
+
     run = commands.add_parser(
         "run",
         help="Send the schedule to an OpenAI-compatible endpoint at trace times",
@@ -328,6 +354,27 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Do not send stream_options.include_usage. Without it vLLM and "
             "SGLang report no token counts, so token fidelity stays empty."
+        ),
+    )
+    parser.add_argument(
+        "--session-header",
+        metavar="NAME",
+        default=None,
+        help=(
+            "Send header NAME with a stable per-session value, "
+            "<run-id>-s<session>, so a router that pins sessions to a replica "
+            "can do so. Multi-turn traces only. The name is recorded; values "
+            "are not."
+        ),
+    )
+    parser.add_argument(
+        "--cache-salt",
+        action="store_true",
+        help=(
+            "Send vLLM's cache_salt field with one fresh random salt for the "
+            "run, so turns of a session share cache with each other but not "
+            "with other tenants or earlier runs. The salt is never recorded. "
+            "A vLLM extension; other servers may reject it."
         ),
     )
     add_server_reported_arguments(parser)
@@ -510,6 +557,19 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_lint_prefix(args: argparse.Namespace) -> int:
+    try:
+        document = lint_prefix(Path(args.trace), args.trace_format)
+    except TraceFormatError as exc:
+        return _fail(exc)
+    if args.json:
+        print(json.dumps(document, indent=2, allow_nan=False))
+    else:
+        for line in lint_summary_lines(document):
+            print(line)
+    return lint_exit_code(document)
+
+
 def schedule_from_args(args: argparse.Namespace, trace: ParsedTrace) -> ReplaySchedule:
     salt = new_salt() if args.prompt_salt is None else validate_salt(args.prompt_salt)
     selection = Selection(
@@ -632,6 +692,7 @@ def _run_argv(args: argparse.Namespace) -> tuple[str, ...]:
             None if args.tokenizer is None else display_name(args.tokenizer),
         ),
         ("--tokenizer-revision", args.tokenizer_revision),
+        ("--session-header", args.session_header),
     ):
         if value is not None:
             argv.extend((flag, str(value)))
@@ -642,6 +703,7 @@ def _run_argv(args: argparse.Namespace) -> tuple[str, ...]:
         ("--exclude-failed", args.exclude_failed),
         ("--ignore-eos", args.ignore_eos),
         ("--no-stream-usage", args.no_stream_usage),
+        ("--cache-salt", args.cache_salt),
         ("--trtllm-return-metrics", args.trtllm_return_metrics),
         ("--sglang-return-details", args.sglang_return_details),
         ("--allow-remote-load", args.allow_remote_load),
@@ -670,6 +732,8 @@ def _base_config(args: argparse.Namespace) -> APICollectionConfig:
         stream_include_usage=not args.no_stream_usage,
         trtllm_return_metrics=args.trtllm_return_metrics,
         extra_body=server_reported_extra_body(args),
+        # 32 random bytes, the strength vLLM recommends. Held only in memory.
+        cache_salt=secrets.token_urlsafe(32) if args.cache_salt else None,
     )
 
 
@@ -688,6 +752,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         max_dispatch_lag_s=args.max_dispatch_lag_s,
         ignore_eos=args.ignore_eos,
         allow_remote_load=args.allow_remote_load,
+        session_header=args.session_header,
+        cache_salt=args.cache_salt,
     )
     try:
         if args.max_dispatch_lag_s < 0:
@@ -698,6 +764,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             )
         trace = load_trace(args)
         schedule = schedule_from_args(args, trace)
+        check_session_header(schedule, options)
         base = _base_config(args)
         check_target(base.endpoint, options)
         metrics_url = (

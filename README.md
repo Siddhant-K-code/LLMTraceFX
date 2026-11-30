@@ -1647,6 +1647,49 @@ and `incomplete` when Ctrl-C stopped the run early. The exit code is 0 when
 faithful, 2 when lagged or incomplete, and 1 on errors or when every request
 failed.
 
+Multi-turn runs also record `tokens.cached_by_turn`: the cached prompt tokens
+the server reported for each turn index, where turn 0 is each session's first
+request, and their share of the prompt tokens. A turn whose responses carry no
+`prompt_tokens_details.cached_tokens` is `unavailable` with null values, not
+zero, because a server that does not report cached tokens has not reported a
+miss. A turn where only some responses report it is `partial`. The summary
+prints the first eight turns.
+
+Two flags make a replay behave more like agent traffic:
+
+- `--session-header NAME` sends the header `NAME: <run-id>-s<session>` on
+  every request of a session, so a router that pins a session to one replica
+  can do so. It needs a multi-turn format. The header name is recorded; its
+  values are not.
+- `--cache-salt` sends vLLM's `cache_salt` request field with a value drawn
+  at random for each run, so the run cannot reuse prefix cache left by other
+  tenants or earlier runs. The value is held in memory only and is redacted
+  from any error the server echoes; the result records only that a salt was
+  sent. Servers that do not know the field may reject the request.
+
+`replay lint-prefix` checks whether a recorded agent kept its prompt prefix
+stable from turn to turn, which is what lets a prefix cache hit. It reads
+`otel-genai` traces whose spans captured message content
+(`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` in most
+instrumentations). Within each session, keyed by `gen_ai.conversation.id`
+or else by `traceId`, it compares every call with the one before it and
+reports the first place the earlier call is not a prefix of the later one:
+changed system instructions, changed or reordered tool definitions, or a
+message that was changed, dropped or inserted. Each break is classified by
+what changed at that point: a timestamp, a UUID, a hex id, a random-looking
+id, or something else.
+
+```bash
+uv run llmtracefx-optimizer replay lint-prefix agent.otlp.jsonl --format otel-genai
+```
+
+The report holds counts, kinds, causes and positions only; no prompt text,
+tool definitions or raw ids. `--json` prints it as JSON. The exit code is 0
+when no avoidable break was found, 2 when a break was caused by a timestamp,
+an id or reordered tools, and 1 on errors or when no call pair carried
+content to compare. Other breaks, such as summarizing earlier turns, are
+reported but do not fail the check, since they can be deliberate.
+
 ### Apple Instruments and Metal
 
 Check support before recording:

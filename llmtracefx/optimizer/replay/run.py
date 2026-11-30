@@ -72,7 +72,7 @@ from .artifact import (
     tool_record,
     write_text,
 )
-from .formats import CACHED_TOKEN_FORMATS
+from .formats import CACHED_TOKEN_FORMATS, SESSION_FORMATS
 from .schedule import (
     History,
     ReplaySchedule,
@@ -112,20 +112,59 @@ class PromptMismatchError(RuntimeError):
     """A regenerated prompt or history did not hash to the schedule's value."""
 
 
+SESSION_HEADER_VALUE = "<run-id>-s<session>"
+"""How each session's header value is formed. Values are not recorded."""
+
+CACHE_SALT_POLICY = (
+    "one fresh random salt for the whole run, sent in every request so the "
+    "turns of a session can share cache with each other but not with other "
+    "tenants or earlier runs; the value is never recorded"
+)
+
+
 @dataclass(frozen=True)
 class ReplayOptions:
     max_in_flight: int = MAX_CONCURRENCY
     max_dispatch_lag_s: float = DEFAULT_MAX_DISPATCH_LAG_S
     ignore_eos: bool = False
     allow_remote_load: bool = False
+    session_header: str | None = None
+    """Header name that carries a stable per-session id, for routers that
+    pin a session to one replica."""
+    cache_salt: bool = False
+    """The base config sends a per-run ``cache_salt``."""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        record: dict[str, Any] = {
             "max_in_flight": self.max_in_flight,
             "max_dispatch_lag_s": self.max_dispatch_lag_s,
             "ignore_eos": self.ignore_eos,
             "allow_remote_load": self.allow_remote_load,
         }
+        # Only written when set, so existing replay results are unchanged.
+        if self.session_header is not None:
+            record["session_header"] = {
+                "name": self.session_header,
+                "value": SESSION_HEADER_VALUE,
+            }
+        if self.cache_salt:
+            record["cache_salt_sent"] = True
+            record["cache_salt_policy"] = CACHE_SALT_POLICY
+        return record
+
+
+def session_header_value(run_id: str, session: int) -> str:
+    return f"{run_id}-s{session}"
+
+
+def check_session_header(schedule: ReplaySchedule, options: ReplayOptions) -> None:
+    """Refuse a session header for a trace whose requests have no sessions."""
+    if options.session_header is not None and not schedule.multi_turn:
+        raise ReplayRunError(
+            f"--session-header needs a multi-turn trace "
+            f"({', '.join(sorted(SESSION_FORMATS))}); every {schedule.trace.format} "
+            "request is independent, so there is no session to pin"
+        )
 
 
 def check_target(endpoint: str, options: ReplayOptions) -> None:
@@ -143,13 +182,21 @@ def _spec(
     prompt: str,
     options: ReplayOptions,
     history: History = (),
+    *,
+    run_id: str,
 ) -> ApiRequestSpec:
+    headers: tuple[tuple[str, str], ...] = ()
+    if options.session_header is not None and request.session is not None:
+        headers = (
+            (options.session_header, session_header_value(run_id, request.session)),
+        )
     return ApiRequestSpec(
         prompt=prompt,
         history=history,
         run_id_suffix=request.request_id,
         max_tokens=request.target_output_tokens,
         extra_body={"ignore_eos": True} if options.ignore_eos else None,
+        headers=headers,
     )
 
 
@@ -176,6 +223,7 @@ def preflight_schedule(
                 schedule.prompt_at(builder, request.index),
                 options,
                 schedule.history_at(builder, request.index),
+                run_id=base.run_id,
             )
             for request in requests[start : start + chunk]
         ]
@@ -242,7 +290,9 @@ def dispatch_schedule(
             raise PromptMismatchError(request.request_id)
         if (history_sha256(history) if history else None) != request.history_sha256:
             raise PromptMismatchError(f"{request.request_id} history")
-        return api_send(_spec(request, prompt, options, history), context)
+        return api_send(
+            _spec(request, prompt, options, history, run_id=base.run_id), context
+        )
 
     report = dispatch(
         schedule.requests,
@@ -460,6 +510,64 @@ def session_counts(
     }
 
 
+def cached_by_turn(
+    schedule: ReplaySchedule, rows: Sequence[RequestRow]
+) -> dict[str, Any] | None:
+    """Provider-reported cached prompt tokens per turn, else ``None``.
+
+    A turn whose successful requests report no cached count is
+    ``unavailable`` with null totals, never zero: a server that does not
+    report ``prompt_tokens_details.cached_tokens`` has not reported a miss.
+    """
+    if not schedule.multi_turn:
+        return None
+    by_turn: dict[int, list[RequestRow]] = {}
+    for request, row in zip(schedule.requests, rows, strict=True):
+        by_turn.setdefault(request.turn or 0, []).append(row)
+    turns = []
+    for turn, turn_rows in sorted(by_turn.items()):
+        succeeded = [row for row in turn_rows if row.sent and row.success is True]
+        reporting = [row for row in succeeded if row.cached_prompt_tokens is not None]
+        both = [row for row in reporting if row.prompt_tokens is not None]
+        prompt_total = sum(row.prompt_tokens or 0 for row in both)
+        if not succeeded:
+            status = "no_successful_requests"
+        elif not reporting:
+            status = "unavailable"
+        elif len(reporting) < len(succeeded):
+            status = "partial"
+        else:
+            status = "reported"
+        turns.append(
+            {
+                "turn": turn,
+                "requests": len(turn_rows),
+                "succeeded": len(succeeded),
+                "requests_reporting": len(reporting),
+                "status": status,
+                "cached_prompt_tokens": (
+                    sum(row.cached_prompt_tokens or 0 for row in reporting)
+                    if reporting
+                    else None
+                ),
+                "cached_fraction": (
+                    sum(row.cached_prompt_tokens or 0 for row in both) / prompt_total
+                    if prompt_total
+                    else None
+                ),
+            }
+        )
+    return {
+        "provenance": MetricProvenance.PROVIDER_REPORTED.value,
+        "basis": (
+            "successful requests; turn 0 is each session's first request; "
+            "cached_fraction is cached over prompt tokens among requests "
+            "reporting both"
+        ),
+        "turns": turns,
+    }
+
+
 def _target(base: APICollectionConfig, environ: Mapping[str, str]) -> dict[str, Any]:
     plan = build_request_plan(base, environ=environ).to_dict()
     target = {
@@ -483,6 +591,8 @@ def _target(base: APICollectionConfig, environ: Mapping[str, str]) -> dict[str, 
         # Only written when set, so existing replay results are unchanged.
         target["header_names"] = plan["header_names"]
         target["trtllm_return_metrics"] = True
+    if base.cache_salt is not None:
+        target["cache_salt_sent"] = True
     return target
 
 
@@ -617,6 +727,11 @@ def build_result(
                 "requests_reporting": len(cached),
                 "total": sum(cached) if cached else None,
             },
+            **(
+                {}
+                if (curve := cached_by_turn(schedule, rows)) is None
+                else {"cached_by_turn": curve}
+            ),
             "planned_prefix_reuse": summary.get("prefix_reuse"),
             **(
                 {
@@ -701,9 +816,37 @@ def summary_lines(document: Mapping[str, Any]) -> list[str]:
             f"({recorded['requests_recording_it']} sent requests recording it; "
             "not reproducible, since replayed prompts share no prefix)"
         )
+    curve = document["tokens"].get("cached_by_turn")
+    if curve is not None:
+        lines.append(_curve_line(curve["turns"]))
     verdict = document["fidelity"]
     lines.append(f"fidelity: {verdict['verdict']}: {'; '.join(verdict['reasons'])}")
     return lines
+
+
+_CURVE_TURNS_SHOWN = 8
+
+
+def _curve_point(turn: Mapping[str, Any]) -> str:
+    status = turn["status"]
+    if status == "unavailable":
+        value = "unavailable"
+    elif status == "no_successful_requests":
+        value = "no successes"
+    elif turn["cached_fraction"] is not None:
+        value = f"{turn['cached_fraction']:.0%}"
+    else:
+        value = f"{turn['cached_prompt_tokens']} tokens"
+    if status == "partial":
+        value += " (partial)"
+    return f"{turn['turn']}: {value}"
+
+
+def _curve_line(turns: Sequence[Mapping[str, Any]]) -> str:
+    points = [_curve_point(turn) for turn in turns[:_CURVE_TURNS_SHOWN]]
+    if len(turns) > _CURVE_TURNS_SHOWN:
+        points.append(f"... {len(turns)} turns in the result")
+    return "cached prompt share by turn (provider-reported): " + ", ".join(points)
 
 
 def server_metrics_record(

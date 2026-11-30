@@ -120,7 +120,8 @@ class ApiRequestSpec:
     ``run_id_suffix`` names the request inside the run; it defaults to the
     zero-padded dispatch index. ``history`` holds earlier conversation
     turns sent before ``prompt``, as ``(role, content)`` pairs; the
-    collector config checks its shape.
+    collector config checks its shape. ``headers`` are added to the base
+    config's ``extra_headers``, such as a per-session routing header.
     """
 
     prompt: str
@@ -129,6 +130,7 @@ class ApiRequestSpec:
     max_tokens: int | None = None
     extra_body: Mapping[str, Any] | None = None
     history: tuple[tuple[str, str], ...] = ()
+    headers: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt:
@@ -152,6 +154,8 @@ class ApiRequestSpec:
             )
         if self.extra_body is not None and not isinstance(self.extra_body, Mapping):
             raise OpenAIStreamCollectorError("extra_body must be a mapping or None")
+        if not isinstance(self.headers, tuple):
+            raise OpenAIStreamCollectorError("headers must be a tuple of (name, value)")
 
 
 def request_config(
@@ -173,6 +177,7 @@ def request_config(
             spec.max_tokens if spec.max_tokens is not None else base.max_output_tokens
         ),
         extra_body=extra,
+        extra_headers=base.extra_headers + spec.headers,
     )
 
 

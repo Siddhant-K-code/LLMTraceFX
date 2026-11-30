@@ -503,3 +503,102 @@ def test_other_formats_record_no_trace_cached_tokens(tmp_path: Path) -> None:
     assert (
         "recorded_cached_prompt_tokens" not in read_result(out / RESULT_FILE)["tokens"]
     )
+
+
+def test_session_header_pins_each_session_and_cache_salt_stays_private(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    with fake_openai_server() as server:
+        argv = _argv(
+            server.endpoint, out, "--session-header", "X-Session-ID", "--cache-salt"
+        )
+        argv[2:5] = [MULTI, "--format", "aiperf-multi-turn"]
+        assert _run(argv) == 0
+        bodies = list(server.bodies)
+        headers = [{k.lower(): v for k, v in h.items()} for h in server.request_headers]
+
+    salts = {body["cache_salt"] for body in bodies}
+    assert len(salts) == 1
+    (salt,) = salts
+    assert len(salt) >= 22
+    by_size = sorted(
+        zip(bodies, headers, strict=True), key=lambda p: len(p[0]["messages"])
+    )
+    assert {h["x-session-id"] for _, h in by_size} == {
+        "replay-s0",
+        "replay-s1",
+        "replay-s2",
+    }
+    longest = [h["x-session-id"] for b, h in by_size if len(b["messages"]) == 5]
+    assert longest == ["replay-s0"]
+
+    result = read_result(out / RESULT_FILE)
+    assert result["target"]["cache_salt_sent"] is True
+    assert result["options"]["cache_salt_sent"] is True
+    assert result["options"]["session_header"]["name"] == "X-Session-ID"
+    assert "--cache-salt" in result["target"]["command"]
+    assert "--session-header" in result["target"]["command"]
+    for path in out.iterdir():
+        text = path.read_text()
+        assert salt not in text
+        assert "replay-s0" not in text
+    assert salt not in capsys.readouterr().out
+
+
+def test_session_header_needs_a_multi_turn_trace(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with fake_openai_server() as server:
+        argv = _argv(server.endpoint, tmp_path / "out", "--session-header", "X-S")
+        assert _run(argv) == 1
+        assert server.bodies == []
+    assert "--session-header needs a multi-turn trace" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_cached_tokens_by_turn_are_reported_per_turn(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    with fake_openai_server() as server:
+        argv = _argv(server.endpoint, out)
+        argv[2:5] = [MULTI, "--format", "aiperf-multi-turn"]
+        assert _run(argv) == 0
+    curve = read_result(out / RESULT_FILE)["tokens"]["cached_by_turn"]
+    assert curve["provenance"] == "provider_reported"
+    assert [turn["turn"] for turn in curve["turns"]] == [0, 1, 2]
+    first = curve["turns"][0]
+    assert first["status"] == "reported"
+    assert first["cached_prompt_tokens"] == 4 * first["requests_reporting"]
+    assert first["cached_fraction"] == pytest.approx(4 / 11)
+    assert "cached prompt share by turn (provider-reported): 0: 36%" in (
+        capsys.readouterr().out
+    )
+
+
+def test_unreported_cached_tokens_by_turn_are_unavailable_not_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    with fake_openai_server() as server:
+        server.behaviour.usage = {
+            "prompt_tokens": 11,
+            "completion_tokens": 3,
+            "total_tokens": 14,
+        }
+        argv = _argv(server.endpoint, out)
+        argv[2:5] = [MULTI, "--format", "aiperf-multi-turn"]
+        assert _run(argv) == 0
+    turns = read_result(out / RESULT_FILE)["tokens"]["cached_by_turn"]["turns"]
+    assert {turn["status"] for turn in turns} == {"unavailable"}
+    assert all(turn["cached_prompt_tokens"] is None for turn in turns)
+    assert all(turn["cached_fraction"] is None for turn in turns)
+    assert "0: unavailable, 1: unavailable" in capsys.readouterr().out
+
+
+def test_single_turn_formats_have_no_turn_curve(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    with fake_openai_server() as server:
+        assert _run(_argv(server.endpoint, out)) == 0
+    assert "cached_by_turn" not in read_result(out / RESULT_FILE)["tokens"]

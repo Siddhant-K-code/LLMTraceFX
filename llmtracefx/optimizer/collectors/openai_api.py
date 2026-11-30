@@ -1424,11 +1424,36 @@ class APICollectionConfig:
     the evidence, and the definitions' digest joins the plan and the config
     hash. ``None`` by default, which leaves every existing request and hash
     unchanged."""
+    extra_headers: tuple[tuple[str, str], ...] = ()
+    """Additional request headers as ``(name, value)`` pairs, such as a
+    session id a router pins sessions on. Names join the request plan and
+    the config hash; values are never recorded. A header the collector sets
+    or a connection-level header is refused. Empty by default, which leaves
+    every existing request and hash unchanged."""
+    cache_salt: str | None = field(default=None, repr=False)
+    """vLLM's ``cache_salt`` body field. Requests with different salts share
+    no prefix-cache blocks, so a run with a fresh salt cannot reuse cache
+    left by other tenants or earlier runs. The value is private: it is sent
+    and never recorded, hashed or printed. The plan and the config hash
+    record only that a salt was sent."""
 
     def __post_init__(self) -> None:
         if not self.run_id:
             raise OpenAIStreamCollectorError("run_id must be non-empty")
         _check_history(self.history)
+        if self.extra_headers:
+            object.__setattr__(
+                self, "extra_headers", _validated_extra_headers(self.extra_headers)
+            )
+        if self.cache_salt is not None and not (
+            isinstance(self.cache_salt, str)
+            and _CACHE_SALT_PATTERN.fullmatch(self.cache_salt)
+        ):
+            # The value is never echoed: it is meant to stay private.
+            raise OpenAIStreamCollectorError(
+                "cache_salt must be 22 to 256 characters of [A-Za-z0-9_-], "
+                "such as secrets.token_urlsafe(32)"
+            )
         if not _PROVIDER_LABEL_PATTERN.match(self.provider or ""):
             raise OpenAIStreamCollectorError(
                 "provider must be a short label matching "
@@ -1526,6 +1551,73 @@ _RESERVED_BODY_FIELDS = frozenset(
 )
 
 
+_CACHE_SALT_PATTERN = re.compile(r"[A-Za-z0-9_-]{22,256}")
+_HEADER_NAME_PATTERN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")
+"""An RFC 9110 token, bounded so a name stays a label rather than a payload."""
+_HEADER_VALUE_PATTERN = re.compile(r"[\x21-\x7e](?:[\x20-\x7e]{0,254}[\x21-\x7e])?")
+"""Visible ASCII with inner spaces: no CR or LF, so a value cannot inject a
+header line, and no outer whitespace, which servers strip anyway."""
+_COLLECTOR_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "content-type",
+        "accept",
+        TRTLLM_RETURN_METRICS_HEADER.lower(),
+        # Connection-level headers belong to the HTTP client.
+        "host",
+        "content-length",
+        "connection",
+        "transfer-encoding",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+        "expect",
+    }
+)
+
+
+def _validated_extra_headers(headers: Any) -> tuple[tuple[str, str], ...]:
+    if not isinstance(headers, tuple):
+        raise OpenAIStreamCollectorError(
+            "extra_headers must be a tuple of (name, value)"
+        )
+    seen: set[str] = set()
+    for index, header in enumerate(headers):
+        if not (
+            isinstance(header, tuple)
+            and len(header) == 2
+            and all(isinstance(part, str) for part in header)
+        ):
+            raise OpenAIStreamCollectorError(
+                f"extra_headers[{index}] must be a (name, value) pair of strings"
+            )
+        name, value = header
+        if not _HEADER_NAME_PATTERN.fullmatch(name):
+            raise OpenAIStreamCollectorError(
+                f"extra_headers[{index}]: a header name is 1 to 64 token "
+                "characters, such as X-Session-ID"
+            )
+        folded = name.lower()
+        if folded in _COLLECTOR_HEADERS:
+            raise OpenAIStreamCollectorError(
+                f"extra_headers[{index}]: {name} is set by the collector or the "
+                "HTTP client"
+            )
+        if folded in seen:
+            raise OpenAIStreamCollectorError(
+                f"extra_headers[{index}]: {name} is given twice"
+            )
+        seen.add(folded)
+        if not _HEADER_VALUE_PATTERN.fullmatch(value):
+            raise OpenAIStreamCollectorError(
+                f"extra_headers[{index}]: the {name} value must be 1 to 256 "
+                "visible ASCII characters"
+            )
+    return headers
+
+
 def _validated_extra_body(config: APICollectionConfig) -> dict[str, Any]:
     extra = config.extra_body
     if not isinstance(extra, Mapping) or not extra:
@@ -1542,6 +1634,8 @@ def _validated_extra_body(config: APICollectionConfig) -> dict[str, Any]:
         # Only while the collector sends its own definitions, so a caller
         # that already passes ``tools`` through ``extra_body`` keeps working.
         reserved = reserved | {"tools"}
+    if config.cache_salt is not None:
+        reserved = reserved | {"cache_salt"}
     clashes = sorted(set(extra) & reserved)
     if clashes:
         raise OpenAIStreamCollectorError(
@@ -2180,11 +2274,14 @@ class _Redactor:
             whitespace_bound=whitespace_bound,
         )
 
-    def __init__(self, credential: str | None) -> None:
+    def __init__(self, credential: str | None, *private: str | None) -> None:
+        """``private`` holds further values to scrub, such as a cache salt."""
         self._credential = credential or None
         variants: list[_CredentialVariant] = []
-        if self._credential:
-            for spelling in self._spellings(self._credential):
+        for secret in (self._credential, *private):
+            if not secret:
+                continue
+            for spelling in self._spellings(secret):
                 variant = self._variant(spelling)
                 if variant is not None:
                     variants.append(variant)
@@ -2457,6 +2554,8 @@ class RequestPlan:
     """Count, names and canonical digest of the offered tool definitions,
     or None when no tools were sent. Descriptions and parameter schemas
     are not persisted, only their digest."""
+    cache_salt_sent: bool = False
+    """A ``cache_salt`` body field was sent. Its value is never recorded."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2483,6 +2582,7 @@ class RequestPlan:
             "config_hash": self.config_hash,
             "workload_hash": self.workload_hash,
             **({} if self.tools is None else {"tools": dict(self.tools)}),
+            **({"cache_salt_sent": True} if self.cache_salt_sent else {}),
         }
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -2558,6 +2658,8 @@ def _extension_fields(config: APICollectionConfig) -> dict[str, Any]:
 def _request_body(config: APICollectionConfig) -> dict[str, Any]:
     body = _core_request_parameters(config)
     body.update(_extension_fields(config))
+    if config.cache_salt is not None:
+        body["cache_salt"] = config.cache_salt
     if config.tools is not None:
         body["tools"] = [dict(tool) for tool in config.tools]
     body["messages"] = _build_messages(config)
@@ -2634,6 +2736,18 @@ def _config_identity_hash(config: APICollectionConfig) -> str:
                 if config.tools is None
                 else {"tools_sha256": _tools_sha256(config.tools)}
             ),
+            # Header values and the salt value vary per session or per run
+            # and the salt is private, so only names and presence count.
+            **(
+                {
+                    "extra_header_names": sorted(
+                        name.lower() for name, _ in config.extra_headers
+                    )
+                }
+                if config.extra_headers
+                else {}
+            ),
+            **({"cache_salt_sent": True} if config.cache_salt is not None else {}),
         }
     )
     return identity
@@ -2647,6 +2761,7 @@ def _request_headers(config: APICollectionConfig, credential: str) -> dict[str, 
     }
     if config.trtllm_return_metrics:
         headers[TRTLLM_RETURN_METRICS_HEADER] = "1"
+    headers.update(config.extra_headers)
     return headers
 
 
@@ -2790,6 +2905,7 @@ def build_request_plan(
                 "sha256": _tools_sha256(config.tools),
             }
         ),
+        cache_salt_sent=config.cache_salt is not None,
     )
 
 
@@ -4306,6 +4422,12 @@ def _assert_credential_not_embedded(
     haystacks.extend(
         (f"history[{index}]", text) for index, (_, text) in enumerate(config.history)
     )
+    # Names are persisted in the plan; a value is sent in the clear beside
+    # the Authorization header, so a credential there is refused as well.
+    haystacks.extend(
+        (f"extra_headers[{index}]", f"{name}: {value}")
+        for index, (name, value) in enumerate(config.extra_headers)
+    )
     if config.extra_body is not None:
         haystacks.append(("extra_body", json.dumps(config.extra_body, sort_keys=True)))
     if config.tools is not None:
@@ -4565,7 +4687,8 @@ def stream_chat_completion(
     resolved_environ = os.environ if environ is None else environ
     credential = _resolve_credential(config, resolved_environ)
     _assert_credential_not_embedded(credential, config)
-    redact = _Redactor(credential)
+    # A server that rejects cache_salt may echo it back in its error body.
+    redact = _Redactor(credential, config.cache_salt)
     plan = build_request_plan(config, environ=resolved_environ)
 
     request = HTTPRequest(
