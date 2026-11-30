@@ -10,6 +10,8 @@ file, a ``trtllm-bench --report_json`` file or one test from a llama.cpp
 ``profile_export.jsonl`` with its summary and computes the statistics itself.
 ``import_engine_otlp_file`` reads the request spans an inference engine
 wrote to its own OTLP/JSON trace and computes the statistics itself.
+Each one runs the whole-run conformance rules (``conformance``) and records
+the outcome in the artifact.
 The perf gate accepts the written artifact. Only the standard library is
 imported here.
 """
@@ -62,6 +64,7 @@ from .artifact import (
     parse_json_document,
     read_imported_benchmark,
 )
+from .conformance import with_conformance
 from .engine_otlp import ENGINE_LAYOUTS, import_engine_otlp, looks_like_otlp_traces
 from .guidellm import import_guidellm, looks_like_guidellm_report
 from .llama_bench import import_llama_bench, looks_like_llama_bench
@@ -187,6 +190,16 @@ def import_benchmark_file(
     Raises :class:`BenchmarkImportError` when the file is unreadable,
     malformed, from another tool, of an unsupported schema, or mixes runs.
     """
+    return with_conformance(
+        _import_benchmark_file(
+            Path(path), tool, benchmark=benchmark, concurrency=concurrency
+        )
+    )
+
+
+def _import_benchmark_file(
+    path: Path, tool: str, *, benchmark: int | None, concurrency: int | None
+) -> ImportedBenchmark:
     if tool not in _COMMANDS:
         raise BenchmarkImportError(f"unsupported tool {tool!r}")
     if benchmark is not None and tool not in _SELECTABLE:
@@ -196,7 +209,6 @@ def import_benchmark_file(
         )
     if concurrency is not None and tool != TRTLLM_BENCH_TOOL:
         raise BenchmarkImportError("--concurrency applies only to trtllm-bench")
-    path = Path(path)
     raw, text = _read_source(path)
     if looks_like_aiperf_records(text):
         raise BenchmarkImportError(_records_hint(path))
@@ -334,7 +346,7 @@ def import_engine_otlp_file(
     path = Path(path)
     raw, text = _read_source(path)
     try:
-        return import_engine_otlp(
+        imported = import_engine_otlp(
             text,
             layout=ENGINE_LAYOUTS[tool],
             sha256=hashlib.sha256(raw).hexdigest(),
@@ -345,6 +357,7 @@ def import_engine_otlp_file(
         )
     except BenchmarkImportError as exc:
         raise BenchmarkImportError(f"{path}: {exc}") from exc
+    return with_conformance(imported)
 
 
 def detected_command(tool: str) -> str:

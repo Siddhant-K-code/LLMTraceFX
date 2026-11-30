@@ -1,0 +1,167 @@
+{
+  "description": "Conformance corpus for `llmtracefx optimizer import`. Each case imports one source file and states which rules the importer checks and which trip. A tripped rule marks the run inconclusive and the perf gate leaves it out. Source paths are relative to this file; the clean cases reuse the importer fixtures.",
+  "cases": [
+    {
+      "case": "vllm-bench-clean",
+      "tool": "vllm-bench",
+      "source": "../importers/vllm_full.json",
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": []
+    },
+    {
+      "case": "vllm-bench-requests-missing",
+      "tool": "vllm-bench",
+      "source": "vllm_requests_missing.json",
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": ["request-count-mismatch"],
+      "reference": "kubernetes-sigs/inference-perf#913",
+      "note": "num_prompts is 24 but 16 completed and 0 failed."
+    },
+    {
+      "case": "vllm-bench-ttft-after-e2el",
+      "tool": "vllm-bench",
+      "source": "vllm_ttft_after_e2el.json",
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": ["first-token-after-end"],
+      "note": "p99_ttft_ms is above p99_e2el_ms over the same requests."
+    },
+    {
+      "case": "aiperf-clean",
+      "tool": "aiperf",
+      "source": "../importers/aiperf_v1_7.json",
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": []
+    },
+    {
+      "case": "aiperf-legacy-clean",
+      "tool": "aiperf",
+      "source": "../importers/aiperf_legacy.json",
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": []
+    },
+    {
+      "case": "aiperf-requests-missing",
+      "tool": "aiperf",
+      "source": "aiperf_requests_missing.json",
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": ["request-count-mismatch"],
+      "reference": "kubernetes-sigs/inference-perf#913",
+      "note": "The profiling phase declares 600 requests; 200 completed and 0 failed."
+    },
+    {
+      "case": "aiperf-records-clean",
+      "tool": "aiperf",
+      "source": "../importers/aiperf_records_summary.json",
+      "records": "../importers/aiperf_records.jsonl",
+      "checked": [
+        "request-count-mismatch",
+        "first-token-after-end",
+        "warmup-prompt-reuse",
+        "timestamps-out-of-order"
+      ],
+      "trips": []
+    },
+    {
+      "case": "aiperf-records-warmup-reuse",
+      "tool": "aiperf",
+      "source": "../importers/aiperf_records_summary.json",
+      "records": "aiperf_records_warmup_reuse.jsonl",
+      "checked": [
+        "request-count-mismatch",
+        "first-token-after-end",
+        "warmup-prompt-reuse",
+        "timestamps-out-of-order"
+      ],
+      "trips": ["warmup-prompt-reuse"],
+      "reference": "ai-dynamo/aiperf#1656",
+      "note": "Two profiling requests re-send the warmup conversations conv-0000 and conv-0001."
+    },
+    {
+      "case": "aiperf-records-ack-before-start",
+      "tool": "aiperf",
+      "source": "../importers/aiperf_records_summary.json",
+      "records": "aiperf_records_ack_before_start.jsonl",
+      "checked": [
+        "request-count-mismatch",
+        "first-token-after-end",
+        "warmup-prompt-reuse",
+        "timestamps-out-of-order"
+      ],
+      "trips": ["timestamps-out-of-order"],
+      "note": "One profiling record's request_ack_ns is 2 ms before its request_start_ns."
+    },
+    {
+      "case": "aiperf-records-ttft-after-latency",
+      "tool": "aiperf",
+      "source": "../importers/aiperf_records_summary.json",
+      "records": "aiperf_records_ttft_after_latency.jsonl",
+      "checked": [
+        "request-count-mismatch",
+        "first-token-after-end",
+        "warmup-prompt-reuse",
+        "timestamps-out-of-order"
+      ],
+      "trips": ["first-token-after-end"],
+      "note": "One profiling record's time_to_first_token is 40 ms after its request_latency."
+    },
+    {
+      "case": "guidellm-clean",
+      "tool": "guidellm",
+      "source": "../importers/guidellm_v2.json",
+      "benchmark": 0,
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": []
+    },
+    {
+      "case": "guidellm-clean-with-failure",
+      "tool": "guidellm",
+      "source": "../importers/guidellm_v2.json",
+      "benchmark": 1,
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": []
+    },
+    {
+      "case": "guidellm-requests-missing",
+      "tool": "guidellm",
+      "source": "guidellm_requests_missing.json",
+      "benchmark": 0,
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": ["request-count-mismatch"],
+      "reference": "kubernetes-sigs/inference-perf#913",
+      "note": "max_requests is 80; 64 completed and none failed or were cut off."
+    },
+    {
+      "case": "guidellm-ttft-after-latency",
+      "tool": "guidellm",
+      "source": "guidellm_ttft_after_latency.json",
+      "benchmark": 0,
+      "checked": ["request-count-mismatch", "first-token-after-end"],
+      "trips": ["first-token-after-end"],
+      "note": "The slowest first token (1310 ms) is after the slowest request ended (1.24 s)."
+    },
+    {
+      "case": "sglang-bench-clean",
+      "tool": "sglang-bench",
+      "source": "../importers/sglang_bench.jsonl",
+      "benchmark": 0,
+      "checked": ["first-token-after-end"],
+      "trips": []
+    },
+    {
+      "case": "trtllm-bench-clean",
+      "tool": "trtllm-bench",
+      "source": "../importers/trtllm_bench.json",
+      "concurrency": 8,
+      "checked": ["first-token-after-end"],
+      "trips": []
+    },
+    {
+      "case": "llama-bench-not-checked",
+      "tool": "llama-bench",
+      "source": "../importers/llama_bench.jsonl",
+      "benchmark": 0,
+      "checked": [],
+      "trips": []
+    }
+  ]
+}

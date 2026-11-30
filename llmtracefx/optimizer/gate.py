@@ -519,6 +519,11 @@ def _imported_metric(tool: str, metric: str) -> tuple[str, str]:
 
 
 def _imported_sample(item: ImportedBenchmark, name: str, stat: str) -> _Sample | str:
+    if item.conformance is not None and item.conformance.findings:
+        return "inconclusive at import: " + "; ".join(
+            f"{finding.rule}: {finding.message}"
+            for finding in item.conformance.findings
+        )
     server = name in SERVER_METRICS.get(item.source.tool, ())
     failed = item.totals.get("failed_requests")
     if failed is None:
