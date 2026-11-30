@@ -88,9 +88,11 @@ class _ScriptedTransport:
         self.status_code = status_code
         self.error = error
         self.bodies: list[dict[str, Any]] = []
+        self.headers: list[dict[str, str]] = []
 
     def open_stream(self, request: HTTPRequest) -> _Response:
         self.bodies.append(json.loads(request.body))
+        self.headers.append(dict(request.headers))
         if self.error is not None:
             raise self.error
         if self.status_code != 200:
@@ -209,6 +211,30 @@ def test_spec_max_tokens_and_extra_body_override_the_base(tmp_path: Path) -> Non
     assert second["messages"][0] == {"role": "system", "content": "be brief"}
     assert rows[1].run_id == "sweep-r2"
     assert rows[0].finish_reason == "length"
+
+
+def test_spec_headers_are_added_to_the_base_headers(tmp_path: Path) -> None:
+    transport = _ScriptedTransport(usage=None)
+    specs = [
+        ApiRequestSpec(prompt="one", headers=(("X-Session", "s0"),)),
+        ApiRequestSpec(prompt="two"),
+    ]
+    _run(tmp_path, transport, specs, extra_headers=(("X-Tenant", "t"),))
+
+    first, second = transport.headers
+    assert (first["X-Tenant"], first["X-Session"]) == ("t", "s0")
+    assert second["X-Tenant"] == "t" and "X-Session" not in second
+
+
+def test_a_spec_header_cannot_repeat_a_base_header(tmp_path: Path) -> None:
+    config = base_config(
+        tmp_path,
+        "http://127.0.0.1:9/v1/chat/completions",
+        extra_headers=(("X-Session", "base"),),
+    )
+    spec = ApiRequestSpec(prompt="p", headers=(("x-session", "s0"),))
+    with pytest.raises(OpenAIStreamCollectorError, match="given twice"):
+        preflight(config, [spec], environ=ENVIRON)
 
 
 @pytest.mark.parametrize(

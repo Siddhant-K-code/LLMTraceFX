@@ -1425,7 +1425,7 @@ run code stay out of packs.
 | X2 | Paired A/B verdicts in `compare`, with a config-confound pre-check (chunked prefill, prefix caching, block size, KV dtype) | M | Speculative decoding on and off, quantization (top-1 agreement, first divergence, KL divergence when logprobs exist) and KV offload. Config alone moved median TTFT up to 64x between vLLM and SGLang in [arXiv:2611.05991](https://arxiv.org/abs/2611.05991) | [#224](https://github.com/Siddhant-K-code/LLMTraceFX/issues/224) |
 | X3 | Silent-behavior auditor for Ollama, LM Studio and mlx-lm | M | Cached token counts, TTFT ratio and a context-length needle. Finding type: feature claimed, effect not observed | [#222](https://github.com/Siddhant-K-code/LLMTraceFX/issues/222) |
 | X4 | Stream-conformance fixture corpus applied to the importers | S to M | A tripped rule makes the imported run `inconclusive` | [#221](https://github.com/Siddhant-K-code/LLMTraceFX/issues/221) |
-| X5 | `--session-header` and `--cache-salt`, a per-turn cached-token curve and a prefix-stability lint | S | Multi-turn agent traffic | [#223](https://github.com/Siddhant-K-code/LLMTraceFX/issues/223) |
+| X5 | `--session-header` and `--cache-salt`, a per-turn cached-token curve and a prefix-stability lint | S | **Built**: `replay run` sends both flags and records `tokens.cached_by_turn`; `replay lint-prefix` checks `otel-genai` traces with captured content and fails only on breaks from timestamps, ids or reordered tools | [#223](https://github.com/Siddhant-K-code/LLMTraceFX/issues/223) |
 
 ### Later
 

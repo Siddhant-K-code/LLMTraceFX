@@ -6358,3 +6358,102 @@ def test_a_credential_split_across_argument_fragments_is_redacted(
         API_KEY[:_MIN_LEAKED_PREFIX_CHARS]
         not in (config.output_dir / "api_evidence.json").read_text()
     )
+
+
+# --- Extra headers and cache salt --------------------------------------------
+
+SALT = "salt-for-tests-0123456789abcdef"
+
+
+def test_extra_headers_are_sent_and_only_their_names_recorded(tmp_path: Path) -> None:
+    config = make_config(tmp_path, extra_headers=(("X-Session-ID", "pin-value-42"),))
+
+    result, transport = run(config, glm_stream())
+
+    assert result.record.outcome.success is True
+    assert transport.requests[0].headers["X-Session-ID"] == "pin-value-42"
+    plan = build_request_plan(config)
+    assert "X-Session-ID" in plan.header_names
+    for path in config.output_dir.iterdir():
+        assert "pin-value-42" not in path.read_text(encoding="utf-8")
+    assert (
+        build_request_plan(config).config_hash
+        != build_request_plan(make_config(tmp_path)).config_hash
+    )
+
+
+@pytest.mark.parametrize(
+    ("headers", "match"),
+    [
+        ((("Authorization", "x"),), "set by the collector"),
+        ((("content-type", "x"),), "set by the collector"),
+        ((("X-A", "1"), ("x-a", "2")), "given twice"),
+        ((("X-A", "bad\r\nX-B: 1"),), "visible ASCII"),
+        ((("X A", "1"),), "token characters"),
+        ((("X-A", ""),), "visible ASCII"),
+    ],
+)
+def test_extra_headers_are_validated(
+    tmp_path: Path, headers: tuple[tuple[str, str], ...], match: str
+) -> None:
+    with pytest.raises(OpenAIStreamCollectorError, match=match):
+        make_config(tmp_path, extra_headers=headers)
+
+
+def test_a_credential_in_an_extra_header_is_refused(tmp_path: Path) -> None:
+    config = make_config(tmp_path, extra_headers=(("X-Echo", API_KEY),))
+    with pytest.raises(OpenAIStreamCollectorError):
+        run(config, glm_stream())
+
+
+def test_cache_salt_is_sent_but_never_recorded(tmp_path: Path) -> None:
+    config = make_config(tmp_path, cache_salt=SALT)
+
+    result, transport = run(config, glm_stream())
+
+    assert result.record.outcome.success is True
+    assert json.loads(transport.requests[0].body)["cache_salt"] == SALT
+    plan = build_request_plan(config)
+    assert plan.cache_salt_sent is True
+    assert SALT not in plan.to_json()
+    assert SALT not in repr(config)
+    for path in config.output_dir.iterdir():
+        assert SALT not in path.read_text(encoding="utf-8")
+    # Whether a salt was sent is identity; its per-run value is not.
+    assert (
+        plan.config_hash
+        == build_request_plan(
+            make_config(tmp_path, cache_salt=SALT.upper())
+        ).config_hash
+    )
+    assert plan.config_hash != build_request_plan(make_config(tmp_path)).config_hash
+
+
+@pytest.mark.parametrize("salt", ["short", "x" * 257, "has space in it 0123456789"])
+def test_a_malformed_cache_salt_is_refused(tmp_path: Path, salt: str) -> None:
+    with pytest.raises(OpenAIStreamCollectorError, match="cache_salt must be"):
+        make_config(tmp_path, cache_salt=salt)
+
+
+def test_extra_body_cannot_set_cache_salt_alongside_the_collector(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(OpenAIStreamCollectorError, match="controls: cache_salt"):
+        make_config(tmp_path, cache_salt=SALT, extra_body={"cache_salt": "x"})
+    plain = make_config(tmp_path, extra_body={"cache_salt": "x" * 22})
+    assert build_request_plan(plain).cache_salt_sent is False
+
+
+def test_a_cache_salt_echoed_in_an_error_body_is_redacted(tmp_path: Path) -> None:
+    config = make_config(tmp_path, cache_salt=SALT)
+    body = json.dumps(
+        {"error": {"message": f"unknown field cache_salt={SALT}"}}
+    ).encode()
+
+    result, _ = run(config, FakeResponse([body], status_code=400))
+
+    failure = result.evidence.failure
+    assert failure is not None
+    assert SALT not in failure.message
+    for path in config.output_dir.iterdir():
+        assert SALT not in path.read_text(encoding="utf-8")

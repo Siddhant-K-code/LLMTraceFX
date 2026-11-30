@@ -1757,6 +1757,71 @@ def _otel_spans(row: dict[str, Any], where: str) -> Iterator[tuple[str, Any]]:
                 yield f"{scope_where}.spans[{k}]", span
 
 
+def _otel_trace_id(span: dict[str, Any], where: str) -> str:
+    """The span's trace id, lowercased."""
+    trace_id = span.get("traceId")
+    if (
+        not isinstance(trace_id, str)
+        or not _TRACE_ID.fullmatch(trace_id.lower())
+        or not trace_id.strip("0")
+    ):
+        raise TraceFormatError(
+            f"{where}: traceId must be 32 hex digits and not all zero"
+        )
+    return trace_id.lower()
+
+
+@dataclass(frozen=True)
+class OtelInferenceSpan:
+    """One chat, text_completion or generate_content span and its attributes."""
+
+    where: str
+    trace_id: str
+    start_ns: int
+    attributes: dict[str, Any]
+
+
+class OtelInferenceSpans:
+    """Stream the inference spans of an OTel GenAI trace with their attributes.
+
+    The span structure, trace id and start time are checked as replay checks
+    them. Token counts and status are not, because a reader of content
+    attributes, such as the prefix lint, needs neither. ``sha256`` and
+    ``size_bytes`` are set once the file has been read to the end.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.file_name = self.path.name
+        self.sha256: str | None = None
+        self.size_bytes: int | None = None
+
+    def __iter__(self) -> Iterator[OtelInferenceSpan]:
+        label = self.file_name
+        with _open_regular(self.path) as handle:
+            lines = _HashingLines(handle, label, _MAX_SESSION_LINE_BYTES)
+            for line, row in _json_rows(lines, label):
+                for where, span in _otel_spans(row, f"{label}:{line}"):
+                    if not isinstance(span, dict):
+                        raise TraceFormatError(f"{where}: expected a JSON object")
+                    _check_keys(span, where, _OTLP_SPAN_KEYS, {}, "an OTLP span")
+                    attributes = _otlp_attributes(span.get("attributes", []), where)
+                    operation = attributes.get("gen_ai.operation.name")
+                    if (
+                        not isinstance(operation, str)
+                        or operation not in _OTEL_INFERENCE_OPERATIONS
+                    ):
+                        continue
+                    yield OtelInferenceSpan(
+                        where=where,
+                        trace_id=_otel_trace_id(span, where),
+                        start_ns=_otlp_time(span, "startTimeUnixNano", where),
+                        attributes=attributes,
+                    )
+        self.sha256 = lines.digest.hexdigest()
+        self.size_bytes = lines.size
+
+
 def _parse_otel_genai(
     lines: _HashingLines, label: str, exclude_failed: bool
 ) -> _ParseResult:
@@ -1799,15 +1864,7 @@ def _parse_otel_genai(
             if operation not in _OTEL_INFERENCE_OPERATIONS:
                 skipped[operation] = skipped.get(operation, 0) + 1
                 continue
-            trace_id = span.get("traceId")
-            if (
-                not isinstance(trace_id, str)
-                or not _TRACE_ID.fullmatch(trace_id.lower())
-                or not trace_id.strip("0")
-            ):
-                raise TraceFormatError(
-                    f"{where}: traceId must be 32 hex digits and not all zero"
-                )
+            trace_id = _otel_trace_id(span, where)
             start = _otlp_time(span, "startTimeUnixNano", where)
             end = _otlp_time(span, "endTimeUnixNano", where)
             if end < start:
@@ -1840,7 +1897,7 @@ def _parse_otel_genai(
             basis = attributes.get("llmtracefx.tokens.provenance")
             if isinstance(basis, str):
                 provenance[basis] = provenance.get(basis, 0) + 1
-            traces.setdefault(trace_id.lower(), []).append(
+            traces.setdefault(trace_id, []).append(
                 _Request(
                     line=line,
                     position=position,
