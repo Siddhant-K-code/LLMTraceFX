@@ -131,8 +131,9 @@ providers sampled differently measures the sampling, not the deployment, and
 unpinned sampling is a known source of false alarms in vendor verifiers.
 
 `api_key_env` names the environment variable that holds the key, as
-`workloads run-api --api-key-env` does. A key pasted into an endpoint, a
-label or a path is refused, and no message repeats it.
+`workloads run-api --api-key-env` does. A key pasted into any field of the
+providers file, or into a path, is refused before anything is written, and no
+message repeats it.
 
 To measure run-to-run noise, list the reference endpoint twice under two
 labels. Its verdict against itself shows what a clean result looks like.

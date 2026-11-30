@@ -211,7 +211,7 @@ def _load(
     if exposed is not None:
         return _fail(
             f"a configured provider's API key appears in {exposed}; refusing "
-            "because it would be written into the filesystem as a path"
+            "because it would be written to disk"
         )
     try:
         manifest = MatrixManifest.read_json(Path(args.matrix))

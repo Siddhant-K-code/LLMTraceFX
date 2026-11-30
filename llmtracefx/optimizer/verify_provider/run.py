@@ -234,6 +234,24 @@ def total_cost_upper_bound(plans: tuple[ProviderPlan, ...]) -> Decimal | None:
     return total
 
 
+def _text_fields(value: Any, path: str) -> list[tuple[str, str]]:
+    if isinstance(value, str):
+        return [(path, value)]
+    if isinstance(value, Mapping):
+        return [
+            item
+            for key, inner in value.items()
+            for item in _text_fields(inner, f"{path}.{key}" if path else str(key))
+        ]
+    if isinstance(value, (list, tuple)):
+        return [
+            item
+            for index, inner in enumerate(value)
+            for item in _text_fields(inner, f"{path}[{index}]")
+        ]
+    return []
+
+
 def credential_exposure(
     config: VerifyProviderConfig,
     values: Mapping[str, str],
@@ -244,13 +262,23 @@ def credential_exposure(
 
     ``values`` maps a description (such as ``--output-dir``) to the text.
     Provider labels are checked too, because each one becomes a directory
-    name. The offending value is never returned, only its description.
+    name, and so is every text field of the providers file, because the
+    plan and the report write them out. Fields are described by position,
+    never by label, and the offending value is never returned.
     """
     checked = dict(values)
-    for spec in config.providers:
-        checked[f"the label of provider #{config.providers.index(spec) + 1}"] = (
-            spec.label
-        )
+    for index, spec in enumerate(config.providers):
+        checked[f"the label of provider #{index + 1}"] = spec.label
+    for index, spec in enumerate(config.providers):
+        fields = _text_fields(spec.to_dict(), "")
+        fields.append(("endpoint", spec.binding.endpoint))
+        if spec.binding.system_prompt is not None:
+            fields.append(("system_prompt", spec.binding.system_prompt))
+        for field, text in fields:
+            if field != "label":
+                checked[f"{field} of provider #{index + 1}"] = text
+    for field, text in _text_fields(config.sampling.to_dict(), "sampling"):
+        checked[field] = text
     for spec in config.providers:
         credential = environ.get(spec.binding.credential_env_var, "").strip()
         if not credential:

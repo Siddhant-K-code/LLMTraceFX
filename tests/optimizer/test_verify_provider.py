@@ -38,6 +38,7 @@ from llmtracefx.optimizer.verify_provider.config import (
 )
 from llmtracefx.optimizer.verify_provider.report import build_report, render_text
 from llmtracefx.optimizer.verify_provider.run import (
+    credential_exposure,
     execute_verification,
     plan_verification,
     provider_output_dir,
@@ -121,20 +122,35 @@ def test_a_few_agreeing_rows_are_not_called_equivalent():
     assert result.projected_pairs is not None and result.projected_pairs > 3
 
 
-def test_projected_pairs_is_the_smallest_table_that_fits_the_margin():
+def test_projected_pairs_is_the_smallest_table_that_decides_it():
     z = NormalDist().inv_cdf(0.95)
 
-    def fits(n: int) -> bool:
-        interval = paired_difference_interval(PairedCounts(n, 0, 0, 0), z=z)
-        assert interval is not None
-        return -0.05 < interval[0] and interval[1] < 0.05
+    def verdict(counts: PairedCounts, factor: int) -> Verdict:
+        scaled = PairedCounts(
+            counts.both * factor,
+            counts.candidate_only * factor,
+            counts.reference_only * factor,
+            counts.neither * factor,
+        )
+        return decide(paired_difference_interval(scaled, z=z), margin=0.05)
 
     projected = projected_pairs(PairedCounts(20, 0, 0, 0), z=z, margin=0.05)
-
     assert projected == pytest.approx(52, abs=2)
-    assert fits(projected) and not fits(projected - 1)
-    # A difference already at the margin never shrinks inside it.
-    assert projected_pairs(PairedCounts(10, 0, 2, 0), z=z, margin=0.05) is None
+    assert (
+        verdict(PairedCounts(1, 0, 0, 0), projected) is Verdict.EQUIVALENT_WITHIN_MARGIN
+    )
+    assert verdict(PairedCounts(1, 0, 0, 0), projected - 1) is Verdict.INCONCLUSIVE
+
+    # 8 pp worse than the reference over 50 pairs: more would show it degraded.
+    worse = PairedCounts(40, 1, 5, 4)
+    projected = projected_pairs(worse, z=z, margin=0.05)
+    assert projected is not None and projected > worse.n
+    assert verdict(worse, -(-projected // worse.n)) is Verdict.DEGRADED
+    assert verdict(worse, (projected - 1) // worse.n) is Verdict.INCONCLUSIVE
+    assert projected_pairs(PairedCounts(40, 5, 1, 4), z=z, margin=0.05) == projected
+
+    # A difference exactly on the margin is never decided.
+    assert projected_pairs(PairedCounts(18, 0, 1, 1), z=z, margin=0.05) is None
 
 
 def test_bonferroni_widens_each_candidates_interval():
@@ -247,6 +263,31 @@ def test_a_key_pasted_into_an_endpoint_is_refused_without_echoing_it():
     text = str(info.value)
     assert API_KEY not in text
     assert "api_key_env" in text and "--api-key-env" not in text
+
+
+@pytest.mark.parametrize(
+    ("change", "described"),
+    [
+        (_set_provider(1, "model_id", f"org/{API_KEY}"), "model_id of provider #2"),
+        (_set_provider(1, "provider", API_KEY.lower()), "provider of provider #2"),
+        (_set_provider(0, "model_revision", API_KEY), "model_revision of provider #1"),
+        (
+            _set_provider(1, "routing", {"order": [API_KEY]}),
+            "routing.order[0] of provider #2",
+        ),
+        (
+            lambda data: data.update(system_prompt=f"use {API_KEY}"),
+            "system_prompt of provider #1",
+        ),
+    ],
+)
+def test_a_key_in_any_field_the_plan_or_report_writes_is_found(change, described):
+    data = config_dict()
+    change(data)
+    config = make_config(data)
+
+    assert credential_exposure(config, {}, environ=ENVIRON) == described
+    assert credential_exposure(make_config(), {}, environ=ENVIRON) is None
 
 
 def test_a_yaml_providers_file_without_pyyaml_names_the_extra(tmp_path, monkeypatch):
@@ -670,3 +711,12 @@ def test_cli_refuses_a_key_in_the_output_dir_and_an_unknown_provider(
     assert invoke("run", config, bundle, tmp_path / "out", "--provider", "x") == 1
     assert "--provider must name" in capsys.readouterr().err
     assert [server.bodies for server in servers] == [[], []]
+
+    data = json.loads(config.read_text())
+    data["providers"][1]["model_id"] = SERVER_KEY
+    config.write_text(json.dumps(data))
+    for command, extra in (("run", ("--dry-run",)), ("report", ())):
+        assert invoke(command, config, bundle, tmp_path / "leak", *extra) == 1
+        err = capsys.readouterr().err
+        assert "model_id of provider #2" in err and SERVER_KEY not in err
+    assert not (tmp_path / "leak").exists()

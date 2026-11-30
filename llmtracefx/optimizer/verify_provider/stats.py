@@ -162,40 +162,40 @@ def paired_difference_interval(
 
 
 def projected_pairs(counts: PairedCounts, *, z: float, margin: float) -> int | None:
-    """Paired rows at which the interval would fit inside the margin.
+    """Paired rows at which the interval would reach a verdict.
 
     The observed cell proportions are held fixed and the table is scaled
-    up until the interval lies within ``(-margin, +margin)``. This is a
-    projection, not a power calculation: a fresh sample will not reproduce
-    the observed proportions exactly, so plan for more. None when the
-    observed difference is already at or beyond the margin, because no
-    sample size makes that difference look equivalent, or when the answer
-    would exceed ``MAX_PROJECTED_PAIRS``.
+    up until the interval lies inside ``(-margin, +margin)`` or, when the
+    observed difference is already beyond the margin, entirely past it.
+    This is a projection, not a power calculation: a fresh sample will not
+    reproduce the observed proportions exactly, so plan for more. None when
+    the observed difference sits exactly on the margin, which no sample
+    size decides, or when the answer would exceed ``MAX_PROJECTED_PAIRS``.
     """
     difference = counts.difference
-    if difference is None or abs(difference) >= margin:
+    if difference is None or abs(difference) == margin:
         return None
     n = counts.n
 
-    def fits(target: int) -> bool:
+    def decided(target: int) -> bool:
         scale = target / n
-        lower, upper = _paired_interval(
+        interval = _paired_interval(
             counts.both * scale,
             counts.candidate_only * scale,
             counts.reference_only * scale,
             counts.neither * scale,
             z,
         )
-        return -margin < lower and upper < margin
+        return decide(interval, margin=margin) is not Verdict.INCONCLUSIVE
 
-    if fits(n):
+    if decided(n):
         return n
-    if not fits(MAX_PROJECTED_PAIRS):
+    if not decided(MAX_PROJECTED_PAIRS):
         return None
     low, high = n, MAX_PROJECTED_PAIRS
     while high - low > 1:
         middle = (low + high) // 2
-        if fits(middle):
+        if decided(middle):
             high = middle
         else:
             low = middle
