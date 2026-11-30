@@ -16,6 +16,7 @@ import statistics
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -117,6 +118,8 @@ class RowEvidence:
     prompt_tokens: int | None
     cost_usd: float | None
     stream_rules_tripped: tuple[str, ...]
+    collected_at: datetime | None
+    """When the collector sent the request, or None when unreadable."""
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:
@@ -143,6 +146,17 @@ def _route_headers(data: Mapping[str, Any]) -> str | None:
         if isinstance(name, str) and isinstance(value, str)
     )
     return ", ".join(pairs) or None
+
+
+def _timestamp(data: Mapping[str, Any], key: str) -> datetime | None:
+    text = _text(data, key)
+    if text is None:
+        return None
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return value if value.tzinfo is not None else None
 
 
 def _count(data: Mapping[str, Any], key: str) -> int | None:
@@ -239,6 +253,7 @@ def _row_evidence(
             else None
         ),
         stream_rules_tripped=() if conformance is None else conformance.tripped,
+        collected_at=_timestamp(evidence, "collected_at"),
     )
 
 
@@ -382,9 +397,10 @@ def _prompt_token_agreement(
     }
 
 
-def _paired(
+def paired_counts(
     candidate: ProviderEvidence, reference: ProviderEvidence, metric: str
 ) -> PairedCounts:
+    """The paired table of ``metric`` over rows both sides answered."""
     pairs: list[tuple[bool, bool]] = []
     for run_id, cand in candidate.rows.items():
         ref = reference.rows.get(run_id)
@@ -457,7 +473,7 @@ def build_report(
     for candidate in candidates:
         results: dict[str, Comparison] = {
             metric: compare(
-                _paired(candidate, reference, metric),
+                paired_counts(candidate, reference, metric),
                 alpha=alpha,
                 margin=margin,
                 comparisons=family,
