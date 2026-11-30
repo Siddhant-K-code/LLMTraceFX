@@ -33,6 +33,7 @@ from types import FrameType
 from typing import Any
 
 from ..collectors.openai_api import (
+    HEADER_VALUE_PATTERN,
     APICollectionConfig,
     StreamingTransport,
     build_request_plan,
@@ -153,18 +154,42 @@ class ReplayOptions:
         return record
 
 
+_HEADER_VALUE_LIMIT = 256
+
+
 def session_header_value(run_id: str, session: int) -> str:
     return f"{run_id}-s{session}"
 
 
-def check_session_header(schedule: ReplaySchedule, options: ReplayOptions) -> None:
-    """Refuse a session header for a trace whose requests have no sessions."""
-    if options.session_header is not None and not schedule.multi_turn:
+def check_session_header(
+    schedule: ReplaySchedule, options: ReplayOptions, run_id: str
+) -> None:
+    """Refuse a session header the trace or --run-id cannot fill."""
+    if options.session_header is None:
+        return
+    if not schedule.multi_turn:
         raise ReplayRunError(
             f"--session-header needs a multi-turn trace "
             f"({', '.join(sorted(SESSION_FORMATS))}); every {schedule.trace.format} "
             "request is independent, so there is no session to pin"
         )
+    top = max(
+        (r.session for r in schedule.requests if r.session is not None), default=0
+    )
+    if HEADER_VALUE_PATTERN.fullmatch(session_header_value(run_id, top)):
+        return
+    limit = _HEADER_VALUE_LIMIT - len(session_header_value("", top))
+    problem = (
+        f"is {len(run_id)} characters and can be at most {limit} here"
+        if len(run_id) > limit
+        else "must be ASCII letters, digits, punctuation or inner spaces"
+    )
+    # Caller values are scrubbed from diagnostics, so only option names appear.
+    raise ReplayRunError(
+        f"--run-id {problem}: --session-header sends --run-id, -s and the "
+        "session number as each header value, which must be 1 to "
+        f"{_HEADER_VALUE_LIMIT} visible ASCII characters"
+    )
 
 
 def check_target(endpoint: str, options: ReplayOptions) -> None:

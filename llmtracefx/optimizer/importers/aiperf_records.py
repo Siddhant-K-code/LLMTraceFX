@@ -19,6 +19,10 @@ when SLO targets are given, goodput. AIPerf's summary interpolates
 percentiles and counts failed requests in ``request_latency``, so these
 values are kept under their own tool and never compared with summary
 imports.
+
+The records also feed per-request conformance rules (``conformance``): a
+first token after the request ended, a server acknowledgement outside the
+request, and profiling requests that re-send a warmup conversation.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .._artifact_io import reject_non_finite_json_constant
+from . import conformance
 from ._distribution import nearest_rank_metric
 from .artifact import (
     AIPERF_RECORDS_TOOL,
@@ -106,6 +111,8 @@ class _Record:
     end_ns: int
     failed: bool
     values: Mapping[str, float]
+    conversation_id: str | None = None
+    ack_ns: int | None = None
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -221,6 +228,16 @@ def _record(data: Any, number: int, unmapped: set[str]) -> _Record:
         )
     unmapped.update(key for key in data if key not in ("metadata", "metrics", "error"))
     request_id = metadata.get("x_request_id")
+    conversation_id = metadata.get("conversation_id")
+    if conversation_id is not None and not isinstance(conversation_id, str):
+        raise BenchmarkImportError(
+            f"line {number}: metadata.conversation_id must be a string"
+        )
+    ack = metadata.get("request_ack_ns")
+    if ack is not None and (isinstance(ack, bool) or not isinstance(ack, int)):
+        raise BenchmarkImportError(
+            f"line {number}: metadata.request_ack_ns must be an integer"
+        )
     return _Record(
         line=number,
         phase=phase,
@@ -230,6 +247,8 @@ def _record(data: Any, number: int, unmapped: set[str]) -> _Record:
         end_ns=end,
         failed=failed,
         values=values,
+        conversation_id=conversation_id,
+        ack_ns=ack,
     )
 
 
@@ -351,6 +370,76 @@ def _goodput_met(profiling: list[_Record], slo: Mapping[str, float]) -> int:
     return met
 
 
+def _record_conformance(
+    records: list[_Record], ok: list[_Record]
+) -> dict[str, conformance.Outcome]:
+    """Per-request rule outcomes (``None`` when the records lack the fields)."""
+    outcomes: dict[str, conformance.Outcome] = {
+        conformance.FIRST_TOKEN_AFTER_END: None,
+        conformance.TIMESTAMPS_OUT_OF_ORDER: None,
+        conformance.WARMUP_PROMPT_REUSE: None,
+    }
+    timed = [
+        record
+        for record in ok
+        if "time_to_first_token" in record.values and "request_latency" in record.values
+    ]
+    if timed:
+        late = [
+            record
+            for record in timed
+            if conformance.first_token_after_end(
+                record.values["time_to_first_token"], record.values["request_latency"]
+            )
+        ]
+        outcomes[conformance.FIRST_TOKEN_AFTER_END] = (
+            [
+                f"{len(late)} of {len(timed)} successful profiling records have "
+                "time_to_first_token after request_latency (first on line "
+                f"{late[0].line}: {late[0].values['time_to_first_token']:g} ms > "
+                f"{late[0].values['request_latency']:g} ms)"
+            ]
+            if late
+            else []
+        )
+    acked = [record for record in ok if record.ack_ns is not None]
+    if acked:
+        outside = [
+            record
+            for record in acked
+            if record.ack_ns is not None
+            and not record.start_ns <= record.ack_ns <= record.end_ns
+        ]
+        outcomes[conformance.TIMESTAMPS_OUT_OF_ORDER] = (
+            [
+                f"{len(outside)} of {len(acked)} successful profiling records have "
+                "request_ack_ns outside request_start_ns..request_end_ns (first "
+                f"on line {outside[0].line}), so the record's clocks disagree"
+            ]
+            if outside
+            else []
+        )
+    warmup = [record for record in records if record.phase == "warmup"]
+    profiling = [record for record in records if record.phase == "profiling"]
+    if warmup and all(record.conversation_id is not None for record in records):
+        warm = {record.conversation_id for record in warmup}
+        reused = [record for record in profiling if record.conversation_id in warm]
+        outcomes[conformance.WARMUP_PROMPT_REUSE] = (
+            [
+                f"{len(reused)} of {len(profiling)} profiling requests re-send a "
+                f"warmup conversation (first on line {reused[0].line}, "
+                f"conversation_id {reused[0].conversation_id!r}). The server's "
+                "prefix cache already holds those prompts, so TTFT and "
+                "throughput read better than the workload would. Give AIPerf "
+                "more dataset entries than warmup plus profiling requests "
+                "(--num-dataset-entries)"
+            ]
+            if reused
+            else []
+        )
+    return outcomes
+
+
 def import_aiperf_records(
     text: str,
     *,
@@ -452,7 +541,7 @@ def import_aiperf_records(
             ),
         )
 
-    return ImportedBenchmark(
+    result = ImportedBenchmark(
         source=ImportedSource(
             tool=AIPERF_RECORDS_TOOL,
             sha256=sha256,
@@ -473,3 +562,4 @@ def import_aiperf_records(
         importer_version=importer_version,
         slo=slo,
     )
+    return conformance.with_conformance(result, _record_conformance(records, ok))

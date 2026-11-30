@@ -761,7 +761,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             )
         trace = load_trace(args)
         schedule = schedule_from_args(args, trace)
-        check_session_header(schedule, options)
+        check_session_header(schedule, options, args.run_id)
         base = _base_config(args)
         check_target(base.endpoint, options)
         metrics_url = (

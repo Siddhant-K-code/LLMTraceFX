@@ -57,6 +57,11 @@ does this). Those values are server side and cover every request the server
 handled while the benchmark ran, so they never enter ``metrics`` and the
 gate does not compare them.
 
+The optional ``conformance`` section lists the whole-run rules the importer
+checked (``importers.conformance``) and any that tripped. A tripped rule
+marks the run ``inconclusive`` and the perf gate leaves it out. Artifacts
+written before the rules existed have no section.
+
 This module imports only the standard library so the perf gate can read
 imported artifacts without installing extras.
 """
@@ -435,6 +440,46 @@ class ImportedSpeculative:
         }
 
 
+CONFORMANCE_PASS = "pass"
+CONFORMANCE_INCONCLUSIVE = "inconclusive"
+CONFORMANCE_NOT_CHECKED = "not_checked"
+_RULE_ID = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+
+@dataclass(frozen=True)
+class ConformanceFinding:
+    rule: str
+    message: str
+
+
+@dataclass(frozen=True)
+class ImportedConformance:
+    """The whole-run conformance rules the importer checked, and what tripped."""
+
+    rules_checked: tuple[str, ...] = ()
+    findings: tuple[ConformanceFinding, ...] = ()
+
+    @property
+    def status(self) -> str:
+        if self.findings:
+            return CONFORMANCE_INCONCLUSIVE
+        return CONFORMANCE_PASS if self.rules_checked else CONFORMANCE_NOT_CHECKED
+
+    @property
+    def tripped(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(finding.rule for finding in self.findings))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "rules_checked": list(self.rules_checked),
+            "findings": [
+                {"rule": finding.rule, "message": finding.message}
+                for finding in self.findings
+            ],
+        }
+
+
 LoadValue = str | int | float | None
 EndpointValue = str | bool | None
 
@@ -457,6 +502,8 @@ class ImportedBenchmark:
     unresolved: Mapping[str, str] = field(default_factory=dict)
     """Metric or total name -> why some or all requests have no value
     (engine OTLP imports)."""
+    conformance: ImportedConformance | None = None
+    """``None`` when the artifact predates the conformance rules."""
 
     @property
     def run_id(self) -> str:
@@ -506,6 +553,11 @@ class ImportedBenchmark:
             ),
             "unmapped_keys": list(self.unmapped_keys),
             **({"unresolved": dict(self.unresolved)} if self.unresolved else {}),
+            **(
+                {}
+                if self.conformance is None
+                else {"conformance": self.conformance.to_dict()}
+            ),
         }
 
     def to_json(self) -> str:
@@ -894,6 +946,40 @@ def _parse_unresolved(tool: str, data: Any) -> dict[str, str]:
     return dict(entry)
 
 
+def _parse_conformance(data: Any) -> ImportedConformance | None:
+    if data is None:
+        return None
+    entry = _mapping(data, "conformance")
+    checked = _string_list(entry.get("rules_checked"), "conformance.rules_checked")
+    for rule in checked:
+        if not _RULE_ID.fullmatch(rule):
+            raise _fail(f"conformance rule id {rule!r} is malformed")
+    if len(set(checked)) != len(checked):
+        raise _fail("conformance.rules_checked repeats a rule")
+    raw = entry.get("findings")
+    if not isinstance(raw, list):
+        raise _fail("conformance.findings must be a list")
+    findings = []
+    for index, item in enumerate(raw):
+        name = f"conformance.findings[{index}]"
+        finding = _mapping(item, name)
+        rule = _required_str(finding.get("rule"), f"{name}.rule")
+        if rule not in checked:
+            raise _fail(f"{name}.rule {rule!r} is not in conformance.rules_checked")
+        findings.append(
+            ConformanceFinding(
+                rule, _required_str(finding.get("message"), f"{name}.message")
+            )
+        )
+    conformance = ImportedConformance(checked, tuple(findings))
+    if entry.get("status") != conformance.status:
+        raise _fail(
+            f"conformance.status {entry.get('status')!r} does not match its "
+            f"findings ({conformance.status!r})"
+        )
+    return conformance
+
+
 def _parse_artifact(data: Any) -> ImportedBenchmark:
     data = _mapping(data, "artifact")
     if data.get("kind") != IMPORTED_BENCHMARK_KIND:
@@ -932,4 +1018,5 @@ def _parse_artifact(data: Any) -> ImportedBenchmark:
         speculative=_parse_speculative(data.get("speculative")),
         slo=_parse_slo(source.tool, data.get("slo"), metrics),
         unresolved=_parse_unresolved(source.tool, data.get("unresolved")),
+        conformance=_parse_conformance(data.get("conformance")),
     )

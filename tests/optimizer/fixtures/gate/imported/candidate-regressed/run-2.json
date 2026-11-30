@@ -202,5 +202,12 @@
     "max_output_tokens_per_s",
     "queue_times",
     "rtfx"
-  ]
+  ],
+  "conformance": {
+    "status": "pass",
+    "rules_checked": [
+      "request-count-mismatch"
+    ],
+    "findings": []
+  }
 }

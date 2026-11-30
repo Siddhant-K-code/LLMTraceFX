@@ -1094,6 +1094,16 @@ def _import_summary(imported: ImportedBenchmark) -> str:
         lines.append(f"  {name} unresolved: {reason}")
     if "failed_requests" not in imported.totals:
         lines.append("  failed request count unknown (the gate will not use this file)")
+    if imported.conformance is not None:
+        for finding in imported.conformance.findings:
+            lines.append(
+                f"  conformance {finding.rule} (the gate will not use this file): "
+                f"{finding.message}"
+            )
+        if imported.conformance.rules_checked and not imported.conformance.findings:
+            lines.append(
+                "  conformance passed: " + ", ".join(imported.conformance.rules_checked)
+            )
     if imported.unmapped_keys:
         lines.append(f"  not imported: {', '.join(imported.unmapped_keys)}")
     return "\n".join(lines)
