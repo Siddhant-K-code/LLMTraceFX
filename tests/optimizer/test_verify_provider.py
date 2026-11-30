@@ -471,6 +471,44 @@ def test_evidence_from_an_edited_providers_file_is_not_compared(tmp_path, bundle
     ]
 
 
+def served_by(answer: str, *hosts: str) -> Callable[[], FakeResponse]:
+    """Answers that name the host serving each row, as OpenRouter does."""
+    remaining = iter(hosts)
+
+    def respond() -> FakeResponse:
+        chunks = answer_stream(answer)
+        first = json.loads(chunks[0].decode().removeprefix("data: "))
+        first.update(provider=next(remaining), system_fingerprint="fp_1")
+        chunks[0] = f"data: {json.dumps(first)}\n\n".encode()
+        return FakeResponse(chunks, headers={"x-ms-region": "East US"})
+
+    return respond
+
+
+def test_the_report_tallies_where_each_providers_rows_say_they_ran(tmp_path, bundle):
+    output_dir = tmp_path / "out"
+    answers = Answers(
+        ref=stream(GOOD_JSON_ANSWER),
+        cand=served_by(GOOD_JSON_ANSWER, "DeepInfra", "Novita\x1b[31m", "DeepInfra"),
+    )
+    run(make_config(), bundle, output_dir, answers)
+
+    document = report(make_config(), bundle, output_dir)
+
+    providers = by_label(document)
+    assert providers["cand"]["served_by"] == {"DeepInfra": 2, "Novita\x1b[31m": 1}
+    assert providers["cand"]["system_fingerprints"] == {"fp_1": 3}
+    assert providers["cand"]["route_headers"] == {"x-ms-region: East US": 3}
+    assert providers["ref"]["served_by"] == {"not reported": 3}
+    lines = render_text(document).splitlines()
+    assert "  as reported by the responses:" in lines
+    assert (
+        "    cand: served by DeepInfra (2), Novita\\x1b[31m (1); "
+        "system_fingerprint fp_1 (3); route x-ms-region: East US (3)"
+    ) in lines
+    assert not any(line.startswith("    ref:") for line in lines)
+
+
 def test_tampered_evidence_is_not_compared(tmp_path, bundle):
     output_dir = tmp_path / "out"
     answers = Answers(ref=stream(GOOD_JSON_ANSWER), cand=stream(BAD_JSON_ANSWER))

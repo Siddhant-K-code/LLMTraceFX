@@ -1761,7 +1761,73 @@ def test_a_credential_echoed_in_a_rate_limit_header_is_redacted(
         assert API_KEY not in value
 
 
-# --- Named error events and malformed choices --------------------------------
+def with_fields(chunk: bytes, **fields: Any) -> bytes:
+    payload = json.loads(chunk.decode().removeprefix("data: "))
+    payload.update(fields)
+    return sse(payload)
+
+
+def test_serving_identity_is_recorded(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    chunks = glm_stream()
+    chunks[1] = with_fields(
+        chunks[1], system_fingerprint="fp_first", provider="DeepInfra"
+    )
+    chunks[-2] = with_fields(chunks[-2], system_fingerprint="fp_later", provider="X")
+    response = FakeResponse(
+        chunks,
+        headers={
+            "content-type": "text/event-stream",
+            "X-MS-Region": "East US",
+            "x-served-region": "eu",
+        },
+    )
+
+    result, _ = run(config, response)
+
+    evidence = result.evidence
+    assert evidence.success is True
+    assert evidence.system_fingerprint == "fp_first"
+    assert evidence.response_provider == "DeepInfra"
+    assert evidence.route_headers == {"x-ms-region": "East US"}
+    persisted = json.loads((config.output_dir / "api_evidence.json").read_text())
+    assert persisted["system_fingerprint"] == "fp_first"
+    assert persisted["response_provider"] == "DeepInfra"
+    assert persisted["route_headers"] == {"x-ms-region": "East US"}
+
+
+def test_a_routing_object_in_the_response_is_not_a_serving_host(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+    chunks = glm_stream()
+    chunks[1] = with_fields(chunks[1], provider={"order": ["deepinfra"]})
+
+    result, _ = run(config, chunks)
+
+    assert result.evidence.response_provider is None
+    assert result.evidence.system_fingerprint is None
+    assert result.evidence.route_headers == {}
+
+
+def test_a_credential_echoed_in_the_serving_identity_is_redacted(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+    chunks = glm_stream()
+    chunks[1] = with_fields(
+        chunks[1], system_fingerprint=f"fp_{API_KEY}", provider=API_KEY
+    )
+    response = FakeResponse(
+        chunks,
+        headers={"content-type": "text/event-stream", "x-ms-region": API_KEY},
+    )
+
+    result, _ = run(config, response)
+
+    for path in sorted(config.output_dir.iterdir()):
+        assert API_KEY not in path.read_text(encoding="utf-8"), path.name
+    assert result.evidence.response_provider is not None
 
 
 def test_a_named_error_event_carrying_json_is_a_failure(tmp_path: Path) -> None:

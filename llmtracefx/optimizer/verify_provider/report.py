@@ -109,6 +109,11 @@ class RowEvidence:
     finish_reason_code: str | None
     failure_category: str | None
     response_model: str | None
+    system_fingerprint: str | None
+    response_provider: str | None
+    """The upstream host a router said served the row."""
+    route_headers: str | None
+    """Region headers as ``name: value``, joined, or None when absent."""
     prompt_tokens: int | None
     cost_usd: float | None
     stream_rules_tripped: tuple[str, ...]
@@ -126,6 +131,18 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
 def _text(data: Mapping[str, Any], key: str) -> str | None:
     value = data.get(key)
     return value if isinstance(value, str) else None
+
+
+def _route_headers(data: Mapping[str, Any]) -> str | None:
+    headers = data.get("route_headers")
+    if not isinstance(headers, dict):
+        return None
+    pairs = sorted(
+        f"{name}: {value}"
+        for name, value in headers.items()
+        if isinstance(name, str) and isinstance(value, str)
+    )
+    return ", ".join(pairs) or None
 
 
 def _count(data: Mapping[str, Any], key: str) -> int | None:
@@ -212,6 +229,9 @@ def _row_evidence(
             _text(failure, "category") if isinstance(failure, dict) else None
         ),
         response_model=_text(evidence, "response_model"),
+        system_fingerprint=_text(evidence, "system_fingerprint"),
+        response_provider=_text(evidence, "response_provider"),
+        route_headers=_route_headers(evidence),
         prompt_tokens=_count(usage, "prompt_tokens"),
         cost_usd=(
             float(cost)
@@ -304,14 +324,30 @@ class ProviderEvidence:
                 if not row.metrics["request_succeeded"]
             ),
             "response_models": _tally(
-                row.response_model or "not reported" for row in rows
+                row.response_model or NOT_REPORTED for row in rows
             ),
+            "served_by": _tally(row.response_provider or NOT_REPORTED for row in rows),
+            "system_fingerprints": _tally(
+                row.system_fingerprint or NOT_REPORTED for row in rows
+            ),
+            "route_headers": _tally(row.route_headers or NOT_REPORTED for row in rows),
             "stream_rules_tripped": _tally(
                 rule for row in rows for rule in row.stream_rules_tripped
             ),
             "reported_cost_usd": round(sum(costs), 6) if costs else None,
             "rows_reporting_cost": len(costs),
         }
+
+
+NOT_REPORTED = "not reported"
+
+#: Summary tallies of where each row was served, as the responses claim,
+#: and how ``render_text`` titles them.
+_SERVING_TALLIES: tuple[tuple[str, str], ...] = (
+    ("served_by", "served by"),
+    ("system_fingerprints", "system_fingerprint"),
+    ("route_headers", "route"),
+)
 
 
 def _tally(values: Any) -> dict[str, int]:
@@ -487,6 +523,36 @@ def _row_columns(rows: Mapping[str, Any] | None) -> str:
     )
 
 
+def _printable(text: str) -> str:
+    """``text`` with control characters escaped, safe to print to a terminal."""
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in text
+    )
+
+
+def _most_common(tally: Mapping[str, int], *, shown: int = 3) -> str:
+    ranked = sorted(tally.items(), key=lambda item: (-item[1], item[0]))
+    text = ", ".join(
+        f"{_printable(value)} ({count})" for value, count in ranked[:shown]
+    )
+    hidden = len(ranked) - shown
+    return text + (f", {hidden} more" if hidden > 0 else "")
+
+
+def _serving_lines(providers: Any) -> list[str]:
+    lines: list[str] = []
+    for provider in providers:
+        parts = [
+            f"{title} {_most_common(provider[key])}"
+            for key, title in _SERVING_TALLIES
+            if set(provider[key]) - {NOT_REPORTED}
+        ]
+        if parts:
+            lines.append(f"    {provider['label']}: " + "; ".join(parts))
+    return ["", "  as reported by the responses:", *lines] if lines else []
+
+
 def render_text(report: Mapping[str, Any]) -> str:
     lines = [
         f"verify-provider: {report['rows_selected']} row(s), reference "
@@ -502,6 +568,7 @@ def render_text(report: Mapping[str, Any]) -> str:
             " (ref)" if provider["role"] == "reference" else ""
         )
         lines.append(f"  {label:<28} {_row_columns(provider['rows'])} {pass_text:>12}")
+    lines.extend(_serving_lines(report["providers"]))
     for item in report["comparisons"]:
         lines.append("")
         lines.append(f"  {item['candidate']} vs {report['reference']}:")

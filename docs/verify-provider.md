@@ -173,7 +173,15 @@ same paired analysis for diagnosis.
 Each provider's summary also tallies finish reasons, failure categories, the
 model name each response reported, tripped
 [stream conformance](load-sweeps.md#stream-conformance) rules, and the cost
-the provider reported. For each candidate the report compares prompt token
+the provider reported. It also tallies where each response says it was served:
+`served_by` counts the upstream host a router names in the response's
+`provider` field (OpenRouter does), `system_fingerprints` counts the backend
+configuration fingerprint, and `route_headers` counts region headers (Azure
+OpenAI's `x-ms-region`). A candidate whose rows were served by several hosts,
+or whose fingerprint changed mid-run, was not one fixed backend. These are the
+provider's own claims, redacted like the rest of the evidence; the text report
+lists the three most common values per provider with control characters
+escaped. For each candidate the report compares prompt token
 counts with the reference's, row by row. The same prompt through the same
 model and chat template tokenizes to the same count, so a persistent
 difference points at a different tokenizer, template or injected system text.
@@ -250,8 +258,6 @@ never mixed into the comparison. Each provider's summary counts its
 These are planned in
 [#220](https://github.com/Siddhant-K-code/LLMTraceFX/issues/220):
 
-- `system_fingerprint` and the route and region headers a provider returns
-  are not recorded yet.
 - The rows are public. An endpoint that recognises them could answer them
   differently from other traffic. A salted private partition with a published
   commitment will make that harder.

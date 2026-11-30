@@ -323,6 +323,11 @@ _REQUEST_ID_HEADER_NAMES: tuple[str, ...] = (
     "x-requestid",
 )
 
+#: Response headers that say where a request was served, persisted like the
+#: rate-limit headers. Azure OpenAI returns ``x-ms-region``. No other host
+#: this collector targets documents one, so this is usually empty.
+_ROUTE_HEADER_NAMES: frozenset[str] = frozenset({"x-ms-region"})
+
 
 class OpenAIStreamCollectorError(RuntimeError):
     """Raised when API collection cannot be configured or started."""
@@ -3254,6 +3259,13 @@ class APIEvidence:
     response_id: str | None = None
     provider_request_id: str | None = None
     response_model: str | None = None
+    system_fingerprint: str | None = None
+    """The backend configuration fingerprint OpenAI-style servers send in
+    ``system_fingerprint``. The first one in the stream is kept."""
+    response_provider: str | None = None
+    """The upstream host a router names in ``provider``, as OpenRouter
+    does. A string only; the request's ``provider`` routing object is in
+    the plan."""
     finish_reason: str | None = None
     finish_reason_classification: str | None = None
     """How the raw ``finish_reason`` was classified, decided before
@@ -3267,6 +3279,9 @@ class APIEvidence:
     timeline: StreamTimeline = field(default_factory=StreamTimeline)
     statistics: StreamStatistics = field(default_factory=StreamStatistics)
     rate_limit_headers: dict[str, str] = field(default_factory=dict)
+    route_headers: dict[str, str] = field(default_factory=dict)
+    """Response headers naming where the request was served, such as
+    Azure's ``x-ms-region``."""
     stream_terminated_with_done: bool = False
     stream_had_unterminated_event: bool = False
     reasoning_content_returned: bool = False
@@ -3296,6 +3311,8 @@ class APIEvidence:
             "response_id": self.response_id,
             "provider_request_id": self.provider_request_id,
             "response_model": self.response_model,
+            "system_fingerprint": self.system_fingerprint,
+            "response_provider": self.response_provider,
             "finish_reason": self.finish_reason,
             "finish_reason_classification": self.finish_reason_classification,
             "finish_reason_code": self.finish_reason_code,
@@ -3303,6 +3320,7 @@ class APIEvidence:
             "timeline": self.timeline.to_dict(),
             "statistics": self.statistics.to_dict(),
             "rate_limit_headers": dict(sorted(self.rate_limit_headers.items())),
+            "route_headers": dict(sorted(self.route_headers.items())),
             "stream_terminated_with_done": self.stream_terminated_with_done,
             "stream_had_unterminated_event": self.stream_had_unterminated_event,
             "reasoning_content_returned": self.reasoning_content_returned,
@@ -3410,6 +3428,8 @@ class _StreamAccumulator:
         self.response_id: str | None = None
         self.provider_request_id: str | None = None
         self.response_model: str | None = None
+        self.system_fingerprint: str | None = None
+        self.response_provider: str | None = None
         self.finish_reason: str | None = None
         self.finish_outcome: str | None = None
         self.finish_reason_code: str | None = None
@@ -3953,6 +3973,8 @@ class _StreamAccumulator:
             ("id", "response_id"),
             ("request_id", "provider_request_id"),
             ("model", "response_model"),
+            ("system_fingerprint", "system_fingerprint"),
+            ("provider", "response_provider"),
         ):
             value = payload.get(key)
             if isinstance(value, str) and value and getattr(self, attribute) is None:
@@ -4526,12 +4548,27 @@ def assert_credential_not_embedded(
 def _rate_limit_headers(
     headers: Mapping[str, str], *, redact: _Redactor
 ) -> dict[str, str]:
+    return _scrubbed_headers(
+        headers,
+        lambda name: name in _RATE_LIMIT_HEADER_NAMES
+        or name.startswith(_RATE_LIMIT_HEADER_PREFIXES),
+        redact=redact,
+    )
+
+
+def _route_headers(headers: Mapping[str, str], *, redact: _Redactor) -> dict[str, str]:
+    return _scrubbed_headers(
+        headers, lambda name: name in _ROUTE_HEADER_NAMES, redact=redact
+    )
+
+
+def _scrubbed_headers(
+    headers: Mapping[str, str], keep: Callable[[str], bool], *, redact: _Redactor
+) -> dict[str, str]:
     collected: dict[str, str] = {}
     for name, value in headers.items():
         lowered = name.lower()
-        if lowered in _RATE_LIMIT_HEADER_NAMES or lowered.startswith(
-            _RATE_LIMIT_HEADER_PREFIXES
-        ):
+        if keep(lowered):
             # The name is provider controlled too. Header name tokens allow
             # the same alphabet most API keys use, so a server can echo the
             # credential in the name and have it persisted as a dict key.
@@ -4744,6 +4781,7 @@ def stream_chat_completion(
     )
     failure: APIFailure | None = None
     rate_limit_headers: dict[str, str] = {}
+    route_headers: dict[str, str] = {}
     header_request_id: str | None = None
     http_status: int | None = None
 
@@ -4759,6 +4797,7 @@ def stream_chat_completion(
             http_status = response.status_code
             headers = response.headers
             rate_limit_headers = _rate_limit_headers(headers, redact=redact)
+            route_headers = _route_headers(headers, redact=redact)
             header_request_id = _request_id_from_headers(headers)
             header_request_id = redact.identifier(header_request_id)
             if response.status_code != 200:
@@ -4809,6 +4848,8 @@ def stream_chat_completion(
         response_id=accumulator.response_id,
         provider_request_id=provider_request_id,
         response_model=accumulator.response_model,
+        system_fingerprint=accumulator.system_fingerprint,
+        response_provider=accumulator.response_provider,
         finish_reason=accumulator.finish_reason,
         finish_reason_classification=accumulator.finish_outcome,
         finish_reason_code=accumulator.finish_reason_code,
@@ -4819,6 +4860,7 @@ def stream_chat_completion(
             reasoning_ruled_out=_reasoning_ruled_out(config.extensions),
         ),
         rate_limit_headers=rate_limit_headers,
+        route_headers=route_headers,
         stream_terminated_with_done=accumulator.terminated_with_done,
         stream_had_unterminated_event=accumulator.incomplete_event_discarded,
         reasoning_content_returned=accumulator.reasoning_delta_count > 0,

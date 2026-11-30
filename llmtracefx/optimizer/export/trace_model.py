@@ -509,6 +509,16 @@ def build_trace(
             "gen_ai.response.model",
             api_evidence.get("response_model"),
         )
+        _put(
+            root_attributes,
+            "openai.response.system_fingerprint",
+            api_evidence.get("system_fingerprint"),
+        )
+        _put(
+            root_attributes,
+            "llmtracefx.api.response_provider",
+            api_evidence.get("response_provider"),
+        )
         finish_reason = api_evidence.get("finish_reason")
         if isinstance(finish_reason, str):
             root_attributes["gen_ai.response.finish_reasons"] = [finish_reason]
