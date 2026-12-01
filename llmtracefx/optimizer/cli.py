@@ -103,6 +103,7 @@ from .compare.report import (
     CompareReportValidationError,
 )
 from .compare.report_html import render_compare_report_html
+from .compare.speculative import DEFAULT_MIN_SPEEDUP
 from .doctor.speculative import diagnose_speculative_regression
 from .export import (
     ExportError,
@@ -2365,6 +2366,12 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 
 def _cmd_compare_ab(args: argparse.Namespace) -> int:
+    if args.min_speedup is not None and not args.speculative:
+        print(
+            "Invalid compare-ab input: --min-speedup only applies with --speculative",
+            file=sys.stderr,
+        )
+        return 1
     try:
         report = compare_ab(
             a_dirs=tuple(Path(path) for path in args.a),
@@ -2372,6 +2379,10 @@ def _cmd_compare_ab(args: argparse.Namespace) -> int:
             vary=tuple(args.vary or ()),
             accept_difference=tuple(args.accept_difference or ()),
             alpha=args.alpha,
+            speculative=args.speculative,
+            min_speedup=(
+                DEFAULT_MIN_SPEEDUP if args.min_speedup is None else args.min_speedup
+            ),
         )
     except AbInputError as exc:
         print(f"Invalid compare-ab input: {exc}", file=sys.stderr)
@@ -5009,8 +5020,9 @@ def build_parser() -> argparse.ArgumentParser:
             "directories. Pairs runs by workload, version, prompt hash and "
             "context tier, checks that only the declared settings differ "
             "between the sides, then gives a sign-test verdict per metric "
-            "(pass rate, total latency, time to first token). Exit 0 when "
-            "the pre-check is clean, 2 when it is not, 1 on bad input."
+            "(pass rate, total latency, time to first token, and with "
+            "--speculative time per output token and draft acceptance). Exit "
+            "0 when the pre-check is clean, 2 when it is not, 1 on bad input."
         ),
     )
     compare_ab_parser.add_argument(
@@ -5061,7 +5073,32 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.05,
         help=(
             "Family-wise significance level, split evenly across the "
-            "metrics that have data (default: 0.05)"
+            "metrics that have data, the logprob test when both sides "
+            "requested logprobs, and the two --speculative tests when given "
+            "(default: 0.05)"
+        ),
+    )
+    compare_ab_parser.add_argument(
+        "--speculative",
+        action="store_true",
+        help=(
+            "Also test draft acceptance against decode speed on the same "
+            "runs: time per output token as a B/A median ratio and the draft "
+            "acceptance rate as a B minus A difference, then flag a side "
+            "that accepts more drafts without decoding faster. Adds two "
+            "tests to the Bonferroni family; the exit code is unchanged."
+        ),
+    )
+    compare_ab_parser.add_argument(
+        "--min-speedup",
+        type=float,
+        default=None,
+        metavar="FRACTION",
+        help=(
+            "With --speculative, the per-token speedup the side that accepts "
+            "more drafts should show: the flag reads acceptance_without_speedup "
+            "only when the interval rules out a speedup this large (default: "
+            "0.05, between 0 and 1)"
         ),
     )
     compare_ab_parser.add_argument(

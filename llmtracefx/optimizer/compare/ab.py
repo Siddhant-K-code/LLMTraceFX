@@ -52,6 +52,15 @@ from .logprobs import (
     logprobs_requested,
 )
 from .report import TtftBasis
+from .speculative import (
+    DEFAULT_MIN_SPEEDUP,
+    FAMILY_SLOTS,
+    SpeculativeResult,
+    compare_speculative,
+    format_speculative_lines,
+    select_cohort,
+    speculation_seen,
+)
 
 SCHEMA = "llmtracefx.compare_ab"
 SCHEMA_VERSION = "1"
@@ -102,6 +111,11 @@ class Metric(StrEnum):
     PASS_RATE = "pass_rate"
     TOTAL_LATENCY = "total_latency"
     TTFT = "ttft"
+    TPOT = "tpot"
+    """Time per output token; only with ``--speculative``."""
+
+
+_CORE_METRICS = (Metric.PASS_RATE, Metric.TOTAL_LATENCY, Metric.TTFT)
 
 
 class AbVerdict(StrEnum):
@@ -910,6 +924,7 @@ _ESTIMATE_KIND = {
     Metric.PASS_RATE: "mean_pass_rate_difference_b_minus_a",
     Metric.TOTAL_LATENCY: "median_ratio_b_over_a",
     Metric.TTFT: "median_ratio_b_over_a",
+    Metric.TPOT: "median_ratio_b_over_a",
 }
 
 
@@ -992,6 +1007,8 @@ class AbReport:
     metrics: tuple[MetricResult, ...]
     engine: EngineCoverage
     logprobs: LogprobResult | None = None
+    speculative: SpeculativeResult | None = None
+    notes: tuple[str, ...] = ()
 
     @property
     def clean(self) -> bool:
@@ -1023,6 +1040,10 @@ class AbReport:
             },
             "metrics": [metric.to_dict() for metric in self.metrics],
             "logprobs": None if self.logprobs is None else self.logprobs.to_dict(),
+            "speculative": (
+                None if self.speculative is None else self.speculative.to_dict()
+            ),
+            "notes": list(self.notes),
         }
 
     def to_json(self) -> str:
@@ -1073,10 +1094,14 @@ def compare_ab(
     vary: Sequence[str] = (),
     accept_difference: Sequence[str] = (),
     alpha: float = DEFAULT_ALPHA,
+    speculative: bool = False,
+    min_speedup: float = DEFAULT_MIN_SPEEDUP,
 ) -> AbReport:
     """Pair A with B by task, check what differs, then test each metric."""
     if not 0 < alpha < 0.5:
         raise AbInputError("--alpha must be between 0 and 0.5")
+    if not 0 < min_speedup < 1:
+        raise AbInputError("--min-speedup must be between 0 and 1")
     if not a_dirs or not b_dirs:
         raise AbInputError("both --a and --b need at least one results directory")
     overlap = set(vary) & set(accept_difference)
@@ -1342,28 +1367,63 @@ def compare_ab(
         key: ([view.run for view in sides[0]], [view.run for view in sides[1]])
         for key, sides in sorted(shared.items(), key=lambda item: item[0].label())
     }
-    samples = [_samples(metric, pairs) for metric in Metric]
+    samples = [_samples(metric, pairs) for metric in _CORE_METRICS]
     # Whether the logprob test joins the family depends on how the runs were
     # collected, never on what they returned, so the split is fixed before
-    # anything is compared.
+    # anything is compared. The speculative tests join whenever they are
+    # asked for, for the same reason.
     logprobs_in_family = logprobs_requested(pairs)
     supported = sum(1 for item in samples if item.unsupported_reason is None)
     supported += logprobs_in_family
+    if speculative:
+        supported += FAMILY_SLOTS
     alpha_per_metric = alpha / max(supported, 1)
+    attributable = status is PrecheckStatus.CLEAN
     metrics = tuple(
-        _evaluate(
-            item,
-            alpha_per_metric=alpha_per_metric,
-            attributable=status is PrecheckStatus.CLEAN,
-        )
+        _evaluate(item, alpha_per_metric=alpha_per_metric, attributable=attributable)
         for item in samples
     )
+    speculative_result: SpeculativeResult | None = None
+    notes: list[str] = []
+    if speculative:
+        cohort = select_cohort(pairs, timed=_timed, order=_order)
+        used, dropped, not_usable = cohort.tpot_counts()
+        basis, reason = cohort.tpot_basis()
+        tpot = _evaluate(
+            _MetricSamples(
+                metric=Metric.TPOT,
+                pairs=cohort.tpot_pairs(),
+                runs_used=used,
+                runs_dropped_to_balance=dropped,
+                runs_not_usable=not_usable,
+                basis=basis,
+                unsupported_reason=reason,
+            ),
+            alpha_per_metric=alpha_per_metric,
+            attributable=attributable,
+        )
+        speculative_result = compare_speculative(
+            cohort,
+            tpot=tpot,
+            alpha=alpha_per_metric,
+            attributable=attributable,
+            min_speedup=min_speedup,
+            interval=median_interval,
+        )
+    else:
+        seen = speculation_seen(pairs)
+        if seen:
+            notes.append(
+                f"{seen} paired run(s) show speculative decoding (draft counters "
+                "or a draft model); give --speculative to test draft acceptance "
+                "against time per output token"
+            )
     logprobs = (
         compare_logprobs(
             pairs,
             order=_order,
             alpha=alpha_per_metric,
-            attributable=status is PrecheckStatus.CLEAN,
+            attributable=attributable,
             in_family=logprobs_in_family,
         )
         if logprobs_recorded(pairs)
@@ -1428,6 +1488,8 @@ def compare_ab(
         metrics=metrics,
         engine=engine_summary,
         logprobs=logprobs,
+        speculative=speculative_result,
+        notes=tuple(notes),
     )
 
 
@@ -1487,6 +1549,20 @@ def _format_metric(result: MetricResult, *, confidence: float) -> list[str]:
     return lines
 
 
+def _metric_lines(
+    result: MetricResult, *, confidence: float, explain: bool
+) -> list[str]:
+    lines = _format_metric(result, confidence=confidence)
+    if explain:
+        lines.append(
+            f"    runs used A {result.runs_used['a']} B {result.runs_used['b']}; "
+            f"dropped to balance A {result.runs_dropped_to_balance['a']} B "
+            f"{result.runs_dropped_to_balance['b']}; not usable A "
+            f"{result.runs_not_usable['a']} B {result.runs_not_usable['b']}"
+        )
+    return lines
+
+
 def _dirs(side: SideSummary) -> str:
     count = len(side.results_dirs)
     return f"{count} results director{'y' if count == 1 else 'ies'}"
@@ -1536,17 +1612,23 @@ def format_ab_text(report: AbReport, *, explain: bool = False) -> str:
         ]
     )
     for result in report.metrics:
-        lines.extend(_format_metric(result, confidence=confidence))
-        if explain:
-            lines.append(
-                f"    runs used A {result.runs_used['a']} B {result.runs_used['b']}; "
-                f"dropped to balance A {result.runs_dropped_to_balance['a']} B "
-                f"{result.runs_dropped_to_balance['b']}; not usable A "
-                f"{result.runs_not_usable['a']} B {result.runs_not_usable['b']}"
-            )
+        lines.extend(_metric_lines(result, confidence=confidence, explain=explain))
+    for note in report.notes:
+        lines.append(f"  note: {note}")
     if report.logprobs is not None:
         lines.append("")
         lines.extend(format_logprob_lines(report.logprobs))
+    if report.speculative is not None:
+        lines.append("")
+        lines.extend(
+            format_speculative_lines(
+                report.speculative,
+                tpot_lines=_metric_lines(
+                    report.speculative.tpot, confidence=confidence, explain=explain
+                ),
+                confidence=confidence,
+            )
+        )
     if explain:
         for label, side in (("A", report.a), ("B", report.b)):
             for excluded in side.excluded:

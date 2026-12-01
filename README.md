@@ -1211,6 +1211,7 @@ their named fields; accept `execution_config_hash` to rely on those alone.
 Each metric gets an exact two-sided sign test over pairs, at `--alpha`
 (default 0.05) split evenly across the metrics that have data, plus the
 logprob test when both sides recorded logprobs (see "Per-token logprobs"
+below) and two tests with `--speculative` (see "Speculative decoding"
 below). A pair counts
 once however many runs it has, and each side contributes the same number of
 runs to it (extra runs are dropped in a fixed order and counted in the
@@ -1395,6 +1396,83 @@ Limits:
   Read it with pass rate.
 - Sampled decoding makes answers split sooner, so fewer positions are
   compared. Compare at temperature 0 to see further.
+
+##### Speculative decoding
+
+`compare-ab --speculative` asks whether a change in draft acceptance bought
+a faster decode. The two can part ways: a deeper draft accepts more tokens
+per step but costs more to verify, and a larger draft model accepts more but
+drafts slower. Both are tested on the same runs:
+
+- time per output token (`tpot`): the decode time over N - 1 output tokens,
+  as a median B/A ratio with the same sign test as the other metrics. Below
+  1 means B decodes faster per token;
+- the draft acceptance rate: accepted over drafted tokens, pooled per unit
+  and side, as the median B minus A difference with a sign test.
+
+The decode time is:
+
+- for `workloads run-api`, the client-observed span from the first
+  generated event to the last (`statistics.generation_window_ms`). It is
+  used only when the collector also wrote
+  `provider_completion_tokens_per_second`, which it does only when the
+  window spans every counted token, reasoning included, and never when the
+  stream tripped a timing rule. A stream that sends several tokens in its
+  first event makes the value coarse; both sides of a pair share that, so
+  the ratio still compares them;
+- for `collect-mlx`, `timing.decode`, from the first token to the end.
+
+Sides that mix the two get no `tpot` verdict. Draft counts come from the
+server's own report (`server_reported.normalized.draft_tokens` and
+`accepted_draft_tokens`, from vLLM or SGLang; see "Server-side view of the
+same request") or, for local runs, `speculative.proposed_tokens` and
+`accepted_tokens`. mlx-lm records how many draft tokens it accepted but not
+how many it drafted, so its acceptance rate cannot be computed and the
+report says so.
+
+Both tests use one set of runs. When some unit has runs with a decode time
+and usable counters on both sides, only such runs are used (`joint`), so an
+acceptance change is never set against a speed change measured on other
+runs. Otherwise the test whose evidence some unit has on both sides runs
+alone (`tpot_only` or `acceptance_only`), and with neither nothing is tested
+(`none`). Each side contributes the same number of runs per unit, as for
+the other metrics.
+
+The flag (`speculative.flag`) combines the two. X is the side whose
+acceptance rate is significantly higher (`speculative.flag_side`):
+
+| Flag | Meaning |
+|---|---|
+| `speedup` | X accepts more and decodes faster per token |
+| `acceptance_with_slowdown` | X accepts more but decodes slower per token |
+| `acceptance_without_speedup` | X accepts more, `tpot` shows no difference, and its interval rules out a per-token speedup for X of `--min-speedup` (default 0.05) or more |
+| `speedup_not_established` | X accepts more, and a speedup of that size is neither shown nor ruled out. More units would settle it |
+| `no_acceptance_difference` | Neither side accepts significantly more |
+| `acceptance_unknown` | Acceptance cannot be compared, for example because only one side recorded counters. The `tpot` verdict still says which side decodes faster |
+| `inconclusive` | The pre-check is not `clean` |
+
+`--speculative` adds both tests to the `--alpha` split whether or not the
+runs carry the evidence, so the split is fixed before anything is compared.
+With three metrics at 0.05, each of the five tests gets 0.01 and a verdict
+needs at least 8 pairs. The flag never changes the exit code. Without
+`--speculative` the report's `speculative` is `null`, and its `notes` say
+when the paired runs show speculative decoding.
+
+For each side the report also describes every paired run, tested or not:
+how many show speculation on, off or unknown, why decode times or counters
+could not be used, the pooled acceptance rate, the accepted share (accepted
+draft tokens over all output tokens, so how much of the answer the draft
+wrote) and the median time per output token.
+
+Limits:
+
+- Time per output token leaves out time to first token, so a change that
+  slows prefill and speeds decode shows only the second half here. Read it
+  with total latency and time to first token.
+- A hosted window is client-observed, so it includes network delivery
+  between events.
+- Acceptance rate and accepted share answer different questions. A deeper
+  draft can raise the share while lowering the rate.
 
 ### Optimize an approved path
 
