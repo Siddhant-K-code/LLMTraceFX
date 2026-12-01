@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
@@ -1375,6 +1375,7 @@ nvml = [
 ]
 test = [
     { name = "httpx" },
+    { name = "jinja2" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
@@ -1382,6 +1383,7 @@ test = [
 ]
 tokenizer = [
     { name = "huggingface-hub" },
+    { name = "jinja2" },
     { name = "tokenizers" },
 ]
 yaml = [
@@ -1397,6 +1399,8 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'test'", specifier = ">=0.24.0" },
     { name = "huggingface-hub", marker = "extra == 'tokenizer'", specifier = ">=0.23.0" },
     { name = "isort", marker = "extra == 'dev'", specifier = ">=5.12.0" },
+    { name = "jinja2", marker = "extra == 'test'", specifier = ">=3.1.6" },
+    { name = "jinja2", marker = "extra == 'tokenizer'", specifier = ">=3.1.6" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.5.0" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.0.0" },
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=0.22.0" },
