@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ from .report import (
     DEFAULT_ALPHA,
     DEFAULT_MARGIN,
     REPORT_NAME,
+    _printable,
     build_report,
     render_text,
     write_report,
@@ -50,6 +52,15 @@ from .run import (
     execute_verification,
     plan_verification,
     total_cost_upper_bound,
+)
+from .share import (
+    COMMITMENT_NAME,
+    DEFAULT_PRIVATE_SHARE,
+    PrivateShare,
+    ShareError,
+    commit,
+    open_share,
+    smallest_p_value,
 )
 from .tokens import ChatTokenizer, load_chat_tokenizer
 
@@ -213,8 +224,65 @@ def add_verify_provider_parser(subparsers: Any) -> argparse.ArgumentParser:
             "commit and the file hashes are recorded either way."
         ),
     )
+    report.add_argument(
+        "--salt-file",
+        default=None,
+        help=(
+            f"The salt `commit` wrote for this run's {COMMITMENT_NAME}: also "
+            "test whether each candidate did better, against the reference, "
+            "on the public workloads than on the private ones"
+        ),
+    )
+    report.add_argument(
+        "--seed",
+        type=_seed,
+        default=None,
+        help=(
+            "Seed for the random splits drawn when a private share has too "
+            "many workloads to count every split; only to reproduce a report, "
+            "which records the seed it used (default: a fresh one each time)"
+        ),
+    )
     report.add_argument("--json", action="store_true", help="Print the report as JSON")
     report.set_defaults(func=_cmd_report)
+
+    commit_parser = commands.add_parser(
+        "commit",
+        help=(
+            "Before the run, split the matrix's workloads into a public and a "
+            f"private share with a salt kept private; write {COMMITMENT_NAME}"
+        ),
+        allow_abbrev=False,
+    )
+    commit_parser.add_argument(
+        "--matrix",
+        required=True,
+        help="Path to a `workloads generate-matrix` manifest.json",
+    )
+    commit_parser.add_argument(
+        "--output-dir",
+        required=True,
+        help=f"The run's --output-dir, still without rows; {COMMITMENT_NAME} goes here",
+    )
+    commit_parser.add_argument(
+        "--salt-file",
+        required=True,
+        help=(
+            "Where the salt is kept: created, readable by its owner only, "
+            "when missing, and reused when present. Keep it private until the "
+            "reveal."
+        ),
+    )
+    commit_parser.add_argument(
+        "--private-share",
+        type=_fraction(0.0, 1.0, "--private-share"),
+        default=DEFAULT_PRIVATE_SHARE,
+        help=(
+            "Fraction of the workloads kept private, rounded so both shares "
+            f"have at least one; default {DEFAULT_PRIVATE_SHARE}"
+        ),
+    )
+    commit_parser.set_defaults(func=_cmd_commit)
 
     drift = commands.add_parser(
         "drift",
@@ -356,6 +424,7 @@ def _load(
                 for flag, value in (
                     ("--tokenizer", getattr(args, "tokenizer", None)),
                     ("--tokenizer-revision", getattr(args, "tokenizer_revision", None)),
+                    ("--salt-file", getattr(args, "salt_file", None)),
                 )
                 if value is not None
             },
@@ -549,17 +618,30 @@ def _cmd_report(args: argparse.Namespace) -> int:
             return _fail(str(exc))
     matrix_path = Path(args.matrix)
     output_dir = Path(args.output_dir)
-    report = build_report(
-        config,
-        manifest,
-        manifest_dir=matrix_path.parent,
-        matrix_path=matrix_path,
-        output_dir=output_dir,
-        selection=_selection(args),
-        alpha=args.alpha,
-        margin=args.margin,
-        tokenizer=tokenizer,
-    )
+    share: PrivateShare | None = None
+    try:
+        if args.salt_file is not None:
+            share = open_share(
+                manifest,
+                matrix_path=matrix_path,
+                salt_path=Path(args.salt_file),
+                output_dir=output_dir,
+            )
+        report = build_report(
+            config,
+            manifest,
+            manifest_dir=matrix_path.parent,
+            matrix_path=matrix_path,
+            output_dir=output_dir,
+            selection=_selection(args),
+            alpha=args.alpha,
+            margin=args.margin,
+            tokenizer=tokenizer,
+            share=share,
+            seed=args.seed,
+        )
+    except ShareError as exc:
+        return _fail(str(exc))
     if report["rows_selected"] == 0:
         return _fail("no autoregressive matrix rows matched the selection filters")
     try:
@@ -571,7 +653,60 @@ def _cmd_report(args: argparse.Namespace) -> int:
     else:
         print(render_text(report))
         print(f"\nwrote {path}")
-    return 2 if report["degraded"] else 0
+    flagged = report.get("private_share", {}).get("public_better")
+    return 2 if report["degraded"] or flagged else 0
+
+
+def _cmd_commit(args: argparse.Namespace) -> int:
+    matrix_path = Path(args.matrix)
+    output_dir = Path(args.output_dir)
+    try:
+        manifest = MatrixManifest.read_json(matrix_path)
+    except (OSError, UnicodeError, MatrixSchemaError) as exc:
+        return _fail(f"cannot load the matrix manifest: {exc}")
+    try:
+        done = commit(
+            manifest,
+            matrix_path=matrix_path,
+            salt_path=Path(args.salt_file),
+            output_dir=output_dir,
+            share=args.private_share,
+        )
+    except (ShareError, OSError) as exc:
+        return _fail(str(exc))
+    made = done.commitment
+    print(
+        f"{'kept the identical' if done.unchanged else 'wrote'} "
+        f"{output_dir / COMMITMENT_NAME}"
+    )
+    print(
+        f"{'created' if done.salt_created else 'used the existing'} salt file "
+        f"{args.salt_file}"
+    )
+    print(
+        f"private share: {made.private_workloads} of {made.workloads} workloads "
+        f"({done.private_rows} of {done.rows} rows)"
+    )
+    print(f"commitment: {made.commitment}")
+    print(
+        "public workloads: "
+        + ", ".join(_printable(name) for name in made.public_workloads)
+    )
+    print(
+        "Publish the commitment now. Until the reveal, publish only the public "
+        "workloads' prompts and keep the salt file, the matrix and the output "
+        "directory private."
+    )
+    smallest = smallest_p_value(made.workloads, made.private_workloads)
+    if smallest > Fraction(DEFAULT_ALPHA):
+        print(
+            f"{_PROG}: warning: no split of {made.workloads} workloads gives a "
+            f"p-value below {float(smallest):.4g}, above alpha {DEFAULT_ALPHA} "
+            "even with one candidate, so this share cannot flag a host; use a "
+            "matrix with more workloads",
+            file=sys.stderr,
+        )
+    return 0
 
 
 def _cmd_drift(args: argparse.Namespace) -> int:

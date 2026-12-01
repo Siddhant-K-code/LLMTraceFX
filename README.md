@@ -2050,7 +2050,10 @@ and `exceeds_reference`, so a few rows never call a difference. A verdict
 detects a change in behaviour; it never proves which model an endpoint serves.
 `report --tokenizer` (with the `tokenizer` extra) also sets each provider's
 `prompt_tokens` beside a local count through the model's own tokenizer and
-chat template.
+chat template. `verify-provider commit`, before the run, keeps a salted share
+of the workloads private behind a published commitment, and
+`report --salt-file` then exits 2 when a candidate did better on the public
+share than on the private one.
 
 `verify-provider drift --baseline-dir output/verify` compares each provider
 with itself in an earlier run and exits 2 when its pass rate changed beyond
@@ -2061,7 +2064,7 @@ them, by a permutation test on the standardised CUSUM statistic.
 [`examples/workflows/verify-provider-drift.yml`](examples/workflows/verify-provider-drift.yml)
 runs both weekly and opens an issue on a change. See
 [`docs/verify-provider.md`](docs/verify-provider.md) for the providers file,
-the statistics, resume, drift and changepoint.
+the statistics, resume, the private share, drift and changepoint.
 
 ## Perf gate in CI
 
