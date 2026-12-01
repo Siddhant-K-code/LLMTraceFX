@@ -7,6 +7,10 @@ the CLI tests point every provider at a fake server on 127.0.0.1.
 from __future__ import annotations
 
 import json
+import math
+import shlex
+import shutil
+import string
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -24,6 +28,7 @@ from test_workloads_api_verify import (
     ENVIRON,
     GOOD_JSON_ANSWER,
     REFUND_TOOL_PACK,
+    STRUCTURED_JSON_PROFILE_EXTRACTION,
     FakeResponse,
     answer_stream,
     build_manifest,
@@ -35,6 +40,12 @@ from llmtracefx.optimizer.collectors.openai_api import HTTPRequest
 from llmtracefx.optimizer.verify_provider.config import (
     VerifyProviderConfig,
     VerifyProviderConfigError,
+)
+from llmtracefx.optimizer.verify_provider.drift import (
+    DriftVerdict,
+    build_drift_report,
+    drift_comparison,
+    render_drift_text,
 )
 from llmtracefx.optimizer.verify_provider.report import build_report, render_text
 from llmtracefx.optimizer.verify_provider.run import (
@@ -51,7 +62,9 @@ from llmtracefx.optimizer.verify_provider.stats import (
     decide,
     paired_difference_interval,
     projected_pairs,
+    sign_test_p_value,
 )
+from llmtracefx.optimizer.workloads import api_verify
 from llmtracefx.optimizer.workloads.matrix import (
     DECODE_MODE_AUTOREGRESSIVE,
     MatrixManifest,
@@ -764,3 +777,297 @@ def test_cli_refuses_a_key_in_the_output_dir_and_an_unknown_provider(
         err = capsys.readouterr().err
         assert "model_id of provider #2" in err and SERVER_KEY not in err
     assert not (tmp_path / "leak").exists()
+
+
+# --- Drift against a baseline run ---------------------------------------------
+
+
+def test_the_sign_test_is_the_exact_binomial_tail():
+    assert sign_test_p_value(0, 0) == 1.0
+    assert sign_test_p_value(3, 4) == 5 / 16
+    assert sign_test_p_value(9, 9) == 1 / 512
+    with pytest.raises(ValueError):
+        sign_test_p_value(5, 4)
+
+
+@pytest.mark.parametrize(
+    ("counts", "verdict"),
+    [
+        (PairedCounts(0, 0, 9, 0), DriftVerdict.DRIFTED_DOWN),
+        (PairedCounts(0, 9, 0, 0), DriftVerdict.DRIFTED_UP),
+        (PairedCounts(400, 0, 0, 0), DriftVerdict.WITHIN_MARGIN),
+        (PairedCounts(5, 0, 1, 3), DriftVerdict.INCONCLUSIVE),
+        (PairedCounts(0, 0, 0, 0), DriftVerdict.UNSUPPORTED),
+    ],
+)
+def test_drift_reads_the_change_from_this_run_against_the_baseline(counts, verdict):
+    result = drift_comparison(counts, alpha=0.05, margin=0.05, providers=2)
+
+    assert result.verdict is verdict
+
+
+def test_a_change_the_interval_sees_in_a_few_rows_needs_the_sign_test_too():
+    # Three of three rows newly failing put the interval past the margin, but
+    # three coin flips land the same way one time in eight.
+    result = drift_comparison(
+        PairedCounts(0, 0, 3, 0), alpha=0.05, margin=0.05, providers=2
+    )
+
+    assert result.comparison.verdict is Verdict.DEGRADED
+    assert result.sign_test_p_value == 0.125
+    assert result.verdict is DriftVerdict.INCONCLUSIVE
+
+
+@pytest.mark.parametrize("providers", [1, 2, 3])
+@pytest.mark.parametrize("rows", [3, 8, 20])
+def test_unchanged_providers_raise_an_alarm_at_most_alpha_of_the_time(providers, rows):
+    """Exact, whatever the rows: unchanged, each discordant row is a fair coin."""
+    alpha = 0.05
+    alarms = {DriftVerdict.DRIFTED_DOWN, DriftVerdict.DRIFTED_UP}
+    for both in range(rows + 1):
+        for neither in range(rows - both + 1):
+            discordant = rows - both - neither
+            chance = sum(
+                math.comb(discordant, worse) / 2**discordant
+                for worse in range(discordant + 1)
+                if drift_comparison(
+                    PairedCounts(both, discordant - worse, worse, neither),
+                    alpha=alpha,
+                    margin=0.05,
+                    providers=providers,
+                ).verdict
+                in alarms
+            )
+            assert chance <= alpha / providers
+
+
+@pytest.fixture
+def nine_rows(tmp_path: Path) -> Bundle:
+    """Nine rows: enough for nine newly failing rows to be called a change."""
+    workload = STRUCTURED_JSON_PROFILE_EXTRACTION.to_dict()
+    pack = {
+        "schema_version": "1",
+        "pack_id": "profiles",
+        "pack_version": "1",
+        "workloads": [
+            {**workload, "workload_id": f"profile-{index}"} for index in range(3)
+        ],
+    }
+    matrix_dir = tmp_path / "matrix"
+    write_matrix(
+        generate_matrix(
+            model_id="local/test-model",
+            model_family="qwen3_next",
+            output_dir=str(matrix_dir),
+            workload_pack=WorkloadPack.from_dict(pack),
+            context_tiers=TIERS,
+            mtp_depths=(2,),
+        )
+    )
+    matrix_path = matrix_dir / "manifest.json"
+    return MatrixManifest.read_json(matrix_path), matrix_dir, matrix_path
+
+
+def drift_report(
+    config: VerifyProviderConfig,
+    bundle: Bundle,
+    baseline_dir: Path,
+    output_dir: Path,
+    **options: Any,
+) -> dict[str, Any]:
+    manifest, manifest_dir, matrix_path = bundle
+    return build_drift_report(
+        config,
+        manifest,
+        manifest_dir=manifest_dir,
+        matrix_path=matrix_path,
+        baseline_dir=baseline_dir,
+        output_dir=output_dir,
+        selection=SELECTION,
+        **options,
+    )
+
+
+def test_a_provider_that_changed_since_the_baseline_has_drifted(tmp_path, nine_rows):
+    config = make_config()
+    good, bad = stream(GOOD_JSON_ANSWER), stream(BAD_JSON_ANSWER)
+    run(config, nine_rows, tmp_path / "before", Answers(ref=good, cand=good))
+    run(config, nine_rows, tmp_path / "worse", Answers(ref=good, cand=bad))
+
+    down = drift_report(config, nine_rows, tmp_path / "before", tmp_path / "worse")
+
+    providers = by_label(down)
+    assert providers["cand"]["verdict"] == DriftVerdict.DRIFTED_DOWN.value
+    assert {
+        key: providers["cand"]["metrics"]["pass"][key]
+        for key in ("baseline_rate", "current_rate", "newly_failing", "newly_passing")
+    } == {
+        "baseline_rate": 1.0,
+        "current_rate": 0.0,
+        "newly_failing": 9,
+        "newly_passing": 0,
+    }
+    # Nine agreeing rows are too few to show the reference stayed within 5 pp.
+    assert providers["ref"]["verdict"] == DriftVerdict.INCONCLUSIVE.value
+    assert providers["ref"]["problems"] == []
+    assert (down["drifted"], down["incomplete"]) == (["cand"], [])
+    text = render_drift_text(down)
+    assert "cand: drifted_down" in text and "9 newly failing" in text
+
+
+def test_drift_does_not_read_missing_or_reused_rows_as_no_change(
+    tmp_path, bundle, monkeypatch
+):
+    config = make_config()
+    good = stream(GOOD_JSON_ANSWER)
+    run(config, bundle, tmp_path / "before", Answers(ref=good, cand=good))
+    run(config, bundle, tmp_path / "partial", Answers(ref=good), labels=("ref",))
+
+    partial = drift_report(config, bundle, tmp_path / "before", tmp_path / "partial")
+
+    assert partial["incomplete"] == ["cand"]
+    assert by_label(partial)["cand"]["problems"] == ["this run: 3 missing"]
+
+    # A copy of the baseline, or a run resumed from one, compares it with itself.
+    shutil.copytree(tmp_path / "before", tmp_path / "copy")
+    copied = drift_report(config, bundle, tmp_path / "before", tmp_path / "copy")
+
+    assert copied["incomplete"] == ["ref", "cand"]
+    assert "collected no later than" in by_label(copied)["ref"]["problems"][0]
+
+    # A row the grader could not grade has no pass value to compare.
+    def grader_error(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("grader unavailable")
+
+    monkeypatch.setattr(api_verify, "evaluate_workload", grader_error)
+    run(config, bundle, tmp_path / "ungraded", Answers(ref=good, cand=good))
+    ungraded = drift_report(config, bundle, tmp_path / "before", tmp_path / "ungraded")
+
+    assert ungraded["incomplete"] == ["ref", "cand"]
+    assert by_label(ungraded)["cand"]["problems"] == ["this run: 3 ungraded"]
+
+
+def test_drift_lists_where_rows_were_served_when_it_changed(tmp_path, bundle):
+    config = make_config()
+    good = stream(GOOD_JSON_ANSWER)
+    hosts = ("host-a",) * 3
+    run(
+        config,
+        bundle,
+        tmp_path / "before",
+        Answers(ref=good, cand=served_by(GOOD_JSON_ANSWER, *hosts)),
+    )
+    run(
+        config,
+        bundle,
+        tmp_path / "after",
+        Answers(ref=good, cand=served_by(GOOD_JSON_ANSWER, "host-b", *hosts[1:])),
+    )
+
+    document = drift_report(config, bundle, tmp_path / "before", tmp_path / "after")
+
+    serving = by_label(document)["cand"]["serving"]
+    assert serving["served_by"] == {
+        "baseline": {"host-a": 3},
+        "current": {"host-a": 2, "host-b": 1},
+        "changed": True,
+    }
+    assert not serving["system_fingerprints"]["changed"]
+    assert not by_label(document)["ref"]["serving"]["served_by"]["changed"]
+    assert (
+        "cand: served by: baseline host-a (3); this run host-a (2), host-b (1)"
+        in render_drift_text(document)
+    )
+
+
+def test_cli_drift_exits_2_on_a_change_and_1_when_it_cannot_check(
+    tmp_path, nine_rows, servers, capsys
+):
+    config = write_config(tmp_path, servers)
+    before = str(tmp_path / "before")
+    assert invoke("run", config, nine_rows, tmp_path / "before") == 0
+    servers[1].behaviour.content_parts = (GOOD_JSON_ANSWER,)
+    assert invoke("run", config, nine_rows, tmp_path / "after") == 0
+    capsys.readouterr()
+
+    assert (
+        invoke("drift", config, nine_rows, tmp_path / "after", "--baseline-dir", before)
+        == 2
+    )
+    assert "cand: drifted_up" in capsys.readouterr().out
+    assert (tmp_path / "after" / "drift_report.json").is_file()
+
+    code = invoke(
+        "drift",
+        config,
+        nine_rows,
+        tmp_path / "after",
+        "--baseline-dir",
+        before,
+        "--alarm",
+        "down",
+        "--json",
+    )
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["drifted"] == []
+
+    assert (
+        invoke("run", config, nine_rows, tmp_path / "ref-only", "--provider", "ref")
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        invoke(
+            "drift", config, nine_rows, tmp_path / "ref-only", "--baseline-dir", before
+        )
+        == 1
+    )
+    assert "cannot check cand" in capsys.readouterr().err
+
+    for baseline, message in (
+        (before, "must be different runs"),
+        (str(tmp_path / "nowhere"), "--baseline-dir is not a directory"),
+        (str(tmp_path / SERVER_KEY), "--baseline-dir"),
+    ):
+        assert (
+            invoke(
+                "drift",
+                config,
+                nine_rows,
+                tmp_path / "before",
+                "--baseline-dir",
+                baseline,
+            )
+            == 1
+        )
+        err = capsys.readouterr().err
+        assert message in err and SERVER_KEY not in err
+
+
+def test_the_drift_workflow_template_runs_commands_the_cli_accepts():
+    yaml = pytest.importorskip("yaml")
+    path = Path(__file__).parents[2] / "examples/workflows/verify-provider-drift.yml"
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    # Expressions are filled in by Actions; any valid value stands in for them.
+    env = {
+        name: "1" if "${{" in str(value) else str(value)
+        for name, value in workflow["env"].items()
+    }
+    steps = workflow["jobs"]["drift"]["steps"]
+    parsed = {}
+    for step in steps:
+        script = step.get("run", "").replace("\\\n", " ")
+        for line in string.Template(script).safe_substitute(env).splitlines():
+            words = shlex.split(line)
+            if words[:2] == ["llmtracefx-optimizer", "verify-provider"]:
+                words = words[: words.index(">")] if ">" in words else words
+                args = cli.build_parser().parse_args(words[1:])
+                parsed[args.verify_provider_command] = args
+
+    assert set(parsed) == {"run", "drift"}
+    assert parsed["run"].output_dir == parsed["drift"].output_dir == "current"
+    upload = next(step for step in steps if "upload-artifact" in step.get("uses", ""))
+    assert upload["with"]["path"].rstrip("/") == "current"
+    download = next(step for step in steps if "gh run download" in step.get("run", ""))
+    assert f"--name {upload['with']['name']}" in download["run"].replace("\\\n", " ")
+    assert f"--dir {parsed['drift'].baseline_dir}" in " ".join(download["run"].split())

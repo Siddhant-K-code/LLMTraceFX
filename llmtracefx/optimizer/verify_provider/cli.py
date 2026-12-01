@@ -19,6 +19,13 @@ from ..workloads.matrix import (
 from ..workloads.schema import ContextTier, WorkloadCategory
 from ..workloads.verify import RowSelection, RowStatus
 from .config import VerifyProviderConfig, VerifyProviderConfigError
+from .drift import (
+    DRIFT_NAME,
+    Alarm,
+    build_drift_report,
+    render_drift_text,
+    write_drift_report,
+)
 from .report import (
     DEFAULT_ALPHA,
     DEFAULT_MARGIN,
@@ -178,6 +185,47 @@ def add_verify_provider_parser(subparsers: Any) -> argparse.ArgumentParser:
     )
     report.add_argument("--json", action="store_true", help="Print the report as JSON")
     report.set_defaults(func=_cmd_report)
+
+    drift = commands.add_parser(
+        "drift",
+        help=(
+            "Compare each provider in this run with itself in an earlier run "
+            f"of the same providers file and matrix; write {DRIFT_NAME}"
+        ),
+        allow_abbrev=False,
+    )
+    _add_common_arguments(drift)
+    drift.add_argument(
+        "--baseline-dir",
+        required=True,
+        help="The --output-dir of the earlier run to compare against",
+    )
+    drift.add_argument(
+        "--alpha",
+        type=_fraction(0.0, 0.5, "--alpha"),
+        default=DEFAULT_ALPHA,
+        help=(
+            "Chance of a false alarm per check when no provider changed, "
+            f"across every provider and both directions; default {DEFAULT_ALPHA}"
+        ),
+    )
+    drift.add_argument(
+        "--margin",
+        type=_fraction(0.0, 1.0, "--margin"),
+        default=DEFAULT_MARGIN,
+        help=(
+            "Smallest pass-rate change, as a fraction, worth an alarm; "
+            f"default {DEFAULT_MARGIN}"
+        ),
+    )
+    drift.add_argument(
+        "--alarm",
+        choices=[alarm.value for alarm in Alarm],
+        default=Alarm.ANY.value,
+        help="Exit 2 on a change in either direction (any) or only a drop (down)",
+    )
+    drift.add_argument("--json", action="store_true", help="Print the report as JSON")
+    drift.set_defaults(func=_cmd_drift)
     return verify
 
 
@@ -205,6 +253,11 @@ def _load(
             "--config": str(args.config),
             "--matrix": str(args.matrix),
             "--output-dir": str(args.output_dir),
+            **(
+                {"--baseline-dir": str(args.baseline_dir)}
+                if getattr(args, "baseline_dir", None) is not None
+                else {}
+            ),
         },
         environ=os.environ,
     )
@@ -409,3 +462,51 @@ def _cmd_report(args: argparse.Namespace) -> int:
         print(render_text(report))
         print(f"\nwrote {path}")
     return 2 if report["degraded"] else 0
+
+
+def _cmd_drift(args: argparse.Namespace) -> int:
+    loaded = _load(args)
+    if isinstance(loaded, int):
+        return loaded
+    config, manifest = loaded
+    matrix_path = Path(args.matrix)
+    output_dir = Path(args.output_dir)
+    baseline_dir = Path(args.baseline_dir)
+    if not baseline_dir.is_dir():
+        return _fail("--baseline-dir is not a directory")
+    if output_dir.exists() and baseline_dir.resolve() == output_dir.resolve():
+        return _fail("--baseline-dir and --output-dir must be different runs")
+    report = build_drift_report(
+        config,
+        manifest,
+        manifest_dir=matrix_path.parent,
+        matrix_path=matrix_path,
+        baseline_dir=baseline_dir,
+        output_dir=output_dir,
+        selection=_selection(args),
+        alpha=args.alpha,
+        margin=args.margin,
+        alarm=Alarm(args.alarm),
+    )
+    if report["rows_selected"] == 0:
+        return _fail("no autoregressive matrix rows matched the selection filters")
+    try:
+        path = write_drift_report(report, output_dir)
+    except OSError as exc:
+        return _fail(f"cannot write {DRIFT_NAME}: {exc}")
+    if args.json:
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        print(render_drift_text(report))
+        print(f"\nwrote {path}")
+    if report["drifted"]:
+        return 2
+    if report["incomplete"]:
+        print(
+            f"{_PROG}: error: cannot check "
+            + ", ".join(report["incomplete"])
+            + "; see the problems listed above",
+            file=sys.stderr,
+        )
+        return 1
+    return 0

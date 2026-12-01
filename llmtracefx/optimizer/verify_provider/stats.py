@@ -202,6 +202,19 @@ def projected_pairs(counts: PairedCounts, *, z: float, margin: float) -> int | N
     return high
 
 
+def sign_test_p_value(successes: int, trials: int) -> float:
+    """Exact one-sided ``P(X >= successes)`` for ``X ~ Binomial(trials, 1/2)``.
+
+    Applied to the discordant pairs of a paired table, this is the exact
+    McNemar test: when nothing changed, each discordant pair is equally
+    likely to fall either way, whatever the number of rows.
+    """
+    if trials < 0 or not 0 <= successes <= trials:
+        raise ValueError("need 0 <= successes <= trials")
+    tail = sum(math.comb(trials, count) for count in range(successes, trials + 1))
+    return tail / (1 << trials)
+
+
 def decide(interval: tuple[float, float] | None, *, margin: float) -> Verdict:
     """Read a TOST verdict off a ``1 - 2 * alpha`` interval."""
     if interval is None:

@@ -27,6 +27,7 @@ weights an endpoint serves.
 - [Statistics](#statistics)
 - [Cost](#cost)
 - [Trust](#trust)
+- [Drift](#drift)
 - [Exit codes](#exit-codes)
 - [Not yet covered](#not-yet-covered)
 
@@ -246,12 +247,88 @@ file, a changed prompt or a different endpoint are counted as `untrusted`,
 never mixed into the comparison. Each provider's summary counts its
 `trusted`, `missing`, `untrusted` and `unsupported` rows.
 
+## Drift
+
+`report` compares providers with each other in one run. `drift` compares each
+provider with itself in an earlier run, the baseline. Run the same providers
+file and matrix again later into a new output directory, then:
+
+```bash
+uv run llmtracefx-optimizer verify-provider drift \
+  --config providers.json \
+  --matrix output/verify-matrix/manifest.json \
+  --output-dir output/verify-later \
+  --baseline-dir output/verify
+```
+
+For each provider it prints the pass rate in the baseline and in this run, how
+many rows newly fail and newly pass, and a verdict. It writes
+`drift_report.json` to the output directory, sends nothing and needs no API
+key.
+
+Rows pair by run id, so the statistics are those of `report`, with this run as
+the candidate and the baseline as the reference. A change is called only when
+two tests agree:
+
+| Verdict | Meaning |
+| --- | --- |
+| `drifted_down` | The interval lies below `-margin`, and the exact sign test on the rows that flipped rejects "nothing changed" |
+| `drifted_up` | The same, above `+margin` |
+| `within_margin` | The interval lies inside `(-margin, +margin)` |
+| `inconclusive` | Anything else. The report adds how many pairs would decide it |
+| `incomplete` | Rows are missing, untrusted or ungraded in either run, or this run's rows are not newer than the baseline's |
+| `unsupported` | No row has a trusted answer in both runs |
+
+The sign test is exact at any number of rows. The interval is not: with a
+handful of rows it alone would raise false alarms more often than alpha.
+`--alpha` (default 0.05) is split across both directions and every provider,
+so when no provider changed, one check raises an alarm with probability at
+most alpha. Only `pass` decides. The other metrics are listed for diagnosis,
+so adding metrics adds no false alarms. Confirming a change takes rows: with
+two providers at alpha 0.05, at least 7 rows must flip the same way, and at
+alpha 0.01, at least 9.
+
+That bound holds for each check, averaged over how the baseline came out. It
+is not a bound over a schedule. Every check shares one baseline, so a baseline
+that came out unusually well or badly can raise alarms on several checks in a
+row. Use a smaller alpha for frequent checks, and when an alarm looks wrong,
+run again and record a new baseline. This is a fixed-baseline check, like a
+Shewhart chart; it does not accumulate small changes across runs.
+
+`--alarm any` (the default) exits 2 on `drifted_down` or `drifted_up`, since a
+provider that got better has changed too. `--alarm down` exits 2 only on
+`drifted_down`.
+
+Evidence drift cannot check is never read as no change. Missing or untrusted
+rows in either run make a provider `incomplete`, as do rows whose grader
+raised an error and so have no pass value. So do rows of this run
+collected no later than the baseline's last row, which is what a copy of the
+baseline, or a run resumed from one, contains. Rows recorded by another
+LLMTraceFX version may hash differently and count as untrusted, so pin the
+version a baseline was recorded with.
+
+Each provider also lists the model name, `served_by`, `system_fingerprint` and
+route its responses reported in both runs, and the text names those that
+changed. A new fingerprint with an unchanged pass rate is still worth a look.
+
+### On a schedule
+
+[`examples/workflows/verify-provider-drift.yml`](../examples/workflows/verify-provider-drift.yml)
+runs this weekly in GitHub Actions. It runs every provider under
+`--max-cost-usd`, keeps each run as an artifact, and compares it with the run
+named by the repository variable `VERIFY_PROVIDER_BASELINE_RUN_ID` at alpha
+0.01. On a drift it opens an issue labelled `provider-drift`, or comments on
+the open one, linking both runs. The file's header lists the setup. Artifacts
+expire, after 90 days by default, so point the variable at a newer run before
+the baseline's does.
+
 ## Exit codes
 
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | `run` | Every row has an answer | Bad input, a refused run, or a row that could not be sent | `--dry-run` found a blocker |
 | `report` | No candidate is `degraded` | Bad input | A candidate is `degraded` |
+| `drift` | No provider drifted | Bad input, or a provider is `incomplete` | A provider drifted, as `--alarm` defines it |
 
 ## Not yet covered
 
@@ -263,3 +340,8 @@ These are planned in
   commitment will make that harder.
 - Prompt token counts are compared between providers but not yet reconciled
   against the local tokenizer and chat template.
+
+Planned in [#226](https://github.com/Siddhant-K-code/LLMTraceFX/issues/226):
+
+- `drift` compares each run with one baseline. Accumulating evidence across a
+  history of runs, as CUSUM does, would catch a small lasting change sooner.
