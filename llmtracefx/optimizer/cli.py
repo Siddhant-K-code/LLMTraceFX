@@ -77,6 +77,7 @@ from .collectors.ollama_cli import add_collect_ollama_parser
 from .collectors.openai_api import (
     DEFAULT_RETAINED_EVENT_LIMIT,
     GLM_REASONING_EFFORT_LEVELS,
+    MAX_TOP_LOGPROBS,
     THINKING_TYPES,
     APICollectionConfig,
     OpenAIStreamCollectorError,
@@ -1901,6 +1902,7 @@ def _api_binding_from_args(args: argparse.Namespace) -> APIBinding:
         seed=args.seed,
         request_timeout_seconds=args.request_timeout,
         max_stream_events=args.max_stream_events,
+        top_logprobs=args.top_logprobs,
         extensions=ProviderExtensions(
             reasoning_effort=args.reasoning_effort,
             thinking_type=args.thinking,
@@ -4642,6 +4644,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=120.0,
         help="Per-request timeout in seconds; no retries are performed",
+    )
+    run_api_parser.add_argument(
+        "--top-logprobs",
+        type=int,
+        default=None,
+        metavar="K",
+        help=(
+            f"Ask for each generated token's logprob and its top K "
+            f"alternatives (1 to {MAX_TOP_LOGPROBS}) and record them in each "
+            "row's api_evidence.json, for compare-ab's logprob agreement. "
+            "Part of the request, so rows collected without it are sent "
+            "again rather than resumed."
+        ),
     )
     run_api_parser.add_argument(
         "--engine-probe",

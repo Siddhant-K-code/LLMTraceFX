@@ -196,6 +196,22 @@ _TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MAX_TOOL_DEFINITIONS = 128
 _MAX_TOOL_CALLS = 64
 
+#: OpenAI accepts ``top_logprobs`` from 0 to 20. Zero returns no
+#: alternatives, which leaves no distribution to compare, so 1 is the floor.
+MAX_TOP_LOGPROBS = 20
+#: vLLM reports an impossible token as -9999.0 rather than -inf, and a
+#: reported -inf is stored the same way so the evidence stays finite JSON.
+LOGPROB_FLOOR = -9999.0
+_LOGPROB_POSITIVE_TOLERANCE = 1e-4
+_MAX_LOGPROB_POSITIONS = 8192
+_MAX_LOGPROB_ALTERNATIVES = 64
+_MAX_LOGPROB_TOKEN_CHARS = 1024
+# Each recorded string is charged at its worst-case escaped length plus the
+# indented-array overhead around it, so the section stays far below the
+# 64 MiB artifact ceiling whatever the server sends.
+_MAX_LOGPROB_EVIDENCE_COST = 16 * 1024 * 1024
+_LOGPROB_STRING_OVERHEAD = 96
+
 _MAX_ERROR_BODY_BYTES = 64 * 1024
 _MAX_STREAM_BODY_BYTES = 64 * 1024 * 1024
 # Bounds on reading past ``[DONE]`` for TensorRT-LLM's trailing metrics
@@ -1442,6 +1458,15 @@ class APICollectionConfig:
     left by other tenants or earlier runs. The value is private: it is sent
     and never recorded, hashed or printed. The plan and the config hash
     record only that a salt was sent."""
+    top_logprobs: int | None = None
+    """Ask for each generated token's log probability and this many
+    alternatives (1 to ``MAX_TOP_LOGPROBS``) by sending ``logprobs: true``
+    and ``top_logprobs``. The streamed values are recorded in the evidence
+    under ``logprobs``; a malformed or missing block is recorded there as an
+    error and never fails the run. Positions that arrive with reasoning
+    deltas are counted and never recorded, because their token strings are
+    the reasoning text. ``None`` by default, which leaves every existing
+    request and hash unchanged."""
 
     def __post_init__(self) -> None:
         if not self.run_id:
@@ -1530,6 +1555,15 @@ class APICollectionConfig:
             raise OpenAIStreamCollectorError("trtllm_return_metrics must be a boolean")
         if self.tools is not None:
             object.__setattr__(self, "tools", _validated_tools(self.tools))
+        if self.top_logprobs is not None and (
+            isinstance(self.top_logprobs, bool)
+            or not isinstance(self.top_logprobs, int)
+            or not 1 <= self.top_logprobs <= MAX_TOP_LOGPROBS
+        ):
+            raise OpenAIStreamCollectorError(
+                f"top_logprobs must be an integer from 1 to {MAX_TOP_LOGPROBS} "
+                "when set"
+            )
         if self.extra_body is not None:
             object.__setattr__(self, "extra_body", _validated_extra_body(self))
         if not isinstance(self.extensions, ProviderExtensions):
@@ -1642,6 +1676,8 @@ def _validated_extra_body(config: APICollectionConfig) -> dict[str, Any]:
         reserved = reserved | {"tools"}
     if config.cache_salt is not None:
         reserved = reserved | {"cache_salt"}
+    if config.top_logprobs is not None:
+        reserved = reserved | {"logprobs", "top_logprobs"}
     clashes = sorted(set(extra) & reserved)
     if clashes:
         raise OpenAIStreamCollectorError(
@@ -2650,6 +2686,9 @@ def _core_request_parameters(config: APICollectionConfig) -> dict[str, Any]:
         # unchanged. vLLM and SGLang report usage in a stream only when
         # this is set.
         parameters["stream_options"] = {"include_usage": True}
+    if config.top_logprobs is not None:
+        parameters["logprobs"] = True
+        parameters["top_logprobs"] = config.top_logprobs
     return parameters
 
 
@@ -3253,6 +3292,117 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class LogprobPosition:
+    """One generated token's log probability and the alternatives reported.
+
+    ``alternatives`` is the server's ``top_logprobs`` list as sent, so it
+    may or may not include ``token`` itself.
+    """
+
+    token: str
+    logprob: float
+    alternatives: tuple[tuple[str, float], ...] = ()
+
+    def to_list(self) -> list[Any]:
+        return [
+            self.token,
+            self.logprob,
+            [[token, logprob] for token, logprob in self.alternatives],
+        ]
+
+
+@dataclass(frozen=True)
+class LogprobEvidence:
+    """The per-token log probabilities a stream carried, when asked for.
+
+    ``positions`` is always empty when ``error`` is set, because a partly
+    read block can no longer be aligned with the tokens it describes.
+    ``positions_seen`` keeps counting past the recording cap, so a capped
+    section says how much it left out. ``reasoning_positions_skipped``
+    counts the entries that arrived with reasoning deltas: their token
+    strings are the reasoning text, which is never persisted, so they are
+    neither recorded nor part of ``positions_seen``.
+    """
+
+    top_logprobs: int
+    positions: tuple[LogprobPosition, ...] = ()
+    positions_seen: int = 0
+    reasoning_positions_skipped: int = 0
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "top_logprobs": self.top_logprobs,
+            "positions_seen": self.positions_seen,
+            "positions_recorded": len(self.positions),
+            "reasoning_positions_skipped": self.reasoning_positions_skipped,
+            "error": self.error,
+            "positions": [position.to_list() for position in self.positions],
+        }
+
+
+def _logprob_value(value: Any) -> float | None:
+    """A finite log probability, or ``None`` when ``value`` cannot be one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if math.isnan(number) or number > _LOGPROB_POSITIVE_TOLERANCE:
+        return None
+    return min(0.0, max(LOGPROB_FLOOR, number))
+
+
+def _logprob_token(value: Any) -> str | None:
+    if not isinstance(value, str) or len(value) > _MAX_LOGPROB_TOKEN_CHARS:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
+def _parse_logprob_entry(entry: Any) -> LogprobPosition | str:
+    """One ``logprobs.content`` entry, or what is wrong with it.
+
+    The description never quotes the entry: it is provider-controlled text.
+    """
+    if not isinstance(entry, dict):
+        return "is not a JSON object"
+    token = _logprob_token(entry.get("token"))
+    if token is None:
+        return "has no usable 'token'"
+    logprob = _logprob_value(entry.get("logprob"))
+    if logprob is None:
+        return "has no usable 'logprob'"
+    raw_top = entry.get("top_logprobs")
+    if raw_top is None:
+        raw_top = []
+    if not isinstance(raw_top, list) or len(raw_top) > _MAX_LOGPROB_ALTERNATIVES:
+        return "has a malformed 'top_logprobs' list"
+    alternatives: list[tuple[str, float]] = []
+    for item in raw_top:
+        if not isinstance(item, dict):
+            return "has a 'top_logprobs' item that is not a JSON object"
+        alternative = _logprob_token(item.get("token"))
+        value = _logprob_value(item.get("logprob"))
+        if alternative is None or value is None:
+            return "has a 'top_logprobs' item without a usable token and logprob"
+        alternatives.append((alternative, value))
+    return LogprobPosition(
+        token=token, logprob=logprob, alternatives=tuple(alternatives)
+    )
+
+
+def _logprob_cost(position: LogprobPosition) -> int:
+    """Worst-case serialized size of one position: six bytes a character."""
+    strings = [position.token, *(token for token, _ in position.alternatives)]
+    return sum(len(text) * 6 + _LOGPROB_STRING_OVERHEAD for text in strings)
+
+
+@dataclass(frozen=True)
 class APIEvidence:
     """Everything observed about one streaming call, safe to persist."""
 
@@ -3305,6 +3455,10 @@ class APIEvidence:
     stream_conformance: StreamConformance | None = None
     """The stream rules checked and the ones that tripped. A tripped rule
     marks the run inconclusive; see ``stream_conformance.py``."""
+    logprobs: LogprobEvidence | None = None
+    """Per-token log probabilities, or None when the request did not ask
+    for them, in which case the field is absent from the persisted
+    evidence."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3346,6 +3500,7 @@ class APIEvidence:
                 if self.stream_conformance is None
                 else {"stream_conformance": self.stream_conformance.to_dict()}
             ),
+            **({} if self.logprobs is None else {"logprobs": self.logprobs.to_dict()}),
         }
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -3397,12 +3552,21 @@ class _StreamAccumulator:
         finish_reasons: FinishReasonVocabulary | None = None,
         retained_event_limit: int = DEFAULT_RETAINED_EVENT_LIMIT,
         tools_requested: bool = False,
+        top_logprobs: int | None = None,
     ) -> None:
         self._clock = clock
         self._started = started
         self._retained_event_limit = retained_event_limit
         self._tools_requested = tools_requested
         self._tool_calls: list[_ToolCallParts] = []
+        self._top_logprobs = top_logprobs
+        self._logprob_positions: list[LogprobPosition] = []
+        self._logprob_cost = 0
+        self._logprob_capped = False
+        self._logprob_error: str | None = None
+        self._logprobs_returned = False
+        self.logprob_positions_seen = 0
+        self.logprob_reasoning_positions = 0
         self.tool_call_delta_count = 0
         self.tool_call_characters = 0
         self.finish_reasons = finish_reasons or FinishReasonVocabulary()
@@ -3783,6 +3947,13 @@ class _StreamAccumulator:
 
         tool_characters = 0
         raw_tool_calls = delta.get("tool_calls")
+        # Logprobs are read only when asked for, and never fail the stream.
+        if self._top_logprobs is not None:
+            self._absorb_logprobs(
+                choice.get("logprobs"),
+                reasoning=bool(reasoning),
+                answer=bool(content) or bool(raw_tool_calls),
+            )
         # Read only when tools were offered, so a request without them keeps
         # exactly the behaviour it always had.
         if self._tools_requested and raw_tool_calls is not None:
@@ -3953,6 +4124,118 @@ class _StreamAccumulator:
         parts = _ToolCallParts(index=index)
         self._tool_calls.append(parts)
         return parts
+
+    def _absorb_logprobs(self, raw: Any, *, reasoning: bool, answer: bool) -> None:
+        """Record one chunk's ``choice.logprobs.content`` entries.
+
+        Logprobs are auxiliary evidence, so nothing here fails the stream. A
+        malformed block becomes the section's error and drops every position,
+        because one unreadable entry leaves the rest unaligned with the
+        tokens they describe. Past the recording cap entries are still read
+        and counted, so a malformed tail is still caught.
+
+        Entries that arrive with a reasoning delta spell the reasoning text,
+        so they are only counted. A chunk carrying both reasoning and answer
+        text cannot be split between them, so it ends the section.
+        """
+        if raw is None or self._logprob_error is not None:
+            return
+        if not isinstance(raw, dict):
+            self._logprob_failed("a stream chunk's 'logprobs' is not a JSON object")
+            return
+        content = raw.get("content")
+        if content is None:
+            return
+        if not isinstance(content, list):
+            self._logprob_failed("a stream chunk's 'logprobs.content' is not a list")
+            return
+        if reasoning:
+            if answer and content:
+                self._logprob_failed(
+                    "a stream chunk carried reasoning and answer text together, "
+                    "so its logprobs cannot be kept apart from the reasoning"
+                )
+                return
+            self.logprob_reasoning_positions += len(content)
+            return
+        self._logprobs_returned = True
+        for entry in content:
+            parsed = _parse_logprob_entry(entry)
+            if isinstance(parsed, str):
+                self._logprob_failed(f"a 'logprobs.content' entry {parsed}")
+                return
+            self.logprob_positions_seen += 1
+            if self._logprob_capped:
+                continue
+            cost = _logprob_cost(parsed)
+            if (
+                len(self._logprob_positions) >= _MAX_LOGPROB_POSITIONS
+                or self._logprob_cost + cost > _MAX_LOGPROB_EVIDENCE_COST
+            ):
+                self._logprob_capped = True
+                continue
+            self._logprob_cost += cost
+            self._logprob_positions.append(parsed)
+
+    def _logprob_failed(self, message: str) -> None:
+        self._logprob_error = message
+        self._logprob_positions = []
+
+    def logprobs(self, *, force_boundary: bool = False) -> LogprobEvidence | None:
+        """The logprobs section, or None when the request did not ask.
+
+        The token strings are generated text, so they are held to the same
+        rule as the answer: if any spelling of the credential occurs in the
+        chosen tokens or in any rank of alternatives read in order, or a
+        cut stream ends partway into one, every position is withheld.
+        Scrubbing in place is not an option, because a token rewritten to
+        ``[REDACTED]`` no longer identifies the token it stood for.
+        """
+        if self._top_logprobs is None:
+            return None
+        error = self._logprob_error
+        if (
+            error is None
+            and not self._logprobs_returned
+            and (self.content_delta_count or self.tool_call_characters)
+        ):
+            error = "the server streamed an answer without logprobs"
+        positions = () if error is not None else tuple(self._logprob_positions)
+        if positions and self._logprobs_leak(positions, force_boundary=force_boundary):
+            positions = ()
+            error = "withheld because the token text contains the credential"
+        return LogprobEvidence(
+            top_logprobs=self._top_logprobs,
+            positions=positions,
+            positions_seen=self.logprob_positions_seen,
+            reasoning_positions_skipped=self.logprob_reasoning_positions,
+            error=error,
+        )
+
+    def _logprobs_leak(
+        self, positions: Sequence[LogprobPosition], *, force_boundary: bool
+    ) -> bool:
+        # Every token string is a substring of one of these, so a credential
+        # inside a single token is found too.
+        sequences = ["".join(position.token for position in positions)]
+        width = max(len(position.alternatives) for position in positions)
+        for rank in range(width):
+            sequences.append(
+                "".join(
+                    position.alternatives[rank][0]
+                    for position in positions
+                    if rank < len(position.alternatives)
+                )
+            )
+        if any(self._redactor.search(text) for text in sequences):
+            return True
+        # A cut stream or a capped section can end partway into a credential.
+        if force_boundary or self._logprob_capped or not self.terminated_cleanly():
+            return any(
+                self._redactor.boundary(text) != text.rstrip("\ufffd")
+                for text in sequences
+            )
+        return False
 
     def tool_calls(self, *, force_boundary: bool = False) -> tuple[ToolCall, ...]:
         """The assembled calls, each string scrubbed whole like the answer."""
@@ -4783,6 +5066,7 @@ def stream_chat_completion(
         finish_reasons=config.finish_reasons,
         retained_event_limit=config.retained_event_limit,
         tools_requested=config.tools is not None,
+        top_logprobs=config.top_logprobs,
     )
     failure: APIFailure | None = None
     rate_limit_headers: dict[str, str] = {}
@@ -4873,6 +5157,7 @@ def stream_chat_completion(
         server_reported=accumulator.server_reported.result(),
         tool_calls=None if config.tools is None else tool_calls,
         stream_conformance=accumulator.stream_conformance(),
+        logprobs=accumulator.logprobs(force_boundary=failure is not None),
     )
 
     record = _build_record(

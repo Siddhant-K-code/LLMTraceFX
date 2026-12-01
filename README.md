@@ -1303,6 +1303,31 @@ differ.
 Engine settings stand apart from the named fields: declaring `quantization`
 does not declare `engine.quantization`, and each is checked on its own.
 
+##### Per-token logprobs
+
+`workloads run-api --top-logprobs K` asks the server for each generated
+token's log probability and its top K alternatives (1 to 20) and records
+them in each row's `api_evidence.json`, under `logprobs`. They are the
+input for comparing two sides token by token, such as a quantized model
+against its full-precision reference; `compare-ab` does not read them yet.
+
+- The flag is part of the request and its hash, so rows collected without
+  it are sent again rather than resumed.
+- A missing or malformed block never fails a row. It is recorded as
+  `logprobs.error` with no positions.
+- Positions that stream with reasoning deltas are counted as
+  `reasoning_positions_skipped` and never recorded, because their tokens
+  spell the reasoning text. A chunk mixing reasoning and answer text ends
+  the section with an error.
+- Values are clamped to [-9999, 0], the floor vLLM uses for `-inf`. At most
+  8192 positions or 16 MiB of token text are kept; `positions_seen` counts
+  the rest.
+- If the tokens spell the API key, or a cut or capped section ends partway
+  into it, every position is withheld.
+- vLLM reports logprobs before temperature and penalties are applied unless
+  launched with `--logprobs-mode processed_logprobs`. Launch both sides the
+  same way.
+
 ### Optimize an approved path
 
 `optimize` composes matrix execution, tuning, and optional HTML rendering. Its
@@ -2151,7 +2176,8 @@ uv run llmtracefx-optimizer workloads run-api \
 
 `--engine-probe vllm|sglang` and `--engine-config FILE` record the serving
 engine's own settings in each row, for `compare-ab` to check; see
-"Server-side engine settings" under "Paired A/B".
+"Server-side engine settings" under "Paired A/B". `--top-logprobs K`
+records per-token logprobs; see "Per-token logprobs" there.
 
 With `--budget-plan`, `--budget-ledger`, and `--budget-request-id`, each
 request is claimed in a sealed ledger at its full price ceiling before any

@@ -533,6 +533,9 @@ class APIBinding:
     finish_reasons: FinishReasonVocabulary = field(
         default_factory=FinishReasonVocabulary
     )
+    top_logprobs: int | None = None
+    """Ask each row for per-token logprobs with this many alternatives.
+    Part of the request, so it joins the plan and the binding hash."""
 
     def __post_init__(self) -> None:
         if (
@@ -577,6 +580,7 @@ class APIBinding:
             finish_reasons=self.finish_reasons,
             model_revision=self.model_revision,
             tools=tools,
+            top_logprobs=self.top_logprobs,
         )
 
     def validate(self) -> None:
@@ -610,6 +614,7 @@ class APIBinding:
                 extensions=self.extensions,
                 finish_reasons=self.finish_reasons,
                 model_revision=self.model_revision,
+                top_logprobs=self.top_logprobs,
             )
         except OpenAIStreamCollectorError as exc:
             raise APIVerifyError(str(exc)) from exc
@@ -703,6 +708,7 @@ def _command_argv(
         ("--temperature", binding.temperature),
         ("--top-p", binding.top_p),
         ("--seed", binding.seed),
+        ("--top-logprobs", binding.top_logprobs),
         ("--reasoning-effort", binding.extensions.reasoning_effort),
         ("--thinking", binding.extensions.thinking_type),
         ("--provider-request-id", binding.extensions.provider_request_id),
