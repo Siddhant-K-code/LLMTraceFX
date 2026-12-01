@@ -891,6 +891,126 @@ class InstrumentsEvidence:
         )
 
 
+ENGINE_PROBES = ("vllm", "sglang")
+
+
+def _is_engine_scalar(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return value is None or isinstance(value, (bool, int, str))
+
+
+def is_engine_value(value: Any) -> bool:
+    """Whether ``value`` can be an engine setting: a JSON scalar, or a list
+    of them. Nested objects are flattened into dotted keys before this."""
+    if isinstance(value, list):
+        return all(_is_engine_scalar(item) for item in value)
+    return _is_engine_scalar(value)
+
+
+def _engine_settings(data: dict[str, Any], key: str, *, context: str) -> dict[str, Any]:
+    value = data.get(key, {})
+    if not isinstance(value, dict):
+        raise SchemaValidationError(f"{context}.{key} must be an object")
+    for name, item in value.items():
+        if not isinstance(name, str) or not name:
+            raise SchemaValidationError(
+                f"{context}.{key} keys must be non-empty strings"
+            )
+        if not is_engine_value(item):
+            raise SchemaValidationError(
+                f"{context}.{key}.{name} must be a JSON scalar or a list of them"
+            )
+    return dict(value)
+
+
+@dataclass(frozen=True)
+class EngineConfigInfo:
+    """Server-side engine settings in force when a run was taken.
+
+    Request-side settings live in ``command.config``. These are the ones a
+    client cannot see in its own request: the serving engine's cache,
+    scheduler and parallelism settings. They come from a probe of the
+    engine's own endpoints, from a file the caller declared, or both, and
+    stay out of ``command.config`` so they never change a configuration
+    hash. ``compare-ab`` reads them to catch an A/B pair whose servers were
+    configured differently.
+
+    ``error`` set means the capture was attempted and failed; every other
+    field is then empty, so a failed capture never passes for a partial
+    one.
+    """
+
+    probe: str | None = None
+    """Which engine was probed (``vllm`` or ``sglang``), or ``None`` when
+    every setting was declared."""
+    settings: dict[str, Any] = field(default_factory=dict)
+    """Compared settings, keyed by name. A setting that could not be read
+    is left out rather than recorded as some placeholder value."""
+    declared_keys: tuple[str, ...] = ()
+    """Which ``settings`` keys came from the caller's declaration file."""
+    observed: dict[str, Any] = field(default_factory=dict)
+    """Values the engine derived at startup (for example how many KV
+    blocks fit). Recorded for reading, never compared."""
+    error: str | None = None
+
+    def validate(self) -> None:
+        context = "engine"
+        if self.probe is not None and self.probe not in ENGINE_PROBES:
+            raise SchemaValidationError(
+                f"{context}.probe must be one of {', '.join(ENGINE_PROBES)} or "
+                f"null, got {self.probe!r}"
+            )
+        for name, values in (("settings", self.settings), ("observed", self.observed)):
+            _engine_settings({name: values}, name, context=context)
+        if len(set(self.declared_keys)) != len(self.declared_keys):
+            raise SchemaValidationError(f"{context}.declared_keys has duplicates")
+        if not set(self.declared_keys) <= set(self.settings):
+            raise SchemaValidationError(
+                f"{context}.declared_keys names keys that are not in settings"
+            )
+        if self.error is not None:
+            if self.probe is None:
+                raise SchemaValidationError(
+                    f"{context}.error is set, so probe is required"
+                )
+            if self.settings or self.observed or self.declared_keys:
+                raise SchemaValidationError(
+                    f"{context}.error is set, so settings, observed and "
+                    "declared_keys must be empty"
+                )
+        if self.probe is None:
+            if self.observed:
+                raise SchemaValidationError(
+                    f"{context}.observed needs a probe; a declaration has no "
+                    "derived values"
+                )
+            if set(self.settings) != set(self.declared_keys):
+                raise SchemaValidationError(
+                    f"{context}.probe is null, so every setting must be declared"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "probe": self.probe,
+            "settings": dict(sorted(self.settings.items())),
+            "declared_keys": sorted(self.declared_keys),
+            "observed": dict(sorted(self.observed.items())),
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EngineConfigInfo:
+        data = _require_object(data, context="engine")
+        return cls(
+            probe=_optional_string(data, "probe", context="engine"),
+            settings=_engine_settings(data, "settings", context="engine"),
+            declared_keys=_coerce_str_tuple(data, "declared_keys", context="engine"),
+            observed=_engine_settings(data, "observed", context="engine"),
+            error=_optional_string(data, "error", context="engine"),
+        )
+
+
 @dataclass(frozen=True)
 class OutcomeInfo:
     """Task outcome/quality fields."""
@@ -975,6 +1095,9 @@ class ExperimentRecord:
     Additive and optional: records written before this field existed
     parse unchanged and leave it ``None``. ``None`` means "no trace was
     taken", not "the trace measured zero"."""
+    engine: EngineConfigInfo | None = None
+    """Server-side engine settings, when the run captured them. ``None``
+    means nothing was captured; it says nothing about the server."""
     outcome: OutcomeInfo = field(default_factory=OutcomeInfo)
     error: ErrorInfo | None = None
 
@@ -1065,6 +1188,8 @@ class ExperimentRecord:
             )
 
         self._validate_instruments()
+        if self.engine is not None:
+            self.engine.validate()
 
     def _validate_instruments(self) -> None:
         """Enforce that Instruments metrics cannot overclaim.
@@ -1177,7 +1302,7 @@ class ExperimentRecord:
                 )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "schema_version": self.schema_version,
             "run_id": self.run_id,
             "started_at": self.started_at,
@@ -1198,6 +1323,11 @@ class ExperimentRecord:
             "outcome": self.outcome.to_dict(),
             "error": None if self.error is None else self.error.to_dict(),
         }
+        if self.engine is not None:
+            # Written only when captured, so records without it keep the
+            # exact bytes (and hashes) they had before the field existed.
+            payload["engine"] = self.engine.to_dict()
+        return payload
 
     def to_json(self, *, indent: int | None = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent, sort_keys=False)
@@ -1236,6 +1366,11 @@ class ExperimentRecord:
                     None
                     if data.get("instruments") is None
                     else InstrumentsEvidence.from_dict(data["instruments"])
+                ),
+                engine=(
+                    None
+                    if data.get("engine") is None
+                    else EngineConfigInfo.from_dict(data["engine"])
                 ),
                 outcome=OutcomeInfo.from_dict(data.get("outcome", {})),
                 error=(

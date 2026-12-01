@@ -4,9 +4,11 @@
 narrower question about two sets of runs, A and B, that were meant to differ
 only in the settings the caller names with ``--vary``.
 
-1. Did they? The pre-check reads every recorded identity field and every
-   leaf of the hashed collector settings (``command.config``), and reports
-   any difference the caller did not declare. An undeclared difference makes
+1. Did they? The pre-check reads every recorded identity field, every
+   leaf of the hashed collector settings (``command.config``) and every
+   server-side engine setting ``workloads run-api`` recorded with
+   ``--engine-probe`` or ``--engine-config``, and reports any difference the
+   caller did not declare. An undeclared difference makes
    the result ``confounded``: whatever moved, it cannot be attributed to the
    declared variable.
 2. If they did, did B change the pass rate, the total latency or the time to
@@ -55,6 +57,12 @@ VOLATILE_CONFIG_PATHS = frozenset({"provider_extensions.request_id"})
 """Config leaves that change on every run by design and identify nothing."""
 
 EXECUTION_CONFIG_HASH = "execution_config_hash"
+ENGINE_CAPTURE = "engine_capture"
+"""Accepts runs whose engine settings were not captured beside ones that were."""
+ENGINE = "engine"
+_ENGINE_PREFIX = ENGINE + "."
+_ACCEPT_ONLY = (EXECUTION_CONFIG_HASH, ENGINE_CAPTURE)
+_MAX_NAMED = 5
 
 
 class AbInputError(ValueError):
@@ -286,15 +294,31 @@ class _RunView:
     run: SystemRun
     config_leaves: dict[str, str] | None
     config_mismatch: bool
+    engine_settings: dict[str, str] | None
+    """Canonical engine settings; None when none were captured or the
+    capture failed."""
+
+    @property
+    def engine_status(self) -> str:
+        engine = self.run.record.engine
+        if engine is None:
+            return "not_captured"
+        return "failed" if engine.error is not None else "captured"
 
 
 def _view(run: SystemRun) -> _RunView:
+    engine = run.record.engine
+    engine_settings = (
+        None
+        if engine is None or engine.error is not None
+        else {key: _canonical(value) for key, value in engine.settings.items()}
+    )
     command = run.record.command
     if command.config is None:
-        return _RunView(run, None, False)
+        return _RunView(run, None, False, engine_settings)
     if command.config_hash != config_hash(command.config):
-        return _RunView(run, None, True)
-    return _RunView(run, _flatten(command.config), False)
+        return _RunView(run, None, True, engine_settings)
+    return _RunView(run, _flatten(command.config), False, engine_settings)
 
 
 # --- Variables ---------------------------------------------------------------
@@ -302,11 +326,13 @@ def _view(run: SystemRun) -> _RunView:
 
 @dataclass(frozen=True)
 class _Member:
-    """One place a setting is recorded: a named field or a config leaf."""
+    """One place a setting is recorded: a named field, a config leaf or an
+    engine setting."""
 
     name: str
     named: str | None = None
     config_path: str | None = None
+    engine_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -323,13 +349,20 @@ def _group_of(path: str) -> str | None:
     return None
 
 
-def _variables(config_paths: Iterable[str]) -> dict[str, _Variable]:
+def _variables(
+    config_paths: Iterable[str], engine_keys: Iterable[str] = ()
+) -> dict[str, _Variable]:
     members: dict[str, list[_Member]] = defaultdict(list)
     for name in _NAMED_FIELDS:
         members[name].append(_Member(name=name, named=name))
     for path in sorted(set(config_paths)):
         member = _Member(name=f"config.{path}", config_path=path)
         members[_group_of(path) or member.name].append(member)
+    # Each its own variable: an engine setting never stands in for a named
+    # field, because the two can disagree and that disagreement is news.
+    for key in sorted(set(engine_keys)):
+        name = _ENGINE_PREFIX + key
+        members[name].append(_Member(name=name, engine_key=key))
     return {
         name: _Variable(name=name, members=tuple(found))
         for name, found in members.items()
@@ -342,6 +375,26 @@ def known_names() -> tuple[str, ...]:
 
 
 def _resolve(name: str, variables: Mapping[str, _Variable]) -> set[str]:
+    if name == ENGINE or name.startswith(_ENGINE_PREFIX):
+        key = name[len(_ENGINE_PREFIX) :]
+        matched = {
+            variable.name
+            for variable in variables.values()
+            for member in variable.members
+            if member.engine_key is not None
+            and (
+                not key
+                or member.engine_key == key
+                or member.engine_key.startswith(key + ".")
+            )
+        }
+        if not matched:
+            raise AbInputError(
+                f"{name} matches no engine setting recorded on either side; "
+                "workloads run-api records them with --engine-probe or "
+                "--engine-config"
+            )
+        return matched
     if name in variables and not name.startswith("config."):
         return {name}
     if name.startswith("config."):
@@ -363,8 +416,9 @@ def _resolve(name: str, variables: Mapping[str, _Variable]) -> set[str]:
         return matched
     raise AbInputError(
         f"unknown field {name!r}; use one of {', '.join(known_names())}, "
-        "config.<path> into the recorded command.config, or "
-        f"{EXECUTION_CONFIG_HASH} with --accept-difference"
+        "config.<path> into the recorded command.config, engine.<setting> "
+        f"for a recorded engine setting, or {EXECUTION_CONFIG_HASH} or "
+        f"{ENGINE_CAPTURE} with --accept-difference"
     )
 
 
@@ -394,6 +448,20 @@ def _observe(
             observed.values.add(_canonical(value))
             observed.recorded += 1
             continue
+        if member.engine_key is not None:
+            if view.engine_settings is None:
+                if missing_payload_counts:
+                    observed.unrecorded += 1
+                continue
+            # No "(absent)" stand-in: a captured run without the setting
+            # says nothing about its value, so it is unrecorded.
+            engine_value = view.engine_settings.get(member.engine_key)
+            if engine_value is None:
+                observed.unrecorded += 1
+            else:
+                observed.values.add(engine_value)
+                observed.recorded += 1
+            continue
         if view.config_leaves is None:
             if missing_payload_counts:
                 observed.unrecorded += 1
@@ -418,16 +486,23 @@ def _state(a: _Observed, b: _Observed, *, one_sided_is_unrecorded: bool) -> Fiel
     return FieldState.UNRECORDED
 
 
-def _one_sided_is_unrecorded(member: _Member, *, declared: bool) -> bool:
+def _one_sided_is_unrecorded(
+    member: _Member, *, declared: bool, both_captured: bool
+) -> bool:
     """Whether a value seen on one side only says nothing about a difference.
 
     True for a field that does not apply to some runs, such as the evaluator
     of a run that failed before grading. True as well for an undeclared
     config leaf, because a run without a verified payload is skipped there
-    and the configuration hash check answers for it instead.
+    and the configuration hash check answers for it instead. An undeclared
+    engine setting is the same unless both sides captured settings, since
+    the capture coverage check answers for an uncaptured run; when both did
+    and only one has the setting, a difference cannot be ruled out.
     """
     if member.named is not None:
         return _NAMED_FIELDS[member.named].none_means is _NoneMeans.NOT_APPLICABLE
+    if member.engine_key is not None:
+        return not declared and not both_captured
     return not declared
 
 
@@ -872,6 +947,34 @@ class SideSummary:
 
 
 @dataclass(frozen=True)
+class EngineSide:
+    """How many of one side's paired runs carry engine settings."""
+
+    captured: int
+    failed: int
+    not_captured: int
+    probes: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "captured": self.captured,
+            "failed": self.failed,
+            "not_captured": self.not_captured,
+            "probes": list(self.probes),
+        }
+
+
+@dataclass(frozen=True)
+class EngineCoverage:
+    a: EngineSide
+    b: EngineSide
+    note: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"a": self.a.to_dict(), "b": self.b.to_dict(), "note": self.note}
+
+
+@dataclass(frozen=True)
 class AbReport:
     alpha: float
     alpha_per_metric: float
@@ -887,6 +990,7 @@ class AbReport:
     reasons: tuple[str, ...]
     fields: tuple[FieldReport, ...]
     metrics: tuple[MetricResult, ...]
+    engine: EngineCoverage
 
     @property
     def clean(self) -> bool:
@@ -914,6 +1018,7 @@ class AbReport:
                 "status": self.status.value,
                 "reasons": list(self.reasons),
                 "fields": [item.to_dict() for item in self.fields],
+                "engine": self.engine.to_dict(),
             },
             "metrics": [metric.to_dict() for metric in self.metrics],
         }
@@ -984,6 +1089,12 @@ def compare_ab(
             f"{EXECUTION_CONFIG_HASH} can only be accepted, not varied: it is a "
             "hash of every collector setting, so name the setting that varies"
         )
+    if ENGINE_CAPTURE in vary:
+        raise AbInputError(
+            f"{ENGINE_CAPTURE} can only be accepted, not varied: it covers runs "
+            "whose engine settings were not captured, so name the engine "
+            "setting that varies as engine.<setting>"
+        )
     _check_disjoint(a_dirs, b_dirs)
 
     a_runs, a_summary = _load_side(a_dirs, "A")
@@ -1012,13 +1123,21 @@ def compare_ab(
         if view.config_leaves is not None
         for path in view.config_leaves
     }
-    variables = _variables(config_paths)
+    engine_keys = {
+        key
+        for a_views, b_views in shared.values()
+        for view in (*a_views, *b_views)
+        if view.engine_settings is not None
+        for key in view.engine_settings
+    }
+    variables = _variables(config_paths, engine_keys)
 
     varied: dict[str, set[str]] = {name: _resolve(name, variables) for name in vary}
     accept_hash = EXECUTION_CONFIG_HASH in accept_difference
+    accept_engine_capture = ENGINE_CAPTURE in accept_difference
     accepted: set[str] = set()
     for name in accept_difference:
-        if name != EXECUTION_CONFIG_HASH:
+        if name not in _ACCEPT_ONLY:
             accepted |= _resolve(name, variables)
     varied_variables: set[str] = set().union(*varied.values())
     clash = varied_variables & accepted
@@ -1050,6 +1169,11 @@ def compare_ab(
     hash_unexplained = 0
     payload_missing_runs = 0
     payload_mismatch_runs = 0
+    engine_counts: dict[str, dict[str, int]] = {
+        side: {"captured": 0, "failed": 0, "not_captured": 0} for side in "ab"
+    }
+    engine_probes: dict[str, set[str]] = {"a": set(), "b": set()}
+    engine_gap_pairs = 0
 
     for a_views, b_views in shared.values():
         for view in (*a_views, *b_views):
@@ -1057,6 +1181,17 @@ def compare_ab(
                 payload_missing_runs += 1
             if view.config_mismatch:
                 payload_mismatch_runs += 1
+        for side, side_views in (("a", a_views), ("b", b_views)):
+            for view in side_views:
+                engine_counts[side][view.engine_status] += 1
+                engine = view.run.record.engine
+                if engine is not None:
+                    engine_probes[side].add(engine.probe or "declared")
+        if any(view.engine_status != "captured" for view in (*a_views, *b_views)):
+            engine_gap_pairs += 1
+        both_captured = any(
+            view.engine_settings is not None for view in a_views
+        ) and any(view.engine_settings is not None for view in b_views)
         variable_states: dict[str, FieldState] = {}
         for variable in variables.values():
             tally = tallies[variable.name]
@@ -1069,7 +1204,7 @@ def compare_ab(
                     a_obs,
                     b_obs,
                     one_sided_is_unrecorded=_one_sided_is_unrecorded(
-                        member, declared=counts_missing
+                        member, declared=counts_missing, both_captured=both_captured
                     ),
                 )
                 member_states.append(state)
@@ -1098,6 +1233,7 @@ def compare_ab(
     confounded = False
     unverifiable = False
     unvaried = False
+    engine_partly: list[str] = []
 
     for tally in tallies.values():
         if tally.role is not FieldRole.UNDECLARED:
@@ -1119,11 +1255,41 @@ def compare_ab(
             )
         elif partly:
             unverifiable = True
+            if tally.name.startswith(_ENGINE_PREFIX):
+                # One reason for all of them: two sides that probed
+                # different engines would otherwise get one line per key.
+                engine_partly.append(tally.name)
+                continue
             reasons.append(
                 f"{tally.name} is recorded for only some runs in {partly} of "
                 f"{total} pairs, so a difference cannot be ruled out; accept it "
                 "with --accept-difference if it does not matter"
             )
+
+    if engine_partly:
+        reasons.append(
+            f"engine setting(s) {_named_list(sorted(engine_partly))} are recorded "
+            "for some runs and missing from others whose settings were "
+            "captured, so a difference cannot be ruled out (the sides probed "
+            "different engines, or declared different settings); accept each "
+            "with --accept-difference engine.<setting> if it does not matter"
+        )
+
+    any_engine = any(
+        counts["captured"] or counts["failed"] for counts in engine_counts.values()
+    )
+    engine_failed = sum(counts["failed"] for counts in engine_counts.values())
+    engine_missing = sum(counts["not_captured"] for counts in engine_counts.values())
+    if any_engine and engine_gap_pairs and not accept_engine_capture:
+        unverifiable = True
+        reasons.append(
+            f"engine settings were captured for some runs but not for "
+            f"{engine_failed} whose capture failed and {engine_missing} that "
+            f"were not probed, in {engine_gap_pairs} of {total} pairs, so a "
+            "server-side difference cannot be ruled out; accept it with "
+            f"--accept-difference {ENGINE_CAPTURE} to rely on the runs that "
+            "were captured"
+        )
 
     if hash_unexplained and not accept_hash:
         unverifiable = True
@@ -1215,6 +1381,18 @@ def compare_ab(
         )
     )
 
+    engine_summary = EngineCoverage(
+        a=EngineSide(probes=tuple(sorted(engine_probes["a"])), **engine_counts["a"]),
+        b=EngineSide(probes=tuple(sorted(engine_probes["b"])), **engine_counts["b"]),
+        note=(
+            None
+            if any_engine
+            else "server-side engine settings were not checked: no run recorded "
+            "any (workloads run-api records them with --engine-probe or "
+            "--engine-config)"
+        ),
+    )
+
     return AbReport(
         alpha=alpha,
         alpha_per_metric=alpha_per_metric,
@@ -1230,7 +1408,15 @@ def compare_ab(
         reasons=tuple(reasons),
         fields=fields,
         metrics=metrics,
+        engine=engine_summary,
     )
+
+
+def _named_list(names: Sequence[str]) -> str:
+    shown = ", ".join(names[:_MAX_NAMED])
+    if len(names) > _MAX_NAMED:
+        shown += f" and {len(names) - _MAX_NAMED} more"
+    return shown
 
 
 def _member_summary(tally: _VariableTally) -> str:
@@ -1298,6 +1484,17 @@ def format_ab_text(report: AbReport, *, explain: bool = False) -> str:
     ]
     for reason in report.reasons:
         lines.append(f"  - {reason}")
+    if report.engine.note is not None:
+        lines.append(f"  note: {report.engine.note}")
+    else:
+        sides = []
+        for label, engine_side in (("A", report.engine.a), ("B", report.engine.b)):
+            probes = f" ({', '.join(engine_side.probes)})" if engine_side.probes else ""
+            sides.append(
+                f"{label} {engine_side.captured} captured, {engine_side.failed} "
+                f"failed, {engine_side.not_captured} not captured{probes}"
+            )
+        lines.append(f"  engine settings: {'; '.join(sides)}")
     for item in report.fields:
         if item.role is FieldRole.UNDECLARED and not explain:
             continue

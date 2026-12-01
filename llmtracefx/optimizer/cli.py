@@ -186,6 +186,7 @@ from .replay.cli import add_replay_parser
 from .runner import ExperimentRunner, RunnerConfig, RunnerConfigError
 from .schema import (
     CommandInfo,
+    EngineConfigInfo,
     ExperimentRecord,
     ModelInfo,
     PlatformInfo,
@@ -233,6 +234,13 @@ from .workloads.api_verify import (
     run_selected_api_rows,
 )
 from .workloads.catalog import WORKLOADS
+from .workloads.engine_probe import (
+    ENGINE_PROBES,
+    EngineConfigError,
+    capture_engine_config,
+    describe_engine_capture,
+    load_engine_config,
+)
 from .workloads.evaluators import evaluate_workload
 from .workloads.matrix import (
     DECODE_MODE_AUTOREGRESSIVE,
@@ -1933,6 +1941,10 @@ def _effective_api_key_env(args: argparse.Namespace) -> str | None:
     return profile.credential_env_var if profile is not None else None
 
 
+class _EngineProbeUnusable(Exception):
+    """The run's first engine capture failed, so no row should send."""
+
+
 def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
     # Resolved once, up front, so that every failure path below scrubs
     # against the same name the request would have used.
@@ -1955,6 +1967,7 @@ def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
         for label, value in (
             ("--budget-plan", args.budget_plan),
             ("--budget-ledger", args.budget_ledger),
+            ("--engine-config", args.engine_config),
         ):
             if value is not None:
                 path_values.append((label, value))
@@ -2004,6 +2017,29 @@ def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
         )
         return 1
 
+    # Checked before the dry run and before any row, so a bad declaration
+    # or an endpoint the probe cannot place fails the same way either way.
+    probe_credential = os.environ.get(binding.credential_env_var, "").strip() or None
+    declared: dict[str, Any] = {}
+    try:
+        if args.engine_config is not None:
+            declared = load_engine_config(
+                Path(args.engine_config), credential=probe_credential
+            )
+        engine_plan = (
+            None
+            if args.engine_probe is None and args.engine_config is None
+            else describe_engine_capture(
+                probe=args.engine_probe, endpoint=binding.endpoint, declared=declared
+            )
+        )
+    except EngineConfigError as exc:
+        print(
+            f"llmtracefx-optimizer: error: {_scrubbed_detail(key_env, exc)}",
+            file=sys.stderr,
+        )
+        return 1
+
     selection = _row_selection_from_args(args)
     output_dir = Path(args.output_dir)
     manifest_dir = matrix_path.parent
@@ -2022,7 +2058,9 @@ def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
             print("No matrix rows matched the selection filters", file=sys.stderr)
             return 1
 
-        document = render_plan_document(plans, binding=binding, environ=os.environ)
+        document = render_plan_document(
+            plans, binding=binding, environ=os.environ, engine=engine_plan
+        )
         print(document)
         try:
             atomic_write_text(output_dir / "api_request_plan.json", document + "\n")
@@ -2079,19 +2117,52 @@ def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
             )
             return 1
 
-    results = run_selected_api_rows(
-        manifest,
-        manifest_dir=manifest_dir,
-        matrix_path=matrix_path,
-        output_dir=output_dir,
-        selection=selection,
-        binding=binding,
-        resume=not args.no_resume,
-        transport_factory=UrllibStreamingTransport,
-        environ=os.environ,
-        budget_gate=budget_gate,
-        budget_request_id=args.budget_request_id,
-    )
+    engine_capture = None
+    if engine_plan is not None:
+        # A probe that cannot work at all should stop the run before any
+        # row spends a request, not leave every record unverifiable. Only
+        # the first capture can stop it, and it happens only once a row is
+        # about to send, so resumed or unsupported rows never probe.
+        probe_proven = args.engine_probe is None
+
+        def engine_capture() -> EngineConfigInfo:
+            nonlocal probe_proven
+            info = capture_engine_config(
+                probe=args.engine_probe,
+                endpoint=binding.endpoint,
+                declared=declared,
+                credential=probe_credential,
+                timeout_seconds=binding.request_timeout_seconds,
+                transport_factory=UrllibStreamingTransport,
+            )
+            if not probe_proven:
+                if info.error is not None:
+                    raise _EngineProbeUnusable(info.error)
+                probe_proven = True
+            return info
+
+    try:
+        results = run_selected_api_rows(
+            manifest,
+            manifest_dir=manifest_dir,
+            matrix_path=matrix_path,
+            output_dir=output_dir,
+            selection=selection,
+            binding=binding,
+            resume=not args.no_resume,
+            transport_factory=UrllibStreamingTransport,
+            environ=os.environ,
+            budget_gate=budget_gate,
+            budget_request_id=args.budget_request_id,
+            engine_capture=engine_capture,
+        )
+    except _EngineProbeUnusable as exc:
+        print(
+            f"llmtracefx-optimizer: error: --engine-probe {args.engine_probe} "
+            f"failed before any request was sent: {_scrub_argv_values(str(exc))}",
+            file=sys.stderr,
+        )
+        return 1
     if not results:
         print("No matrix rows matched the selection filters", file=sys.stderr)
         return 1
@@ -4573,6 +4644,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Per-request timeout in seconds; no retries are performed",
     )
     run_api_parser.add_argument(
+        "--engine-probe",
+        choices=ENGINE_PROBES,
+        default=None,
+        help=(
+            "Record the serving engine's settings in each row's record by "
+            "reading the engine's own endpoints beside --endpoint: vLLM's "
+            "vllm:cache_config_info metric and /version, or SGLang's "
+            "/server_info. Read just before each request; if the first read "
+            "fails, the run stops before sending anything. compare-ab then "
+            "treats a difference there as a confound."
+        ),
+    )
+    run_api_parser.add_argument(
+        "--engine-config",
+        default=None,
+        metavar="FILE",
+        help=(
+            "JSON object of engine settings to record in each row's record, "
+            "for an engine without a probe or a setting the probe does not "
+            "read. Nested objects become dotted keys. With --engine-probe, a "
+            "declared value that disagrees with the probed one makes that "
+            "row's capture fail."
+        ),
+    )
+    run_api_parser.add_argument(
         "--max-stream-events",
         type=int,
         default=DEFAULT_MAX_STREAM_EVENTS,
@@ -4923,8 +5019,10 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help=(
             "Settings the experiment changes on purpose, as a named field "
-            "(model_id, temperature, quantization, ...) or config.<path> into "
-            "the recorded command.config. Each must differ in every pair. "
+            "(model_id, temperature, quantization, ...), config.<path> into "
+            "the recorded command.config, or engine.<setting> for a server "
+            "setting run-api recorded with --engine-probe or --engine-config "
+            "(engine alone names them all). Each must differ in every pair. "
             "Omit to check that nothing differs (an A/A drift check)."
         ),
     )
@@ -4937,7 +5035,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Settings allowed to differ without being part of the "
             "experiment, such as runtime_version. Accept "
             "execution_config_hash to rely on the named fields when older "
-            "runs carry no command.config."
+            "runs carry no command.config, and engine_capture to compare "
+            "runs whose engine settings were captured beside ones that were "
+            "not."
         ),
     )
     compare_ab_parser.add_argument(

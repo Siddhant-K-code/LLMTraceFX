@@ -28,6 +28,7 @@ from llmtracefx.optimizer.collectors.openai_api import (
     TransportConnectionError,
     artifact_set_is_complete,
 )
+from llmtracefx.optimizer.schema import EngineConfigInfo, ExperimentRecord
 from llmtracefx.optimizer.workloads import api_verify, evaluators
 from llmtracefx.optimizer.workloads.api_profiles import (
     API_PROFILES,
@@ -233,6 +234,7 @@ def run_one(
     entry: Any = None,
     environ: Mapping[str, str] = ENVIRON,
     manifest_bundle: tuple[MatrixManifest, Path, Path] | None = None,
+    engine_capture: Any = None,
 ) -> Any:
     manifest, manifest_dir, matrix_path = manifest_bundle or build_manifest(tmp_path)
     return execute_api_row(
@@ -244,6 +246,7 @@ def run_one(
         resume=resume,
         transport_factory=lambda: transport,
         environ=environ,
+        engine_capture=engine_capture,
     )
 
 
@@ -2189,3 +2192,120 @@ def test_a_wrong_or_missing_tool_call_is_a_completed_quality_failure(
     assert result.verification.status == RowStatus.COMPLETED
     assert result.verification.outcome_success is False
     assert note in (result.final_record.outcome.notes or "")
+
+
+# --- Engine settings capture -------------------------------------------------
+
+
+class CountingCapture:
+    def __init__(self, info: EngineConfigInfo) -> None:
+        self.info = info
+        self.calls = 0
+
+    def __call__(self) -> EngineConfigInfo:
+        self.calls += 1
+        return self.info
+
+
+ENGINE_INFO = EngineConfigInfo(probe="vllm", settings={"block_size": 16})
+
+
+def _written_engine(result: Any) -> EngineConfigInfo | None:
+    record = ExperimentRecord.read_json(Path(result.verification.final_record_path))
+    return record.engine
+
+
+def test_engine_capture_is_written_into_the_final_record(tmp_path):
+    capture = CountingCapture(ENGINE_INFO)
+    result = run_one(
+        tmp_path,
+        transport=FakeTransport(FakeResponse(answer_stream(GOOD_JSON_ANSWER))),
+        engine_capture=capture,
+    )
+    assert result.verification.status is RowStatus.COMPLETED
+    assert capture.calls == 1
+    assert result.final_record.engine == ENGINE_INFO
+    assert _written_engine(result) == ENGINE_INFO
+
+
+def test_engine_capture_is_kept_on_a_provider_failure(tmp_path):
+    result = run_one(
+        tmp_path,
+        transport=FakeTransport(FakeResponse([b"{}"], status_code=503)),
+        engine_capture=CountingCapture(ENGINE_INFO),
+    )
+    assert result.verification.status is RowStatus.FAILED
+    assert _written_engine(result) == ENGINE_INFO
+
+
+def test_a_failed_capture_is_recorded_and_the_row_still_runs(tmp_path):
+    failed = EngineConfigInfo(probe="vllm", error="GET /metrics answered HTTP 503")
+    transport = FakeTransport(FakeResponse(answer_stream(GOOD_JSON_ANSWER)))
+    result = run_one(
+        tmp_path, transport=transport, engine_capture=CountingCapture(failed)
+    )
+    assert len(transport.requests) == 1
+    assert result.verification.status is RowStatus.COMPLETED
+    assert _written_engine(result) == failed
+
+
+def test_a_resumed_row_keeps_its_capture_and_probes_nothing(tmp_path):
+    bundle = build_manifest(tmp_path)
+    run_one(
+        tmp_path,
+        transport=FakeTransport(FakeResponse(answer_stream(GOOD_JSON_ANSWER))),
+        manifest_bundle=bundle,
+        engine_capture=CountingCapture(ENGINE_INFO),
+    )
+    later = CountingCapture(EngineConfigInfo(probe="vllm", settings={"block_size": 32}))
+    second = run_one(
+        tmp_path,
+        transport=ExplodingTransport(),
+        manifest_bundle=bundle,
+        engine_capture=later,
+    )
+    assert second.verification.status is RowStatus.SKIPPED
+    assert later.calls == 0
+    assert second.final_record.engine == ENGINE_INFO
+
+
+def test_rows_that_send_nothing_never_capture(tmp_path):
+    manifest, manifest_dir, matrix_path = build_manifest(tmp_path)
+    capture = CountingCapture(ENGINE_INFO)
+    result = execute_api_row(
+        native_mtp_entry(manifest),
+        manifest_dir=manifest_dir,
+        matrix_path=matrix_path,
+        output_dir=tmp_path / "results",
+        binding=make_binding(),
+        resume=True,
+        transport_factory=ExplodingTransport,
+        environ=ENVIRON,
+        engine_capture=capture,
+    )
+    assert result.verification.status is RowStatus.UNSUPPORTED
+    assert capture.calls == 0
+
+
+def test_a_capture_that_raises_leaves_the_prior_artifacts_untouched(tmp_path):
+    bundle = build_manifest(tmp_path)
+    first = run_one(
+        tmp_path,
+        transport=FakeTransport(FakeResponse(answer_stream(GOOD_JSON_ANSWER))),
+        manifest_bundle=bundle,
+    )
+    run_dir = Path(first.verification.final_record_path).parent
+    marker = (run_dir / RUN_MANIFEST_NAME).read_bytes()
+
+    def stop() -> EngineConfigInfo:
+        raise RuntimeError("stop the batch")
+
+    with pytest.raises(RuntimeError, match="stop the batch"):
+        run_one(
+            tmp_path,
+            transport=ExplodingTransport(),
+            manifest_bundle=bundle,
+            resume=False,
+            engine_capture=stop,
+        )
+    assert (run_dir / RUN_MANIFEST_NAME).read_bytes() == marker

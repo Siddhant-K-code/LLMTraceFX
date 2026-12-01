@@ -123,7 +123,13 @@ from ..collectors.openai_api import (
     redact_text_for_dry_run,
 )
 from ..collectors.sse import SSEDecodeError, SSEDecoder
-from ..schema import ExperimentRecord, OutcomeInfo, SchemaValidationError, utc_now_iso
+from ..schema import (
+    EngineConfigInfo,
+    ExperimentRecord,
+    OutcomeInfo,
+    SchemaValidationError,
+    utc_now_iso,
+)
 from .api_budget import (
     BudgetError,
     BudgetGate,
@@ -1010,7 +1016,11 @@ def plan_selected_api_rows(
 
 
 def render_plan_document(
-    plans: tuple[APIRowPlan, ...], *, binding: APIBinding, environ: Mapping[str, str]
+    plans: tuple[APIRowPlan, ...],
+    *,
+    binding: APIBinding,
+    environ: Mapping[str, str],
+    engine: Mapping[str, Any] | None = None,
 ) -> str:
     """Render the dry-run plan as secret-safe JSON.
 
@@ -1028,6 +1038,8 @@ def render_plan_document(
         "credential_env_var_present": credential is not None,
         "rows": [plan.to_dict() for plan in plans],
     }
+    if engine is not None:
+        payload["engine_capture"] = dict(engine)
     return redact_text_for_dry_run(
         json.dumps(payload, indent=2, allow_nan=False), credential
     )
@@ -1122,12 +1134,19 @@ def execute_api_row(
     budget_gate: BudgetGate | None = None,
     budget_request_id: str | None = None,
     workload_pack: WorkloadPack | None = None,
+    engine_capture: Callable[[], EngineConfigInfo] | None = None,
 ) -> APIRowResult:
     """Verify, (maybe) execute, and evaluate one matrix row over the API.
 
     ``transport_factory`` is invoked only immediately before a request is
     actually made, so a batch of unsupported, blocked or resumed rows
     never constructs a transport and therefore never opens a socket.
+    ``engine_capture``, when given, is called the same way: once per row
+    that will send a request, just before it, and its result is written
+    into the row's final record. A failed capture is reported in its result
+    and the row still runs. Anything it raises propagates before this row's
+    existing artifacts are touched, so a caller can use that to stop a
+    batch.
     """
     resolved_environ = os.environ if environ is None else environ
     credential = resolved_environ.get(binding.credential_env_var, "").strip() or None
@@ -1388,6 +1407,12 @@ def execute_api_row(
                 artifacts_verified=True,
             )
 
+    # Read before the request so the settings are the ones it was served
+    # under, before the budget claim so nothing is left claimed, and before
+    # the marker is dropped so a capture that stops the batch leaves this
+    # row's prior artifacts as they were.
+    engine = None if engine_capture is None else engine_capture()
+
     # 6. Execute through the unmodified collector. Resume has declined to
     #    trust whatever was here, so the marker vouching for it is dropped
     #    before the first byte is overwritten and rewritten only once the
@@ -1488,6 +1513,8 @@ def execute_api_row(
 
     artifacts_verified = artifact_set_is_complete(collection_dir)
     collected_record = collection_result.record
+    if engine is not None:
+        collected_record = dataclasses.replace(collected_record, engine=engine)
     if budget_gate is not None and budget_request_id is not None:
         failure = collection_result.evidence.failure
         try:
@@ -1623,6 +1650,7 @@ def run_selected_api_rows(
     environ: Mapping[str, str] | None = None,
     budget_gate: BudgetGate | None = None,
     budget_request_id: str | None = None,
+    engine_capture: Callable[[], EngineConfigInfo] | None = None,
 ) -> tuple[APIRowResult, ...]:
     """Execute and evaluate every selected matrix row in manifest order."""
     return tuple(
@@ -1638,6 +1666,7 @@ def run_selected_api_rows(
             budget_gate=budget_gate,
             budget_request_id=budget_request_id,
             workload_pack=manifest.workload_pack,
+            engine_capture=engine_capture,
         )
         for entry in select_entries(manifest, selection)
     )

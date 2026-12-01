@@ -1177,14 +1177,14 @@ uv run llmtracefx-optimizer compare-ab \
 
 Runs pair on the task alone: workload id, version, prompt hash and context
 tier. Everything else is checked, not keyed on. The pre-check compares every
-recorded identity field and every leaf of `command.config` across the sides
-and gives one of four results:
+recorded identity field, every leaf of `command.config` and every recorded
+server-side engine setting across the sides and gives one of four results:
 
 | Pre-check | Meaning | Exit |
 |---|---|---|
 | `clean` | Only `--vary` and `--accept-difference` settings differ, and each `--vary` setting differs in every pair | 0 |
 | `unvaried` | A `--vary` setting is the same on both sides in some pair | 2 |
-| `unverifiable` | A difference cannot be ruled out: a field is recorded on only some runs, or the configuration hashes differ and some run has no `command.config` to show why | 2 |
+| `unverifiable` | A difference cannot be ruled out: a field is recorded on only some runs, the configuration hashes differ and some run has no `command.config` to show why, or engine settings were captured for some runs and not others | 2 |
 | `confounded` | An undeclared setting differs between or within the sides | 2 |
 
 Invalid input exits 1. Metric verdicts are `inconclusive` unless the
@@ -1200,9 +1200,10 @@ A name is either a recorded field (`model_id`, `model_revision`,
 `speculative_method`, `speculative_depth`, `seed`, `max_output_tokens`,
 `temperature`, `top_p`, `request_shape`, `quality_metric`) or
 `config.<path>` into `command.config`, such as
-`config.request_parameters.temperature` or `config.prefill_step_size`. A
-config path that records a named setting belongs to it, so declaring either
-declares both. A key one side's payload lacks shows as `(absent)` and counts
+`config.request_parameters.temperature` or `config.prefill_step_size`, or
+`engine.<setting>` for a server-side engine setting (below). A config path
+that records a named setting belongs to it, so declaring either declares
+both. A key one side's payload lacks shows as `(absent)` and counts
 as a difference. The per-request `provider_extensions.request_id` is ignored.
 Runs collected before `command.config` was recorded can only be checked by
 their named fields; accept `execution_config_hash` to rely on those alone.
@@ -1225,8 +1226,82 @@ Limits:
   with pass rate.
 - Local prefill and hosted time to first content are different quantities.
   When the sides mix them, time to first token is not measured.
-- Only settings the collector sees are checked. Server-side engine settings
-  behind an API endpoint are not part of `command.config`.
+- Only recorded settings are checked. A server-side setting that neither
+  the engine probe nor `--engine-config` records is invisible here.
+
+##### Server-side engine settings
+
+`command.config` holds what the client sent. How the server was launched
+(KV block size, prefix caching, chunked prefill, KV cache dtype, memory
+fraction, parallelism) never appears in a request, yet it moves latency as
+much as any request setting. `workloads run-api` can record it in each row's
+`final_record.json`, under `engine`:
+
+```bash
+uv run llmtracefx-optimizer workloads run-api \
+  --matrix output/matrix/manifest.json \
+  --output-dir output/a \
+  --provider local-vllm \
+  --endpoint http://127.0.0.1:8000/v1/chat/completions \
+  --model-id my-model \
+  --api-key-env VLLM_API_KEY \
+  --engine-probe vllm \
+  --engine-config engine.json
+```
+
+- `--engine-probe vllm` reads the `vllm:cache_config_info` metric from
+  `/metrics` beside the endpoint (block size, cache dtype, prefix caching,
+  GPU memory utilization, CPU offload, swap space, sliding window and the
+  other `CacheConfig` choices) and the version from `/version`. vLLM drops
+  the metric when launched with `--disable-log-stats`. It does not publish
+  tensor parallelism or chunked prefill there; declare those.
+- `--engine-probe sglang` reads `/server_info`, or `/get_server_info` on
+  older releases, and keeps an allowlist of its server arguments:
+  scheduling and memory, parallelism, dtype and quantization, attention and
+  sampling backends, CUDA graphs, speculative decoding, LoRA and version.
+  Model and draft paths keep only their last component.
+- `--engine-config FILE` declares settings yourself, for any engine or for
+  a setting the probe does not read. It is a JSON object; nested objects
+  become dotted keys, so `{"scheduler": {"policy": "fcfs"}}` records
+  `scheduler.policy`. Values are strings, numbers, booleans, null or lists
+  of them. Keys that name a credential, and values holding the API key or a
+  bearer token, are refused. With a probe, a declared value that disagrees
+  with the probed one fails that row's capture.
+
+Only an allowlist is kept, so launch commands, paths and keys an engine
+reports never reach a record. Values the engine works out at startup, such
+as how many KV blocks fit, go under `engine.observed` and are never
+compared. The probe sends GET requests with the run's credential to the
+endpoint's origin just before each row's request, so every record carries
+the settings its request was served under. If the first of those fails,
+the run exits 1 before sending any request. A later failure is written to
+that row's `engine.error` and the row still runs. Rows that resume or are
+unsupported send nothing, so they are never probed.
+
+Engine settings are not part of the configuration hash. A resumed row keeps
+the capture it was collected with, so adding `--engine-probe` to a finished
+run records nothing until you rerun it with `--no-resume`. Behind a load
+balancer the probe can reach a different replica than the request did;
+probe one replica directly, or declare the settings when replicas could
+differ.
+
+`compare-ab` reads each setting as `engine.<setting>`:
+
+- An undeclared setting that differs confounds the result. Name it with
+  `--vary engine.block_size`, or `--vary engine` for every engine setting;
+  a prefix such as `engine.scheduler` names every setting under it.
+- A setting recorded by some captured runs and missing from others makes
+  the result `unverifiable`, for example when the sides probed different
+  engines. Accept the settings that do not matter.
+- Once any run has a capture, a pair with a run that was not probed, or
+  whose capture failed, makes the result `unverifiable`: that run could
+  have been served differently. `--accept-difference engine_capture`
+  relies on the runs that were captured.
+- When no run has a capture, the result is unchanged and the report notes
+  that server settings were not checked.
+
+Engine settings stand apart from the named fields: declaring `quantization`
+does not declare `engine.quantization`, and each is checked on its own.
 
 ### Optimize an approved path
 
@@ -2073,6 +2148,10 @@ uv run llmtracefx-optimizer workloads run-api \
   --mode autoregressive \
   --dry-run
 ```
+
+`--engine-probe vllm|sglang` and `--engine-config FILE` record the serving
+engine's own settings in each row, for `compare-ab` to check; see
+"Server-side engine settings" under "Paired A/B".
 
 With `--budget-plan`, `--budget-ledger`, and `--budget-request-id`, each
 request is claimed in a sealed ledger at its full price ceiling before any
