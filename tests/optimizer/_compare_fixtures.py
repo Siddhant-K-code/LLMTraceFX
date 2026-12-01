@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from llmtracefx.optimizer.collectors._shared import config_hash as hash_config
 from llmtracefx.optimizer.collectors._shared import sha256_bytes
 from llmtracefx.optimizer.collectors.openai_api import (
     API_EVIDENCE_SCHEMA_VERSION,
@@ -24,6 +25,7 @@ from llmtracefx.optimizer.collectors.openai_api import (
 )
 from llmtracefx.optimizer.schema import (
     CommandInfo,
+    ErrorInfo,
     ExperimentRecord,
     Measurement,
     MemoryMetrics,
@@ -174,6 +176,10 @@ def write_run(
     quantization: str | None = "Q4",
     seed: int | None = 0,
     config_hash: str | None = "cfg-hash",
+    command_config: dict[str, Any] | None = None,
+    hash_command_config: bool = True,
+    repetition_index: int = 0,
+    error: ErrorInfo | None = None,
     prompt_hash: str | None = DEFAULT_PROMPT_HASH,
     total_ms: float | None = 4200.0,
     total_provenance: MetricProvenance = MetricProvenance.MEASURED_WALL_CLOCK,
@@ -196,8 +202,12 @@ def write_run(
 
     By default this is a fully passing local MLX row. Pass ``provider`` and
     ``api_evidence`` to build a hosted-API row instead. Every axis can be
-    overridden to exercise a specific edge case.
+    overridden to exercise a specific edge case. ``command_config`` is
+    recorded as ``command.config`` and, unless ``hash_command_config`` is
+    False, also replaces ``config_hash`` with its hash, as a collector does.
     """
+    if command_config is not None and hash_command_config:
+        config_hash = hash_config(command_config)
     run_dir = results_dir / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     collection_dir = run_dir / "collection"
@@ -238,11 +248,12 @@ def write_run(
                 argv=tuple(argv),
                 config_hash=config_hash,
                 workload_hash=prompt_hash,
+                config=command_config,
             ),
             repetition=RepetitionInfo(
                 warmup_repetitions=0,
                 measured_repetitions=1,
-                repetition_index=0,
+                repetition_index=repetition_index,
                 seed=seed,
             ),
             tokens=TokenCounts(input_tokens=1000, generated_tokens=400),
@@ -281,6 +292,7 @@ def write_run(
                 quality_score=quality_score,
                 quality_metric=quality_metric,
             ),
+            error=error,
         )
         if corrupt_final_record:
             final_record_path.write_text("not json", encoding="utf-8")

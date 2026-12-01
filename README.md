@@ -1160,6 +1160,74 @@ See the synthetic, non-benchmark
 `compare-policy-local-vs-api-latency.json` and
 `compare-policy-cost-per-correct-case.json`.
 
+#### Paired A/B
+
+`compare-ab` answers a narrower question than `compare`: two sets of runs, A
+and B, were meant to differ only in the settings you name. Did they, and did
+the change move pass rate, total latency or time to first token?
+
+```bash
+uv run llmtracefx-optimizer compare-ab \
+  --a artifacts/q4/rep-1 artifacts/q4/rep-2 \
+  --b artifacts/q8/rep-1 artifacts/q8/rep-2 \
+  --vary quantization \
+  --accept-difference runtime_version \
+  --output artifacts/q4-vs-q8.json
+```
+
+Runs pair on the task alone: workload id, version, prompt hash and context
+tier. Everything else is checked, not keyed on. The pre-check compares every
+recorded identity field and every leaf of `command.config` across the sides
+and gives one of four results:
+
+| Pre-check | Meaning | Exit |
+|---|---|---|
+| `clean` | Only `--vary` and `--accept-difference` settings differ, and each `--vary` setting differs in every pair | 0 |
+| `unvaried` | A `--vary` setting is the same on both sides in some pair | 2 |
+| `unverifiable` | A difference cannot be ruled out: a field is recorded on only some runs, or the configuration hashes differ and some run has no `command.config` to show why | 2 |
+| `confounded` | An undeclared setting differs between or within the sides | 2 |
+
+Invalid input exits 1. Metric verdicts are `inconclusive` unless the
+pre-check is `clean`, because a difference could come from the undeclared
+setting. With no `--vary`, a `clean` result is an A/A drift check: nothing
+recorded differs, so any verdict is run-to-run noise or unrecorded drift.
+
+A name is either a recorded field (`model_id`, `model_revision`,
+`tokenizer_revision`, `quantization`, `model_family`, `provider`, `endpoint`,
+`reasoning_effort`, `thinking_type`, `runtime_name`, `runtime_version`,
+`runtime_backend`, `runtime_git_revision`, `accelerator`, `os_name`,
+`os_version`, `architecture`, `cpu_model`, `total_memory_gb`, `decode_mode`,
+`speculative_method`, `speculative_depth`, `seed`, `max_output_tokens`,
+`temperature`, `top_p`, `request_shape`, `quality_metric`) or
+`config.<path>` into `command.config`, such as
+`config.request_parameters.temperature` or `config.prefill_step_size`. A
+config path that records a named setting belongs to it, so declaring either
+declares both. A key one side's payload lacks shows as `(absent)` and counts
+as a difference. The per-request `provider_extensions.request_id` is ignored.
+Runs collected before `command.config` was recorded can only be checked by
+their named fields; accept `execution_config_hash` to rely on those alone.
+
+Each metric gets an exact two-sided sign test over pairs, at `--alpha`
+(default 0.05) split evenly across the metrics that have data. A pair counts
+once however many runs it has, and each side contributes the same number of
+runs to it (extra runs are dropped in a fixed order and counted in the
+report). The output states the fewest pairs that can reach significance;
+with three metrics at 0.05 that is 7. Pass rate reports the mean difference
+B minus A, with a paired Newcombe interval when every pair has one run per
+side. Latency and time to first token report the median B/A ratio, below 1
+when B is faster, with a distribution-free interval.
+
+Limits:
+
+- A collector failure the record describes counts as a pass-rate fail.
+  Latency and time to first token use only runs without an error, so a side
+  that fails its slow requests looks faster than it is. Read them together
+  with pass rate.
+- Local prefill and hosted time to first content are different quantities.
+  When the sides mix them, time to first token is not measured.
+- Only settings the collector sees are checked. Server-side engine settings
+  behind an API endpoint are not part of `command.config`.
+
 ### Optimize an approved path
 
 `optimize` composes matrix execution, tuning, and optional HTML rendering. Its
