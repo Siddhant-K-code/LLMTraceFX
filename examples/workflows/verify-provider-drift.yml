@@ -1,5 +1,6 @@
 # Check on a schedule that every provider still answers the way it did when
-# the baseline was recorded. See docs/verify-provider.md#drift.
+# the baseline was recorded, and that none changed at some point since. See
+# docs/verify-provider.md#drift and docs/verify-provider.md#changepoint.
 #
 # Setup:
 # 1. Copy this file to .github/workflows/ in your repository.
@@ -9,10 +10,14 @@
 #    each to the "Run every provider" step.
 # 4. Run the workflow once by hand. It has no baseline yet, so it only records
 #    one. Set the repository variable VERIFY_PROVIDER_BASELINE_RUN_ID to that
-#    run's id; every later run is compared with it.
+#    run's id; every later run is compared with it, and changepoint reads every
+#    run since it on the same branch whose results have not expired.
 #
 # Artifacts expire, after 90 days by default. Before the baseline's does, point
-# the variable at a newer run that you are happy with.
+# the variable at a newer run that you are happy with. That also restarts
+# changepoint's window of runs, so move it past a change only once you have
+# dealt with it. With two providers, changepoint needs 12 runs before it can
+# call a change, about three months of this weekly schedule.
 name: verify-provider drift
 
 on:
@@ -55,15 +60,42 @@ jobs:
       - name: Install LLMTraceFX
         run: python -m pip install "$LLMTRACEFX"
 
-      - name: Download the baseline
+      - name: Download the baseline and every run since
         if: env.BASELINE_RUN_ID != ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
         run: |
+          case "$BASELINE_RUN_ID" in
+            '' | *[!0-9]*)
+              echo "VERIFY_PROVIDER_BASELINE_RUN_ID must be a run id" >&2
+              exit 1
+              ;;
+          esac
           gh run download "$BASELINE_RUN_ID" \
             --name verify-provider-results \
             --dir baseline
+          # Finished runs of this workflow since the baseline, failed ones
+          # included, each in history/<run id>. Runs whose results expired or
+          # were never uploaded are left out; an API error fails the step.
+          workflow=$(basename "${GITHUB_WORKFLOW_REF%@*}")
+          mkdir -p history
+          gh run list --workflow "$workflow" --branch "$BRANCH" \
+            --status completed --limit 1000 \
+            --json databaseId --jq '.[].databaseId' > runs.txt
+          while read -r id; do
+            if [ "$id" -lt "$BASELINE_RUN_ID" ] || [ "$id" = "$GITHUB_RUN_ID" ]; then
+              continue
+            fi
+            kept=$(gh api "repos/$GH_REPO/actions/runs/$id/artifacts" --jq \
+              '[.artifacts[] | select(.name == "verify-provider-results" and (.expired | not))] | length')
+            if [ "$kept" -gt 0 ]; then
+              gh run download "$id" \
+                --name verify-provider-results \
+                --dir "history/$id"
+            fi
+          done < runs.txt
 
       - name: Run every provider
         env:
@@ -86,7 +118,7 @@ jobs:
             --matrix "$MATRIX" \
             --output-dir current \
             --baseline-dir baseline \
-            --alpha 0.01 > drift.txt
+            --alpha 0.005 > drift.txt
           code=$?
           set -e
           cat drift.txt
@@ -97,7 +129,30 @@ jobs:
             current/drift_report.json > /dev/null 2>&1; then
             echo "drifted=true" >> "$GITHUB_OUTPUT"
           elif [ "$code" -ne 0 ]; then
-            exit "$code"
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # With drift's 0.005, at most a 1% chance per run of a false alarm.
+      - name: Look for a change across the runs since the baseline
+        id: changepoint
+        if: env.BASELINE_RUN_ID != ''
+        run: |
+          set +e
+          llmtracefx-optimizer verify-provider changepoint \
+            --config "$PROVIDERS" \
+            --matrix "$MATRIX" \
+            --output-dir current \
+            --history-dir history \
+            --alpha 0.005 > changepoint.txt
+          code=$?
+          set -e
+          cat changepoint.txt
+          { echo '```text'; cat changepoint.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$code" -eq 2 ] && jq -e '.changed | length > 0' \
+            current/changepoint_report.json > /dev/null 2>&1; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$code" -ne 0 ]; then
+            echo "failed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Keep this run as a possible baseline
@@ -109,22 +164,38 @@ jobs:
           if-no-files-found: ignore
 
       - name: Open or update the drift issue
-        if: steps.drift.outputs.drifted == 'true'
+        if: >-
+          steps.drift.outputs.drifted == 'true' ||
+          steps.changepoint.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          BASELINE_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ vars.VERIFY_PROVIDER_BASELINE_RUN_ID }}
+          DRIFTED: ${{ steps.drift.outputs.drifted }}
+          CHANGED: ${{ steps.changepoint.outputs.changed }}
+          RUNS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs
         run: |
           {
-            echo "verify-provider drift found a change in pass rate since the baseline."
+            echo "verify-provider found a change in pass rate."
             echo
-            echo "- This run: $RUN_URL"
-            echo "- Baseline: $BASELINE_URL"
-            echo
-            echo '```text'
-            cat drift.txt
-            echo '```'
+            echo "- This run: $RUNS_URL/$GITHUB_RUN_ID"
+            echo "- Baseline: $RUNS_URL/$BASELINE_RUN_ID"
+            echo "- Each earlier run is named by its id: $RUNS_URL/<id>"
+            if [ "$DRIFTED" = true ]; then
+              echo
+              echo "Since the baseline:"
+              echo
+              echo '```text'
+              cat drift.txt
+              echo '```'
+            fi
+            if [ "$CHANGED" = true ]; then
+              echo
+              echo "Across the runs since the baseline:"
+              echo
+              echo '```text'
+              cat changepoint.txt
+              echo '```'
+            fi
           } > issue.md
           gh label create provider-drift --color B60205 \
             --description "verify-provider drift found a change" --force
@@ -136,6 +207,15 @@ jobs:
             gh issue create --title "Provider drift since the baseline" \
               --label provider-drift --body-file issue.md
           fi
+
+      - name: Fail on a change or a check that could not run
+        if: >-
+          steps.drift.outputs.drifted == 'true' ||
+          steps.drift.outputs.failed == 'true' ||
+          steps.changepoint.outputs.changed == 'true' ||
+          steps.changepoint.outputs.failed == 'true'
+        run: |
+          echo "A provider changed, or a check could not run; see the step summary." >&2
           exit 2
 
       - name: Explain how to record a baseline

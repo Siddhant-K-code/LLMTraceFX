@@ -6,13 +6,16 @@ the CLI tests point every provider at a fake server on 127.0.0.1.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
+import random
 import shlex
 import shutil
 import string
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from fractions import Fraction
 from pathlib import Path
 from statistics import NormalDist
 from typing import Any
@@ -37,6 +40,16 @@ from test_workloads_api_verify import (
 
 from llmtracefx.optimizer import cli
 from llmtracefx.optimizer.collectors.openai_api import HTTPRequest
+from llmtracefx.optimizer.verify_provider import changepoint
+from llmtracefx.optimizer.verify_provider.changepoint import (
+    ChangeVerdict,
+    build_changepoint_report,
+    detect_change,
+    exact_p_value,
+    render_changepoint_text,
+    runs_needed,
+    smallest_p_value,
+)
 from llmtracefx.optimizer.verify_provider.config import (
     VerifyProviderConfig,
     VerifyProviderConfigError,
@@ -1116,6 +1129,258 @@ def test_cli_drift_exits_2_on_a_change_and_1_when_it_cannot_check(
         assert message in err and SERVER_KEY not in err
 
 
+# --- Change-point detection across runs ----------------------------------------
+
+
+def brute_force_p_value(counts: Sequence[int]) -> Fraction:
+    """The share of distinct orders whose largest standardised CUSUM reaches theirs."""
+    size, total = len(counts), sum(counts)
+
+    def statistic(order: Sequence[int]) -> Fraction:
+        return max(
+            Fraction((size * sum(order[:at]) - at * total) ** 2, at * (size - at))
+            for at in range(1, size)
+        )
+
+    observed = statistic(counts)
+    orders = set(itertools.permutations(counts))
+    return Fraction(sum(statistic(order) >= observed for order in orders), len(orders))
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        (3, 3, 3, 0, 0, 0),
+        (0, 1, 0, 1, 1, 0, 1),
+        (2, 2, 1, 2, 0, 1, 0, 0),
+        (4, 4, 4, 4, 4, 4, 4, 0),
+        (1, 3, 0, 2, 5, 2, 1),
+        (5, 5, 5),
+    ],
+)
+def test_the_exact_p_value_counts_every_distinct_order(counts):
+    assert exact_p_value(counts) == brute_force_p_value(counts)
+
+
+@pytest.mark.parametrize(
+    "counts", [(0,) * 5 + (1,) * 5, (0, 0, 0, 1, 1, 1, 2, 2, 2), (0, 0, 1, 3, 3, 3, 3)]
+)
+def test_unchanged_runs_raise_an_alarm_at_most_level_of_the_time(counts):
+    """Exact: unchanged, every distinct order of the runs is equally likely."""
+    orders = sorted(set(itertools.permutations(counts)))
+    p_values = [exact_p_value(order) for order in orders]
+    for level in {*p_values, Fraction(1, 20), Fraction(1, 40)}:
+        alarms = sum(p_value <= level for p_value in p_values)
+        assert Fraction(alarms, len(orders)) <= level
+    assert min(p_values) >= smallest_p_value(len(counts))
+
+
+def test_a_change_needs_enough_runs_and_points_the_way_it_went():
+    assert {level: runs_needed(level) for level in (0.05, 0.025, 0.005, 0.0025)} == {
+        0.05: 8,
+        0.025: 9,
+        0.005: 11,
+        0.0025: 12,
+    }
+    rng = random.Random(0)
+    worse = (3,) * 5 + (0,) * 4
+
+    assert detect_change(worse[1:], level=0.025, rng=rng).verdict is (
+        ChangeVerdict.TOO_FEW_RUNS
+    )
+    down = detect_change(worse, level=0.025, rng=rng)
+    assert (down.verdict, down.p_value, down.method) == (
+        ChangeVerdict.CHANGED_DOWN,
+        Fraction(2, 126),
+        "exact",
+    )
+    assert down.split is not None and down.split.at == 5
+    assert detect_change(worse[::-1], level=0.025, rng=rng).verdict is (
+        ChangeVerdict.CHANGED_UP
+    )
+    assert detect_change((3, 0) * 4 + (3,), level=0.025, rng=rng).verdict is (
+        ChangeVerdict.NO_CHANGE_DETECTED
+    )
+
+
+def test_too_many_orders_to_count_are_sampled_with_the_recorded_seed(monkeypatch):
+    counts = (3, 4, 2, 5, 3, 1, 0, 2, 1, 0, 1, 0)
+    exact = exact_p_value(counts)
+    monkeypatch.setattr(changepoint, "EXACT_STATE_LIMIT", 0)
+
+    first = detect_change(counts, level=0.05, rng=random.Random("7:cand"))
+    again = detect_change(counts, level=0.05, rng=random.Random("7:cand"))
+
+    assert (first.method, first.draws) == ("monte_carlo", 9_999)
+    assert first.p_value == again.p_value
+    assert first.p_value is not None and abs(first.p_value - exact) < 0.02
+
+
+def changepoint_report(
+    config: VerifyProviderConfig,
+    bundle: Bundle,
+    history_dir: Path,
+    output_dir: Path,
+    **options: Any,
+) -> dict[str, Any]:
+    manifest, manifest_dir, matrix_path = bundle
+    return build_changepoint_report(
+        config,
+        manifest,
+        manifest_dir=manifest_dir,
+        matrix_path=matrix_path,
+        output_dir=output_dir,
+        history=changepoint.find_history(history_dir, output_dir=output_dir),
+        selection=SELECTION,
+        **options,
+    )
+
+
+def test_a_provider_whose_pass_count_dropped_between_runs_has_changed(tmp_path, bundle):
+    config = make_config()
+    good, bad = stream(GOOD_JSON_ANSWER), stream(BAD_JSON_ANSWER)
+    history = tmp_path / "history"
+    for index in range(8):
+        cand = good if index < 5 else bad
+        run(config, bundle, history / f"0{index + 1}", Answers(ref=good, cand=cand))
+    run(config, bundle, tmp_path / "now", Answers(ref=good, cand=bad))
+
+    document = changepoint_report(config, bundle, history, tmp_path / "now", seed=7)
+
+    providers = by_label(document)
+    cand = providers["cand"]
+    assert (cand["verdict"], cand["runs"], cand["method"]) == (
+        ChangeVerdict.CHANGED_DOWN.value,
+        9,
+        "exact",
+    )
+    assert cand["p_value"] == pytest.approx(2 / 126)
+    assert cand["change"] == {
+        "last_run_before": "05",
+        "first_run_after": "06",
+        "runs_before": 5,
+        "runs_after": 4,
+        "rate_before": 1.0,
+        "rate_after": 0.0,
+    }
+    assert [entry["passed"] for entry in cand["series"]] == [3] * 5 + [0] * 4
+    assert cand["series"][-1]["current"] and cand["series"][-1]["run"] is None
+    assert providers["ref"]["verdict"] == ChangeVerdict.NO_CHANGE_DETECTED.value
+    assert (document["changed"], document["incomplete"]) == (["cand"], [])
+    assert (document["level"], document["runs_needed"], document["seed"]) == (
+        0.025,
+        9,
+        7,
+    )
+    text = render_changepoint_text(document)
+    assert "cand: changed_down, 9 run(s), p=0.01587 (every order counted)" in text
+    assert "the change falls between run 05 and run 06: 100.0% over 5" in text
+    assert "this run" in text and "0/3 passed (0.0%)" in text
+
+    fewer = changepoint_report(config, bundle, history, tmp_path / "now", alpha=0.01)
+    assert by_label(fewer)["cand"]["verdict"] == ChangeVerdict.TOO_FEW_RUNS.value
+    assert fewer["changed"] == [] and isinstance(fewer["seed"], int)
+    assert "a change needs at least 11" in render_changepoint_text(fewer)
+
+
+def test_changepoint_leaves_out_runs_with_gaps_and_refuses_overlapping_runs(
+    tmp_path, bundle
+):
+    config = make_config()
+    good = stream(GOOD_JSON_ANSWER)
+    history = tmp_path / "history"
+    run(config, bundle, history / "a", Answers(ref=good, cand=good))
+    run(config, bundle, history / "b", Answers(ref=good), labels=("ref",))
+    run(config, bundle, tmp_path / "now", Answers(ref=good, cand=good))
+
+    gaps = by_label(changepoint_report(config, bundle, history, tmp_path / "now"))
+
+    assert gaps["cand"]["skipped"] == [{"run": "b", "reason": "3 missing"}]
+    assert (gaps["cand"]["runs"], gaps["ref"]["runs"]) == (2, 3)
+    assert gaps["cand"]["verdict"] == ChangeVerdict.TOO_FEW_RUNS.value
+
+    run(config, bundle, tmp_path / "partial", Answers(ref=good), labels=("ref",))
+    partial = changepoint_report(config, bundle, history, tmp_path / "partial")
+    assert partial["incomplete"] == ["cand"]
+    assert by_label(partial)["cand"]["problems"] == ["this run: 3 missing"]
+
+    # A copied or resumed run would count the same answers twice.
+    shutil.copytree(history / "a", history / "a-copy")
+    copied = changepoint_report(config, bundle, history, tmp_path / "now")
+    assert copied["incomplete"] == ["ref", "cand"]
+    assert "overlap in time" in by_label(copied)["ref"]["problems"][0]
+
+    shutil.rmtree(history / "a-copy")
+    run(config, bundle, history / "later", Answers(ref=good, cand=good))
+    later = changepoint_report(config, bundle, history, tmp_path / "now")
+    assert later["incomplete"] == ["ref", "cand"]
+    assert by_label(later)["ref"]["problems"] == [
+        "run later is not older than this run; this run must be the newest"
+    ]
+
+
+def test_cli_changepoint_exits_2_on_a_change_and_1_when_it_cannot_check(
+    tmp_path, bundle, servers, capsys
+):
+    config = write_config(tmp_path, servers)
+    history = tmp_path / "history"
+    for index in range(4):
+        if index == 2:
+            servers[1].behaviour.content_parts = (GOOD_JSON_ANSWER,)
+        assert invoke("run", config, bundle, history / str(index)) == 0
+    assert invoke("run", config, bundle, tmp_path / "now") == 0
+    capsys.readouterr()
+    # Five runs can show a change at 0.45 across two providers.
+    options = ("--history-dir", str(history), "--alpha", "0.45")
+
+    assert invoke("changepoint", config, bundle, tmp_path / "now", *options) == 2
+    assert "cand: changed_up, 5 run(s), p=0.2" in capsys.readouterr().out
+    assert (tmp_path / "now" / "changepoint_report.json").is_file()
+
+    code = invoke(
+        "changepoint",
+        config,
+        bundle,
+        tmp_path / "now",
+        *options,
+        "--alarm",
+        "down",
+        "--seed",
+        "3",
+        "--json",
+    )
+    assert code == 0
+    document = json.loads(capsys.readouterr().out)
+    assert (document["changed"], document["seed"]) == ([], 3)
+
+    assert (
+        invoke("run", config, bundle, tmp_path / "ref-only", "--provider", "ref") == 0
+    )
+    capsys.readouterr()
+    assert invoke("changepoint", config, bundle, tmp_path / "ref-only", *options) == 1
+    assert "cannot check cand" in capsys.readouterr().err
+
+    (tmp_path / "stray" / "notes").mkdir(parents=True)
+    for history_dir, output_dir, message in (
+        (tmp_path / "nowhere", tmp_path / "now", "--history-dir is not a directory"),
+        (history, history / "3", "--output-dir is also the run 3"),
+        (tmp_path / "stray", tmp_path / "now", "notes in --history-dir has no"),
+        (tmp_path / SERVER_KEY, tmp_path / "now", "--history-dir"),
+    ):
+        code = invoke(
+            "changepoint",
+            config,
+            bundle,
+            output_dir,
+            "--history-dir",
+            str(history_dir),
+        )
+        assert code == 1
+        err = capsys.readouterr().err
+        assert message in err and SERVER_KEY not in err
+    assert invoke("changepoint", config, bundle, tmp_path / "now", "--seed", "-1") == 2
+
+
 def test_the_drift_workflow_template_runs_commands_the_cli_accepts():
     yaml = pytest.importorskip("yaml")
     path = Path(__file__).parents[2] / "examples/workflows/verify-provider-drift.yml"
@@ -1136,10 +1401,16 @@ def test_the_drift_workflow_template_runs_commands_the_cli_accepts():
                 args = cli.build_parser().parse_args(words[1:])
                 parsed[args.verify_provider_command] = args
 
-    assert set(parsed) == {"run", "drift"}
-    assert parsed["run"].output_dir == parsed["drift"].output_dir == "current"
+    assert set(parsed) == {"run", "drift", "changepoint"}
+    assert {
+        parsed[command].output_dir for command in ("run", "drift", "changepoint")
+    } == {"current"}
+    # One false-alarm budget for the two checks together.
+    assert parsed["drift"].alpha + parsed["changepoint"].alpha <= 0.01
     upload = next(step for step in steps if "upload-artifact" in step.get("uses", ""))
     assert upload["with"]["path"].rstrip("/") == "current"
     download = next(step for step in steps if "gh run download" in step.get("run", ""))
-    assert f"--name {upload['with']['name']}" in download["run"].replace("\\\n", " ")
-    assert f"--dir {parsed['drift'].baseline_dir}" in " ".join(download["run"].split())
+    script = " ".join(download["run"].split())
+    assert script.count(f"--name {upload['with']['name']}") == 2
+    assert f"--dir {parsed['drift'].baseline_dir}" in script
+    assert f'--dir "{parsed["changepoint"].history_dir}/$id"' in script
