@@ -431,8 +431,11 @@ def _evaluated_share(sample: Sample) -> float | None:
 REFUSAL_STATUSES: frozenset[int] = frozenset({400, 413, 422})
 """The statuses an engine answers an over-long prompt with. Ollama and
 LM Studio send 400."""
+# "context" alone is not enough: Go servers report "context canceled".
 _CONTEXT_ERROR = re.compile(
-    r"context|too long|too many tokens|(?<!content-)\blength\b", re.IGNORECASE
+    r"context[ _-]?(?:length|size|window|limit)|\bn_ctx\b|too long|too many tokens"
+    r"|(?<!content-)\blength\b",
+    re.IGNORECASE,
 )
 
 
