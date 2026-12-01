@@ -268,6 +268,14 @@ def _upper_tail(successes: int, trials: int) -> float:
     return min(total, 1.0)
 
 
+def two_sided_sign_test(b_wins: int, a_wins: int) -> float:
+    """Exact two-sided sign test on the units that moved."""
+    trials = a_wins + b_wins
+    if trials == 0:
+        return 1.0
+    return min(1.0, 2 * sign_test_p_value(max(a_wins, b_wins), trials))
+
+
 def _sign_test(candidate_only: int, reference_only: int) -> float:
     """One-sided sign test toward whichever discordant cell is larger."""
     return sign_test_p_value(

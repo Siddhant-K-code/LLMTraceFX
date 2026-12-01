@@ -1209,7 +1209,9 @@ Runs collected before `command.config` was recorded can only be checked by
 their named fields; accept `execution_config_hash` to rely on those alone.
 
 Each metric gets an exact two-sided sign test over pairs, at `--alpha`
-(default 0.05) split evenly across the metrics that have data. A pair counts
+(default 0.05) split evenly across the metrics that have data, plus the
+logprob test when both sides recorded logprobs (see "Per-token logprobs"
+below). A pair counts
 once however many runs it has, and each side contributes the same number of
 runs to it (extra runs are dropped in a fixed order and counted in the
 report). The output states the fewest pairs that can reach significance;
@@ -1309,7 +1311,7 @@ does not declare `engine.quantization`, and each is checked on its own.
 token's log probability and its top K alternatives (1 to 20) and records
 them in each row's `api_evidence.json`, under `logprobs`. They are the
 input for comparing two sides token by token, such as a quantized model
-against its full-precision reference; `compare-ab` does not read them yet.
+against its full-precision reference; `compare-ab` compares them (below).
 
 - The flag is part of the request and its hash, so rows collected without
   it are sent again rather than resumed.
@@ -1333,6 +1335,66 @@ against its full-precision reference; `compare-ab` does not read them yet.
 - vLLM reports logprobs before temperature and penalties are applied unless
   launched with `--logprobs-mode processed_logprobs`. Launch both sides the
   same way.
+
+When both sides recorded logprobs, `compare-ab` compares them. Two answers
+condition on the same text up to and including their first differing token,
+so those positions are compared and nothing after them is. For each pair of
+runs (A's first against B's first, and so on) it reports:
+
+- top-1 agreement: how often both sides rank the same token first;
+- a lower bound on the KL divergence per token from A to B, over the tokens
+  both sides reported plus one bucket for everything else. Merging tokens
+  can only lower KL, so the divergence of the reported distributions is at
+  least this. `shared_mass` is how much of A's probability the shared
+  tokens cover;
+- first divergence at 16, 64 and 256 tokens: whether the answers were still
+  the same that far in (`survived`), had split (`diverged`), or stopped
+  being observed first (`censored`, such as at a length cap).
+
+Two runs of one system differ too, so these numbers alone cannot say B is
+different. The noise-floor test asks, unit by unit, whether B's second run
+sits further from A's first run than A's second run does, over the
+positions both comparisons share and can both score. Taking the second run on each side keeps
+both in the same place in their side's sequence. It needs two runs of each
+unit per side, such as two results directories per side as in the example
+above. An exact two-sided sign test over the units gives:
+
+| Verdict | Meaning |
+|---|---|
+| `departs` | B is further from A's first run than A's repeat is, in significantly more units |
+| `b_closer` | A's repeat is further, in significantly more units. The runs are not interchangeable, so check how each side was collected |
+| `no_departure_detected` | Neither direction is significant. This does not show the distributions match |
+| `no_noise_floor` | No unit has two usable runs on each side; the figures are descriptive only |
+| `unsupported` | No unit has a usable run on both sides |
+| `inconclusive` | The pre-check is not `clean` |
+
+The test joins the `--alpha` split when both sides asked for logprobs on
+some paired run, whatever came back, so the split is fixed before anything
+is compared. Its verdict never changes the exit code. With no logprobs on
+either side, the report's `logprobs` is `null`.
+
+A run is not compared when its section records an error, when it produced
+hidden reasoning (its answer conditions on text that was never recorded),
+when its tokens do not spell its `response.txt` from the start, or when its
+artifact set changed after it loaded. The report counts each case per side.
+Positions after the text runs out, such as an end token, are not compared.
+A run ends naturally only when its text was used up, the server said
+`stop` and no position went unrecorded; otherwise the rest of the answer is
+treated as unobserved.
+
+Limits:
+
+- Tokens are matched by their text. The pre-check is what shows both sides
+  serve the same model, and so the same tokenizer. Tokens that render to
+  the same text cannot be told apart.
+- Sides that asked for different K are compared at the smaller one.
+- The bound is on the reported numbers. Engines that report logprobs before
+  or after temperature, or round them, differ for that reason alone. The
+  pre-check catches it when the setting that causes it is recorded.
+- `departs` means the token probabilities differ, not that B answers worse.
+  Read it with pass rate.
+- Sampled decoding makes answers split sooner, so fewer positions are
+  compared. Compare at temperature 0 to see further.
 
 ### Optimize an approved path
 

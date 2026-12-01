@@ -40,9 +40,17 @@ from ..verify_provider.stats import (
     paired_difference_interval,
     sign_test_p_value,
     significant,
+    two_sided_sign_test,
 )
 from ..workloads.verify import RowStatus
 from .evidence import CompareEvidenceError, SystemRun, load_comparison_evidence
+from .logprobs import (
+    LogprobResult,
+    compare_logprobs,
+    format_logprob_lines,
+    logprobs_recorded,
+    logprobs_requested,
+)
 from .report import TtftBasis
 
 SCHEMA = "llmtracefx.compare_ab"
@@ -615,14 +623,6 @@ def _balanced(
     return [value for _, value in a_sorted], [value for _, value in b_sorted]
 
 
-def two_sided_sign_test(b_wins: int, a_wins: int) -> float:
-    """Exact two-sided sign test on the units that moved."""
-    trials = a_wins + b_wins
-    if trials == 0:
-        return 1.0
-    return min(1.0, 2 * sign_test_p_value(max(a_wins, b_wins), trials))
-
-
 def median_interval(
     values: Sequence[float], *, alpha: float
 ) -> tuple[float, float] | None:
@@ -991,6 +991,7 @@ class AbReport:
     fields: tuple[FieldReport, ...]
     metrics: tuple[MetricResult, ...]
     engine: EngineCoverage
+    logprobs: LogprobResult | None = None
 
     @property
     def clean(self) -> bool:
@@ -1021,6 +1022,7 @@ class AbReport:
                 "engine": self.engine.to_dict(),
             },
             "metrics": [metric.to_dict() for metric in self.metrics],
+            "logprobs": None if self.logprobs is None else self.logprobs.to_dict(),
         }
 
     def to_json(self) -> str:
@@ -1341,7 +1343,12 @@ def compare_ab(
         for key, sides in sorted(shared.items(), key=lambda item: item[0].label())
     }
     samples = [_samples(metric, pairs) for metric in Metric]
+    # Whether the logprob test joins the family depends on how the runs were
+    # collected, never on what they returned, so the split is fixed before
+    # anything is compared.
+    logprobs_in_family = logprobs_requested(pairs)
     supported = sum(1 for item in samples if item.unsupported_reason is None)
+    supported += logprobs_in_family
     alpha_per_metric = alpha / max(supported, 1)
     metrics = tuple(
         _evaluate(
@@ -1350,6 +1357,17 @@ def compare_ab(
             attributable=status is PrecheckStatus.CLEAN,
         )
         for item in samples
+    )
+    logprobs = (
+        compare_logprobs(
+            pairs,
+            order=_order,
+            alpha=alpha_per_metric,
+            attributable=status is PrecheckStatus.CLEAN,
+            in_family=logprobs_in_family,
+        )
+        if logprobs_recorded(pairs)
+        else None
     )
 
     fields = tuple(
@@ -1409,6 +1427,7 @@ def compare_ab(
         fields=fields,
         metrics=metrics,
         engine=engine_summary,
+        logprobs=logprobs,
     )
 
 
@@ -1525,6 +1544,9 @@ def format_ab_text(report: AbReport, *, explain: bool = False) -> str:
                 f"{result.runs_dropped_to_balance['b']}; not usable A "
                 f"{result.runs_not_usable['a']} B {result.runs_not_usable['b']}"
             )
+    if report.logprobs is not None:
+        lines.append("")
+        lines.extend(format_logprob_lines(report.logprobs))
     if explain:
         for label, side in (("A", report.a), ("B", report.b)):
             for excluded in side.excluded:
