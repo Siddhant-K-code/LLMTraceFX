@@ -208,13 +208,30 @@ after a handful of rows.
 The verdict is a two one-sided tests (TOST) decision on the `1 - 2 * alpha`
 interval against the margin:
 
-| Verdict | Interval |
+| Verdict | When |
 | --- | --- |
-| `equivalent_within_margin` | Entirely inside `(-margin, +margin)` |
-| `degraded` | Entirely below `-margin` |
-| `exceeds_reference` | Entirely above `+margin` |
+| `equivalent_within_margin` | The interval lies inside `(-margin, +margin)` |
+| `degraded` | The interval lies below `-margin`, and the exact sign test agrees |
+| `exceeds_reference` | The interval lies above `+margin`, and the exact sign test agrees |
 | `inconclusive` | Anything else. The report adds how many pairs would decide it if the observed proportions held |
 | `unsupported` | No trusted pairs |
+
+The interval is approximate. With a handful of rows it alone would call a
+difference more often than alpha, so `degraded` and `exceeds_reference` also
+need the exact sign test on the discordant rows, where one provider passed and
+the other failed, to reject "no difference" at alpha divided by the number of
+candidates. The sign test is exact at any number of rows: for a candidate that
+behaves like the reference, each of the two verdicts comes up with probability
+at most that. Calling a difference takes rows. At alpha 0.05, with no row
+flipping the other way, at least 5 rows must flip one way with one candidate,
+and 6 with two or three. Each metric in `verify_report.json` carries its
+`sign_test_p_value`, one-sided toward the more common kind of discordant row,
+and the text prints it.
+
+In 1.49.0 and 1.50.0, `report` read these two verdicts off the interval alone,
+so as few as three rows failing on the candidate and passing on the reference
+were called `degraded` and exited 2. Such runs now say `inconclusive`, with
+the number of pairs that would decide it.
 
 `--margin` (default 0.05, 5 percentage points) and `--alpha` (default 0.05)
 belong to the question, not the data. Choose them before the run. With

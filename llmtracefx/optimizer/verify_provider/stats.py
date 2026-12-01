@@ -19,8 +19,12 @@ interval in Newcombe's Table III.
 
 The verdict is a two one-sided tests (TOST) decision read off the
 ``1 - 2 * alpha`` interval against an absolute margin chosen before the
-run. Nothing here proves a provider serves a given model; it measures
-whether the candidate's outcomes differ from the reference's.
+run. The interval is approximate, and with a handful of rows it alone
+would call a difference more often than alpha, so ``degraded`` and
+``exceeds_reference`` also need the exact sign test on the discordant
+pairs to reject "no difference" at the same level. Nothing here proves a
+provider serves a given model; it measures whether the candidate's
+outcomes differ from the reference's.
 """
 
 from __future__ import annotations
@@ -34,6 +38,11 @@ from typing import Any
 #: Largest projected sample size reported. Past this the answer is
 #: "not with any affordable run", and a precise figure would mislead.
 MAX_PROJECTED_PAIRS = 1_000_000
+
+#: Discordant pairs up to which the sign test sums exact binomial
+#: coefficients. Past it the tail is summed in floating point from its
+#: largest term, which stays fast at ``MAX_PROJECTED_PAIRS``.
+EXACT_SIGN_TEST_TRIALS = 1024
 
 
 class Verdict(StrEnum):
@@ -161,16 +170,20 @@ def paired_difference_interval(
     )
 
 
-def projected_pairs(counts: PairedCounts, *, z: float, margin: float) -> int | None:
-    """Paired rows at which the interval would reach a verdict.
+def projected_pairs(
+    counts: PairedCounts, *, z: float, level: float, margin: float
+) -> int | None:
+    """Paired rows at which the verdict would no longer be inconclusive.
 
     The observed cell proportions are held fixed and the table is scaled
     up until the interval lies inside ``(-margin, +margin)`` or, when the
-    observed difference is already beyond the margin, entirely past it.
-    This is a projection, not a power calculation: a fresh sample will not
-    reproduce the observed proportions exactly, so plan for more. None when
-    the observed difference sits exactly on the margin, which no sample
-    size decides, or when the answer would exceed ``MAX_PROJECTED_PAIRS``.
+    observed difference is already beyond the margin, entirely past it
+    with the sign test on the rounded discordant cells significant at
+    ``level``. This is a projection, not a power calculation: a fresh
+    sample will not reproduce the observed proportions exactly, so plan
+    for more. None when the observed difference sits exactly on the
+    margin, which no sample size decides, or when the answer would exceed
+    ``MAX_PROJECTED_PAIRS``.
     """
     difference = counts.difference
     if difference is None or abs(difference) == margin:
@@ -186,7 +199,14 @@ def projected_pairs(counts: PairedCounts, *, z: float, margin: float) -> int | N
             counts.neither * scale,
             z,
         )
-        return decide(interval, margin=margin) is not Verdict.INCONCLUSIVE
+        verdict = decide(interval, margin=margin)
+        if verdict in _DIRECTIONAL:
+            p_value = _sign_test(
+                round(counts.candidate_only * scale),
+                round(counts.reference_only * scale),
+            )
+            verdict = _confirmed(verdict, p_value, level)
+        return verdict is not Verdict.INCONCLUSIVE
 
     if decided(n):
         return n
@@ -207,12 +227,66 @@ def sign_test_p_value(successes: int, trials: int) -> float:
 
     Applied to the discordant pairs of a paired table, this is the exact
     McNemar test: when nothing changed, each discordant pair is equally
-    likely to fall either way, whatever the number of rows.
+    likely to fall either way, whatever the number of rows. Up to
+    ``EXACT_SIGN_TEST_TRIALS`` the tail is an exact ratio of integers, so
+    it ties with a dyadic alpha exactly; past it, it is accurate to about
+    nine significant figures.
     """
     if trials < 0 or not 0 <= successes <= trials:
         raise ValueError("need 0 <= successes <= trials")
-    tail = sum(math.comb(trials, count) for count in range(successes, trials + 1))
-    return tail / (1 << trials)
+    if successes == 0:
+        return 1.0
+    if trials <= EXACT_SIGN_TEST_TRIALS:
+        coefficient = math.comb(trials, successes)
+        tail = 0
+        for count in range(successes, trials + 1):
+            tail += coefficient
+            coefficient = coefficient * (trials - count) // (count + 1)
+        return tail / (1 << trials)
+    if 2 * successes <= trials:
+        # By symmetry, the complement is an upper tail past the mode.
+        return 1.0 - _upper_tail(trials - successes + 1, trials)
+    return _upper_tail(successes, trials)
+
+
+def _upper_tail(successes: int, trials: int) -> float:
+    """``P(X >= successes)`` for ``successes`` past the mode of ``X``."""
+    term = math.exp(
+        math.lgamma(trials + 1)
+        - math.lgamma(successes + 1)
+        - math.lgamma(trials - successes + 1)
+        - trials * math.log(2)
+    )
+    total = 0.0
+    count = successes
+    # Past the mode each term is smaller than the last, so stop once one
+    # no longer changes the sum.
+    while term > total * 1e-17:
+        total += term
+        term *= (trials - count) / (count + 1)
+        count += 1
+    return min(total, 1.0)
+
+
+def _sign_test(candidate_only: int, reference_only: int) -> float:
+    """One-sided sign test toward whichever discordant cell is larger."""
+    return sign_test_p_value(
+        max(candidate_only, reference_only), candidate_only + reference_only
+    )
+
+
+_DIRECTIONAL = frozenset({Verdict.DEGRADED, Verdict.EXCEEDS_REFERENCE})
+
+
+def _confirmed(verdict: Verdict, p_value: float, level: float) -> Verdict:
+    """Keep a directional verdict only when the sign test agrees at ``level``.
+
+    A directional interval contains the observed difference, so it points
+    the same way as the larger discordant cell the sign test is run on.
+    """
+    if verdict in _DIRECTIONAL and p_value > level:
+        return Verdict.INCONCLUSIVE
+    return verdict
 
 
 def decide(interval: tuple[float, float] | None, *, margin: float) -> Verdict:
@@ -237,6 +311,8 @@ class Comparison:
     interval: tuple[float, float] | None
     confidence: float
     margin: float
+    sign_test_p_value: float
+    """One-sided, toward the larger discordant cell; 1.0 with none."""
     verdict: Verdict
     projected_pairs: int | None
 
@@ -252,6 +328,7 @@ class Comparison:
             ),
             "confidence": self.confidence,
             "margin": self.margin,
+            "sign_test_p_value": significant(self.sign_test_p_value),
             "verdict": self.verdict.value,
             "projected_pairs": self.projected_pairs,
         }
@@ -261,6 +338,11 @@ def _rounded(value: float | None) -> float | None:
     return None if value is None else round(value, 6)
 
 
+def significant(value: float) -> float:
+    """Six significant figures, so a small p-value never prints as 0."""
+    return float(f"{value:.6g}")
+
+
 def compare(
     counts: PairedCounts, *, alpha: float, margin: float, comparisons: int = 1
 ) -> Comparison:
@@ -268,7 +350,11 @@ def compare(
 
     ``alpha`` is the family-wise error rate across ``comparisons``
     candidates (Bonferroni), and the interval is the matching two-sided
-    ``1 - 2 * alpha / comparisons`` interval that TOST reads.
+    ``1 - 2 * alpha / comparisons`` interval that TOST reads. A
+    directional verdict also needs the exact sign test to reject "no
+    difference" at ``alpha / comparisons``, so for a candidate that
+    behaves like the reference each direction is called with probability
+    at most ``alpha / comparisons``, at any number of rows.
     """
     if not 0 < alpha < 0.5:
         raise ValueError("alpha must be between 0 and 0.5")
@@ -279,15 +365,17 @@ def compare(
     per_comparison = alpha / comparisons
     z = NormalDist().inv_cdf(1 - per_comparison)
     interval = paired_difference_interval(counts, z=z)
-    verdict = decide(interval, margin=margin)
+    p_value = _sign_test(counts.candidate_only, counts.reference_only)
+    verdict = _confirmed(decide(interval, margin=margin), p_value, per_comparison)
     return Comparison(
         counts=counts,
         interval=interval,
         confidence=round(1 - 2 * per_comparison, 6),
         margin=margin,
+        sign_test_p_value=p_value,
         verdict=verdict,
         projected_pairs=(
-            projected_pairs(counts, z=z, margin=margin)
+            projected_pairs(counts, z=z, level=per_comparison, margin=margin)
             if verdict is Verdict.INCONCLUSIVE
             else None
         ),

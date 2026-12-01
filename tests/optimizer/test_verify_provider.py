@@ -56,6 +56,7 @@ from llmtracefx.optimizer.verify_provider.run import (
     total_cost_upper_bound,
 )
 from llmtracefx.optimizer.verify_provider.stats import (
+    EXACT_SIGN_TEST_TRIALS,
     PairedCounts,
     Verdict,
     compare,
@@ -147,7 +148,7 @@ def test_projected_pairs_is_the_smallest_table_that_decides_it():
         )
         return decide(paired_difference_interval(scaled, z=z), margin=0.05)
 
-    projected = projected_pairs(PairedCounts(20, 0, 0, 0), z=z, margin=0.05)
+    projected = projected_pairs(PairedCounts(20, 0, 0, 0), z=z, level=0.05, margin=0.05)
     assert projected == pytest.approx(52, abs=2)
     assert (
         verdict(PairedCounts(1, 0, 0, 0), projected) is Verdict.EQUIVALENT_WITHIN_MARGIN
@@ -156,14 +157,19 @@ def test_projected_pairs_is_the_smallest_table_that_decides_it():
 
     # 8 pp worse than the reference over 50 pairs: more would show it degraded.
     worse = PairedCounts(40, 1, 5, 4)
-    projected = projected_pairs(worse, z=z, margin=0.05)
+    projected = projected_pairs(worse, z=z, level=0.05, margin=0.05)
     assert projected is not None and projected > worse.n
     assert verdict(worse, -(-projected // worse.n)) is Verdict.DEGRADED
     assert verdict(worse, (projected - 1) // worse.n) is Verdict.INCONCLUSIVE
-    assert projected_pairs(PairedCounts(40, 5, 1, 4), z=z, margin=0.05) == projected
+    assert (
+        projected_pairs(PairedCounts(40, 5, 1, 4), z=z, level=0.05, margin=0.05)
+        == projected
+    )
 
     # A difference exactly on the margin is never decided.
-    assert projected_pairs(PairedCounts(18, 0, 1, 1), z=z, margin=0.05) is None
+    assert (
+        projected_pairs(PairedCounts(18, 0, 1, 1), z=z, level=0.05, margin=0.05) is None
+    )
 
 
 def test_bonferroni_widens_each_candidates_interval():
@@ -174,6 +180,47 @@ def test_bonferroni_widens_each_candidates_interval():
     assert (one.confidence, three.confidence) == (0.9, pytest.approx(0.966667))
     assert one.interval is not None and three.interval is not None
     assert three.interval[0] < one.interval[0] and three.interval[1] > one.interval[1]
+
+
+def test_a_difference_in_a_few_rows_needs_the_sign_test_too():
+    # Three of three rows failing on the candidate put the interval past the
+    # margin, but three coin flips land the same way one time in eight.
+    result = compare(PairedCounts(0, 0, 3, 0), alpha=0.05, margin=0.05)
+
+    assert decide(result.interval, margin=0.05) is Verdict.DEGRADED
+    assert result.sign_test_p_value == 0.125
+    assert result.verdict is Verdict.INCONCLUSIVE
+    # Five of five is the first that both tests call: 1/32 <= 0.05.
+    assert result.projected_pairs == 5
+    assert compare(PairedCounts(0, 0, 5, 0), alpha=0.05, margin=0.05).verdict is (
+        Verdict.DEGRADED
+    )
+    assert compare(PairedCounts(0, 5, 0, 0), alpha=0.05, margin=0.05).verdict is (
+        Verdict.EXCEEDS_REFERENCE
+    )
+
+
+@pytest.mark.parametrize("candidates", [1, 2, 3])
+@pytest.mark.parametrize("rows", [3, 8, 20])
+def test_a_candidate_like_the_reference_is_called_different_at_most_alpha(
+    candidates, rows
+):
+    """Exact, whatever the rows: alike, each discordant row is a fair coin."""
+    alpha = 0.05
+    for both in range(rows + 1):
+        for neither in range(rows - both + 1):
+            discordant = rows - both - neither
+            chance = {Verdict.DEGRADED: 0.0, Verdict.EXCEEDS_REFERENCE: 0.0}
+            for worse in range(discordant + 1):
+                verdict = compare(
+                    PairedCounts(both, discordant - worse, worse, neither),
+                    alpha=alpha,
+                    margin=0.05,
+                    comparisons=candidates,
+                ).verdict
+                if verdict in chance:
+                    chance[verdict] += math.comb(discordant, worse) / 2**discordant
+            assert max(chance.values()) <= alpha / candidates
 
 
 # --- Providers file -----------------------------------------------------------
@@ -406,25 +453,30 @@ def by_label(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {provider["label"]: provider for provider in document["providers"]}
 
 
-def test_a_candidate_failing_where_the_reference_passes_is_degraded(tmp_path, bundle):
+def test_a_candidate_failing_where_the_reference_passes_is_degraded(
+    tmp_path, nine_rows
+):
     answers = Answers(ref=stream(GOOD_JSON_ANSWER), cand=stream(BAD_JSON_ANSWER))
-    plans, _ = run(make_config(), bundle, tmp_path / "out", answers)
+    plans, _ = run(make_config(), nine_rows, tmp_path / "out", answers)
 
     # Interleaved row by row, so drift over the run hits both alike.
-    assert answers.sent == ["ref", "cand"] * 3
-    assert [plan.pending for plan in plans] == [3, 3]
+    assert answers.sent == ["ref", "cand"] * 9
+    assert [plan.pending for plan in plans] == [9, 9]
 
-    document = report(make_config(), bundle, tmp_path / "out")
+    document = report(make_config(), nine_rows, tmp_path / "out")
     providers = by_label(document)
     comparison = document["comparisons"][0]
-    assert providers["ref"]["metrics"]["pass"]["successes"] == 3
+    assert providers["ref"]["metrics"]["pass"]["successes"] == 9
     assert providers["cand"]["metrics"]["pass"]["successes"] == 0
-    assert providers["cand"]["rows"]["trusted"] == 3
+    assert providers["cand"]["rows"]["trusted"] == 9
     assert comparison["verdict"] == Verdict.DEGRADED.value
-    assert comparison["metrics"]["pass"]["counts"]["reference_only"] == 3
+    assert comparison["metrics"]["pass"]["counts"]["reference_only"] == 9
+    assert comparison["metrics"]["pass"]["sign_test_p_value"] == pytest.approx(
+        1 / 512, rel=1e-5
+    )
     assert comparison["prompt_tokens"] == {
-        "pairs": 3,
-        "equal": 3,
+        "pairs": 9,
+        "equal": 9,
         "differ": 0,
         "median_difference": 0,
         "min_difference": 0,
@@ -446,7 +498,13 @@ def test_provider_errors_fail_the_row_and_are_retried_on_rerun(tmp_path, bundle)
     cand = by_label(first)["cand"]
     assert cand["statuses"] == {RowStatus.FAILED.value: 3}
     assert cand["metrics"]["request_succeeded"]["successes"] == 0
-    assert first["comparisons"][0]["verdict"] == Verdict.DEGRADED.value
+    failed = first["comparisons"][0]
+    assert failed["metrics"]["request_succeeded"]["counts"]["reference_only"] == 3
+    # Three rows failing the same way is one chance in eight: not degraded.
+    assert failed["metrics"]["pass"]["sign_test_p_value"] == 0.125
+    assert failed["verdict"] == Verdict.INCONCLUSIVE.value
+    assert first["degraded"] is False
+    assert "sign test p=0.125: inconclusive" in render_text(first)
 
     rerun = Answers(cand=stream(GOOD_JSON_ANSWER))
     plans, _ = run(make_config(), bundle, output_dir, rerun)
@@ -690,24 +748,24 @@ def invoke(
 
 
 def test_cli_run_then_report_flags_the_degraded_candidate(
-    tmp_path, bundle, servers, capsys
+    tmp_path, nine_rows, servers, capsys
 ):
     config = write_config(tmp_path, servers)
     output_dir = tmp_path / "out"
 
-    assert invoke("run", config, bundle, output_dir) == 0
+    assert invoke("run", config, nine_rows, output_dir) == 0
     for server in servers:
-        assert len(server.bodies) == 3
+        assert len(server.bodies) == 9
         assert {(body["temperature"], body["seed"]) for body in server.bodies} == {
             (0, 7)
         }
     capsys.readouterr()
 
-    assert invoke("report", config, bundle, output_dir) == 2
+    assert invoke("report", config, nine_rows, output_dir) == 2
     out = capsys.readouterr().out
     assert "degraded" in out and (output_dir / "verify_report.json").is_file()
 
-    assert invoke("report", config, bundle, output_dir, "--json") == 2
+    assert invoke("report", config, nine_rows, output_dir, "--json") == 2
     document = json.loads(capsys.readouterr().out)
     assert document["comparisons"][0]["verdict"] == Verdict.DEGRADED.value
     assert SERVER_KEY not in (output_dir / "verify_report.json").read_text()
@@ -790,6 +848,18 @@ def test_the_sign_test_is_the_exact_binomial_tail():
         sign_test_p_value(5, 4)
 
 
+@pytest.mark.parametrize("trials", [EXACT_SIGN_TEST_TRIALS + 1, 3001])
+def test_the_sign_test_past_the_integer_sum_matches_it(trials):
+    for successes in (0, trials // 3, trials // 2, trials // 2 + 1, trials // 2 + 60):
+        exact = sum(
+            math.comb(trials, count) for count in range(successes, trials + 1)
+        ) / (1 << trials)
+        assert sign_test_p_value(successes, trials) == pytest.approx(exact, rel=1e-9)
+    assert sign_test_p_value(trials - 1, trials) == pytest.approx(0.0, abs=1e-300)
+    # Normal approximation, continuity corrected: z = 499.5 / 500.
+    assert sign_test_p_value(500_500, 1_000_000) == pytest.approx(0.15892, rel=1e-3)
+
+
 @pytest.mark.parametrize(
     ("counts", "verdict"),
     [
@@ -813,9 +883,11 @@ def test_a_change_the_interval_sees_in_a_few_rows_needs_the_sign_test_too():
         PairedCounts(0, 0, 3, 0), alpha=0.05, margin=0.05, providers=2
     )
 
-    assert result.comparison.verdict is Verdict.DEGRADED
+    assert decide(result.comparison.interval, margin=0.05) is Verdict.DEGRADED
     assert result.sign_test_p_value == 0.125
     assert result.verdict is DriftVerdict.INCONCLUSIVE
+    # Each direction of each of two providers gets 0.0125: 1/128 at 7 rows.
+    assert result.comparison.projected_pairs == 7
 
 
 @pytest.mark.parametrize("providers", [1, 2, 3])

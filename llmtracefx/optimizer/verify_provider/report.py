@@ -609,8 +609,8 @@ def render_text(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"   {marker}{metric:<24} {_percent(result['difference']):>10} "
                 f"over {result['pairs']} pairs, "
-                f"{result['confidence'] * 100:.1f}% {interval_text}: "
-                f"{result['verdict']}{note}"
+                f"{result['confidence'] * 100:.1f}% {interval_text}, sign test "
+                f"p={result['sign_test_p_value']:.4g}: {result['verdict']}{note}"
             )
         tokens = item["prompt_tokens"]
         if tokens["pairs"]:
