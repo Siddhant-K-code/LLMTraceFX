@@ -677,6 +677,47 @@ def test_reasoning_settings_reach_the_request_body(
     assert body["thinking"] == {"type": "enabled", "clear_thinking": False}
 
 
+def test_top_logprobs_reach_the_request_body_and_the_recorded_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", API_KEY)
+    monkeypatch.setattr(cli, "UrllibStreamingTransport", FakeTransport)
+    argv = base_argv(
+        tmp_path,
+        "--profile",
+        "openrouter",
+        "--mode",
+        DECODE_MODE_AUTOREGRESSIVE,
+        "--top-logprobs",
+        "4",
+    )
+
+    assert invoke(argv) == 0
+    body = json.loads(FakeTransport.requests[0].body)
+    assert (body["logprobs"], body["top_logprobs"]) == (True, 4)
+    (record,) = (tmp_path / "results").rglob("record.json")
+    command = json.loads(record.read_text())["command"]["argv"]
+    assert command[command.index("--top-logprobs") + 1] == "4"
+
+
+def test_an_out_of_range_top_logprobs_is_refused_before_any_request(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = invoke(
+        base_argv(
+            tmp_path,
+            "--profile",
+            "openrouter",
+            "--mode",
+            DECODE_MODE_AUTOREGRESSIVE,
+            "--top-logprobs",
+            "21",
+        )
+    )
+    assert code != 0
+    assert "top_logprobs must be an integer from 1 to 20" in capsys.readouterr().err
+
+
 def test_provider_route_and_max_prices_reach_the_request_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
