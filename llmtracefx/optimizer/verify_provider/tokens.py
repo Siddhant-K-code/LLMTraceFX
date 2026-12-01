@@ -76,6 +76,8 @@ DEFAULT_TEMPLATE = "default"
 TOOL_TEMPLATE = "tool_use"
 MOST_COMMON_SHOWN = 5
 _REASON_CHARS = 200
+#: Said of a private row that could not be counted, which names no workload.
+WITHHELD_PROBLEM = "a row of the private share, not named until the reveal"
 
 COUNTED = (
     "each row's system prompt (when the provider sets one), user prompt and "
@@ -493,8 +495,12 @@ def reconcile(
     *,
     manifest: MatrixManifest,
     manifest_dir: Path,
+    withheld: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """Each provider's ``prompt_tokens`` minus the local count, row by row."""
+    """Each provider's ``prompt_tokens`` minus the local count, row by row.
+
+    A row in ``withheld``, one of a private share's, is never named.
+    """
     entries = {entry.run_id: entry for entry in manifest.entries}
     local: dict[tuple[str | None, str], int | str] = {}
     first_problem: str | None = None
@@ -524,7 +530,9 @@ def reconcile(
             counted = local[key]
             if isinstance(counted, str):
                 not_counted += 1
-                first_problem = first_problem or counted
+                first_problem = first_problem or (
+                    WITHHELD_PROBLEM if run_id in withheld else counted
+                )
                 continue
             differences.append(row.prompt_tokens - counted)
         providers.append(

@@ -49,6 +49,7 @@ from .report import (
     _most_common,
     _printable,
     collect_evidence,
+    new_seed,
 )
 from .stats import significant
 
@@ -408,11 +409,6 @@ def _pooled_rate(series: Sequence[Mapping[str, Any]]) -> float | None:
     return _rate(
         sum(entry["passed"] for entry in series), sum(entry["rows"] for entry in series)
     )
-
-
-def new_seed() -> int:
-    """A seed drawn from the operating system, recorded so a report can be rerun."""
-    return random.SystemRandom().randrange(1 << 53)
 
 
 def build_changepoint_report(

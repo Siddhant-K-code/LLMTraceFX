@@ -30,9 +30,9 @@ weights an endpoint serves.
 - [Trust](#trust)
 - [Drift](#drift)
 - [Changepoint](#changepoint)
+- [Private share](#private-share)
 - [On a schedule](#on-a-schedule)
 - [Exit codes](#exit-codes)
-- [Not yet covered](#not-yet-covered)
 
 ## Quick start
 
@@ -485,6 +485,100 @@ reason. The same in this run makes the provider `incomplete`. So do two runs
 whose requests overlap in time, which is what a copy of a run, or a run
 resumed from one, contains, since it would count the same answers twice.
 
+## Private share
+
+The matrix's prompts are the rows every provider answers. Once they are
+published, an endpoint that recognises them can answer them differently from
+other traffic, for example by sending them to a better deployment. A private
+share keeps some of the workloads unpublished until the run is over, and
+`report` checks whether a candidate did better on the published ones.
+
+The private workloads must never have been published, so this needs a
+workload pack of your own: every prompt in a pack from this repository is
+public already. Before the run, commit into the run's output directory:
+
+```bash
+uv run llmtracefx-optimizer verify-provider commit \
+  --matrix output/verify-matrix/manifest.json \
+  --output-dir output/verify-run \
+  --salt-file private/verify.salt
+```
+
+`commit` draws a random 32-byte salt into `--salt-file`, readable by its owner
+only, and puts the workloads whose HMAC-SHA256 under the salt is smallest in
+the private share, half of them by default (`--private-share`). It writes
+`commitment.json`, which holds the SHA-256 of the salt, the matrix and the
+size of the private share, and lists the public workloads, and prints the
+commitment. It refuses an output directory that already holds rows. Then:
+
+1. Publish the commitment, and only the public workloads' prompts. Keep the
+   salt file, the matrix and the output directory private, since the matrix
+   and the providers' rows hold every prompt.
+2. Run `run` as usual, then report with the salt:
+
+   ```bash
+   uv run llmtracefx-optimizer verify-provider report \
+     --config providers.json \
+     --matrix output/verify-matrix/manifest.json \
+     --output-dir output/verify-run \
+     --salt-file private/verify.salt
+   ```
+
+3. Once you no longer need the private workloads, publish the salt and the
+   matrix. Anyone can then check the commitment:
+
+   ```bash
+   printf 'llmtracefx verify-provider private share v1\nsalt %s\nmatrix %s\nprivate_workloads %s\n' \
+     "$(cat verify.salt)" "$(shasum -a 256 < manifest.json | cut -d' ' -f1)" 4 |
+     shasum -a 256
+   ```
+
+   where `4` is `private_workloads` from `commitment.json`, and recompute
+   the split with `report --salt-file`.
+
+For a later run of the same matrix before the reveal, commit into its new
+output directory with the same salt file. The commitment is the same, so the
+one already published covers it.
+
+`report` checks the salt and the matrix against `commitment.json` and refuses
+a commitment written after any row was sent. For each candidate it adds a
+verdict on `pass`:
+
+| Verdict | Meaning |
+| --- | --- |
+| `public_better` | Against the reference, the candidate passed the public workloads more often than the private ones, past the level |
+| `not_detected` | No such difference at the level |
+| `too_few_workloads` | No split of this many workloads could reach the level |
+| `unsupported` | One of the shares has no row both providers answered |
+
+The statistic is the sum, over the private workloads, of the candidate's
+passes minus the reference's, on the rows both answered. The salt was drawn
+at random, so if the candidate could not tell the shares apart, every choice
+of which workloads are private was as likely as the one made. The one-sided
+p-value is the share of those choices whose sum is as low as the observed
+one. `--alpha` (default 0.05) is split across candidates. When the choices
+are few enough the p-value counts every one (`method: exact`); otherwise it
+draws random choices as `changepoint` does, with the seed the report records
+and `--seed` to reproduce it.
+
+The bound holds only if the salt was drawn once, before any answer was seen,
+and the split not redrawn until it looked a certain way; publishing the
+commitment before the run is what shows that. It compares the candidate with
+the reference, so it finds a candidate that treats the public prompts better
+than the reference does, not one that both treat alike. It needs enough
+workloads: with half of them private, the smallest p-value is
+`1 / C(m, m/2)`, and `commit` warns when that is above 0.05.
+
+| Level per candidate | Workloads |
+| --- | --- |
+| 0.05 | 6 |
+| 0.025 (alpha 0.05, two candidates) | 8 |
+| 0.005 | 10 |
+| 0.0025 (alpha 0.005, two candidates) | 11 |
+
+`verify_report.json` names no private workload, even where `--tokenizer`
+could not count one of its rows, so it can be published with the commitment.
+
 ## On a schedule
 
 [`examples/workflows/verify-provider-drift.yml`](../examples/workflows/verify-provider-drift.yml)
@@ -510,16 +604,7 @@ the baseline's artifact expires, point the variable at a newer run.
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | `run` | Every row has an answer | Bad input, a refused run, or a row that could not be sent | `--dry-run` found a blocker |
-| `report` | No candidate is `degraded` | Bad input | A candidate is `degraded` |
+| `report` | No candidate is `degraded` or, with `--salt-file`, `public_better` | Bad input | A candidate is `degraded` or `public_better` |
+| `commit` | The commitment was written, or is already there | Bad input, or rows already in the output directory | |
 | `drift` | No provider drifted | Bad input, or a provider is `incomplete` | A provider drifted, as `--alarm` defines it |
 | `changepoint` | No provider changed, or there are too few runs to tell | Bad input, or a provider is `incomplete` | A provider changed, as `--alarm` defines it |
-
-## Not yet covered
-
-These are planned in
-[#220](https://github.com/Siddhant-K-code/LLMTraceFX/issues/220):
-
-- The rows are public. An endpoint that recognises them could answer them
-  differently from other traffic. A salted private partition with a published
-  commitment will make that harder.
-

@@ -12,9 +12,10 @@ rerun is reported as the rerun answered.
 from __future__ import annotations
 
 import json
+import random
 import statistics
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
@@ -46,6 +47,7 @@ from ..workloads.verify import (
 )
 from .config import ProviderSpec, VerifyProviderConfig
 from .run import provider_output_dir
+from .share import PrivateShare, ShareError, ShareVerdict, compare_shares
 from .stats import Comparison, PairedCounts, Verdict, compare
 from .tokens import ChatTokenizer, reconcile, render_lines
 
@@ -482,11 +484,15 @@ def build_report(
     alpha: float = DEFAULT_ALPHA,
     margin: float = DEFAULT_MARGIN,
     tokenizer: ChatTokenizer | None = None,
+    share: PrivateShare | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Compare every candidate with the reference, row by row.
 
     With a ``tokenizer``, each provider's reported prompt tokens are also
-    set beside the count of that tokenizer and its chat template.
+    set beside the count of that tokenizer and its chat template. With an
+    opened private ``share``, each candidate's public and private
+    workloads are compared too; ``seed`` drives any random splits drawn.
     """
     evidence = collect_evidence(
         config,
@@ -544,9 +550,107 @@ def build_report(
     }
     if tokenizer is not None:
         report["tokenizer_reconciliation"] = reconcile(
-            evidence, tokenizer, manifest=manifest, manifest_dir=manifest_dir
+            evidence,
+            tokenizer,
+            manifest=manifest,
+            manifest_dir=manifest_dir,
+            withheld=(
+                frozenset()
+                if share is None
+                else frozenset(
+                    entry.run_id
+                    for entry in manifest.entries
+                    if entry.workload_id in share.private
+                )
+            ),
+        )
+    if share is not None:
+        report["private_share"] = _private_share(
+            share,
+            reference,
+            candidates,
+            manifest=manifest,
+            alpha=alpha,
+            seed=new_seed() if seed is None else seed,
         )
     return report
+
+
+def new_seed() -> int:
+    """A seed drawn from the operating system, recorded so a report can be rerun."""
+    return random.SystemRandom().randrange(1 << 53)
+
+
+def _private_share(
+    share: PrivateShare,
+    reference: ProviderEvidence,
+    candidates: Sequence[ProviderEvidence],
+    *,
+    manifest: MatrixManifest,
+    alpha: float,
+    seed: int,
+) -> dict[str, Any]:
+    committed = share.commitment
+    sent = [
+        row.collected_at
+        for provider in (reference, *candidates)
+        for row in provider.rows.values()
+        if row.collected_at is not None
+    ]
+    # Names no row, since the first one sent may be private.
+    if sent and min(sent) < committed.created_at:
+        raise ShareError(
+            f"the commitment was made at {committed.created_at.isoformat()}, "
+            f"after the first row was sent at {min(sent).isoformat()}; a split "
+            "chosen after answers were seen proves nothing, so commit before "
+            "the run"
+        )
+    workload_of = {entry.run_id: entry.workload_id for entry in manifest.entries}
+    level = alpha / len(candidates)
+    comparisons: list[dict[str, Any]] = []
+    for candidate in candidates:
+        by_workload: dict[str, list[tuple[bool, bool]]] = {}
+        for run_id, cand in candidate.rows.items():
+            ref = reference.rows.get(run_id)
+            if ref is None:
+                continue
+            cand_value = cand.metrics[PRIMARY_METRIC]
+            ref_value = ref.metrics[PRIMARY_METRIC]
+            if cand_value is not None and ref_value is not None:
+                by_workload.setdefault(workload_of[run_id], []).append(
+                    (cand_value, ref_value)
+                )
+        comparisons.append(
+            compare_shares(
+                candidate.spec.label,
+                by_workload,
+                share.private,
+                level=level,
+                rng=random.Random(f"{seed}:{candidate.spec.label}"),
+            )
+        )
+    return {
+        "commitment": committed.commitment,
+        "matrix_sha256": committed.matrix_sha256,
+        "committed_at": committed.created_at.isoformat(),
+        "workloads": committed.workloads,
+        "private_workloads": committed.private_workloads,
+        "metric": PRIMARY_METRIC,
+        "method": (
+            "sum over private workloads of the candidate's passes minus the "
+            "reference's, one-sided p-value over the choices of which "
+            "workloads are private"
+        ),
+        "level": level,
+        "correction": "bonferroni across candidates",
+        "seed": seed,
+        "comparisons": comparisons,
+        "public_better": [
+            item["candidate"]
+            for item in comparisons
+            if item["verdict"] == ShareVerdict.PUBLIC_BETTER.value
+        ],
+    }
 
 
 def write_report(report: Mapping[str, Any], output_dir: Path) -> Path:
@@ -654,5 +758,42 @@ def render_text(report: Mapping[str, Any]) -> str:
                 f"    prompt tokens: {tokens['equal']}/{tokens['pairs']} equal to "
                 f"the reference, median difference {tokens['median_difference']}"
             )
+    if "private_share" in report:
+        lines.extend(_share_lines(report["private_share"]))
     lines.extend(["", f"  * primary metric. {report['caveat']}"])
     return "\n".join(lines)
+
+
+def _share_side(side: Mapping[str, Any]) -> str:
+    return (
+        f"{_percent(side['difference'])} over {side['pairs']} pairs in "
+        f"{side['workloads']} workload(s)"
+    )
+
+
+def _share_lines(share: Mapping[str, Any]) -> list[str]:
+    lines = [
+        "",
+        f"  private share: {share['private_workloads']} of {share['workloads']} "
+        f"workloads, commitment {share['commitment'][:12]}, level "
+        f"{share['level']:.4g} on {share['metric']}:",
+    ]
+    for item in share["comparisons"]:
+        text = (
+            f"    {item['candidate']}: {item['verdict']}; public "
+            f"{_share_side(item['public'])}, private {_share_side(item['private'])}"
+        )
+        if item["verdict"] == ShareVerdict.TOO_FEW_WORKLOADS.value:
+            text += (
+                f"; no split of these workloads reaches p <= {share['level']:.4g} "
+                f"(smallest p={item['smallest_p_value']:.4g})"
+            )
+        elif item["p_value"] is not None:
+            method = (
+                "every split counted"
+                if item["method"] == "exact"
+                else f"{item['draws']} random splits, seed {share['seed']}"
+            )
+            text += f"; p={item['p_value']:.4g} ({method})"
+        lines.append(text)
+    return lines
