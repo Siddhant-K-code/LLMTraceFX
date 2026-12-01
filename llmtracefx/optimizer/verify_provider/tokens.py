@@ -30,7 +30,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 from .._artifact_io import (
     MAX_EVIDENCE_ARTIFACT_BYTES,
@@ -53,9 +53,7 @@ from ..replay.tokenizer import (
 from ..workloads.api_verify import _resolve_path, _workload_tools
 from ..workloads.matrix import MatrixEntry, MatrixManifest
 from ..workloads.packs import resolve_workload
-
-if TYPE_CHECKING:
-    from .report import ProviderEvidence
+from .config import ProviderSpec
 
 CHAT_TEMPLATE_FILE = "chat_template.jinja"
 #: Named templates beside chat_template.jinja, one ``<name>.jinja`` each.
@@ -190,9 +188,9 @@ def _environment() -> Any:
     class TemplateNamespace(Namespace):
         """A namespace that refuses underscore names, which reach internals."""
 
-        def __init__(*args: Any, **kwargs: Any) -> None:
-            self, rest = args[0], args[1:]
-            attrs = dict(*rest, **kwargs)
+        # self is positional-only so a template can pass self= as a key.
+        def __init__(self, /, *args: Any, **kwargs: Any) -> None:
+            attrs = dict(*args, **kwargs)
             for name in attrs:
                 TemplateNamespace._check_name(name)
             Namespace.__init__(self, attrs)
@@ -469,8 +467,23 @@ def _agreement(
     return summary
 
 
+class ReportedRow(Protocol):
+    @property
+    def prompt_tokens(self) -> int | None: ...
+
+
+class ProviderRows(Protocol):
+    """What ``reconcile`` reads of the report's ``ProviderEvidence``."""
+
+    @property
+    def spec(self) -> ProviderSpec: ...
+
+    @property
+    def rows(self) -> Mapping[str, ReportedRow]: ...
+
+
 def reconcile(
-    evidence: Sequence[ProviderEvidence],
+    evidence: Sequence[ProviderRows],
     tokenizer: ChatTokenizer,
     *,
     manifest: MatrixManifest,
