@@ -468,18 +468,23 @@ def _agreement(
 
 
 class ReportedRow(Protocol):
+    """What ``reconcile`` reads of one of the report's rows."""
+
     @property
-    def prompt_tokens(self) -> int | None: ...
+    def prompt_tokens(self) -> int | None:
+        """The prompt tokens the provider reported, when it did."""
 
 
 class ProviderRows(Protocol):
     """What ``reconcile`` reads of the report's ``ProviderEvidence``."""
 
     @property
-    def spec(self) -> ProviderSpec: ...
+    def spec(self) -> ProviderSpec:
+        """The provider these rows came from."""
 
     @property
-    def rows(self) -> Mapping[str, ReportedRow]: ...
+    def rows(self) -> Mapping[str, ReportedRow]:
+        """Each trusted row, by run id."""
 
 
 def reconcile(
