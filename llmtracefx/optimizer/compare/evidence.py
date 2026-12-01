@@ -59,6 +59,7 @@ needs and tuning does not:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Sequence
@@ -68,8 +69,10 @@ from typing import Any
 
 from ..collectors.openai_api import (
     _MAX_ARTIFACT_MANIFEST_BYTES,
+    _MAX_LOGPROB_POSITIONS,
     API_EVIDENCE_SCHEMA_VERSION,
     ARTIFACT_MANIFEST_NAME,
+    MAX_TOP_LOGPROBS,
     _read_bounded_regular_file,
     artifact_set_is_complete,
 )
@@ -208,6 +211,102 @@ class DecodeSettings:
         }
 
 
+def logprob_section_digest(section: Any) -> str:
+    """A digest of an ``api_evidence.json`` logprobs section as parsed."""
+    canonical = json.dumps(section, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class LogprobSummary:
+    """What an ``api_evidence.json`` says about its logprobs, without them.
+
+    The positions are not kept. At 20 alternatives and 8192 positions they
+    take tens of megabytes per run as Python objects, and only ``compare-ab``
+    reads them, one unit at a time. ``digest`` identifies the section that
+    was validated here, so that later read can prove it got the same one.
+    """
+
+    top_logprobs: int
+    positions_seen: int
+    positions_recorded: int
+    reasoning_positions_skipped: int
+    error: str | None
+    digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "top_logprobs": self.top_logprobs,
+            "positions_seen": self.positions_seen,
+            "positions_recorded": self.positions_recorded,
+            "reasoning_positions_skipped": self.reasoning_positions_skipped,
+            "error": self.error,
+            "digest": self.digest,
+        }
+
+    @classmethod
+    def from_dict(cls, section: Any) -> LogprobSummary:
+        context = "logprobs"
+        if not isinstance(section, dict):
+            raise ApiEvidenceError(
+                f"api_evidence.json 'logprobs' must be an object, got {section!r}"
+            )
+        counts: dict[str, int] = {}
+        for key in (
+            "top_logprobs",
+            "positions_seen",
+            "positions_recorded",
+            "reasoning_positions_skipped",
+        ):
+            value = _optional_non_negative_int(
+                section, key, context=context, maximum=MAX_EXACT_TOKEN_COUNT
+            )
+            if value is None:
+                raise ApiEvidenceError(f"api_evidence.json {context}.{key} is missing")
+            counts[key] = value
+        if not 1 <= counts["top_logprobs"] <= MAX_TOP_LOGPROBS:
+            raise ApiEvidenceError(
+                f"api_evidence.json {context}.top_logprobs must be from 1 to "
+                f"{MAX_TOP_LOGPROBS}, got {counts['top_logprobs']}"
+            )
+        if counts["positions_recorded"] > _MAX_LOGPROB_POSITIONS:
+            raise ApiEvidenceError(
+                f"api_evidence.json {context} records "
+                f"{counts['positions_recorded']} positions; the collector "
+                f"records at most {_MAX_LOGPROB_POSITIONS}"
+            )
+        if counts["positions_recorded"] > counts["positions_seen"]:
+            raise ApiEvidenceError(
+                f"api_evidence.json {context} records more positions "
+                f"({counts['positions_recorded']}) than it saw "
+                f"({counts['positions_seen']})"
+            )
+        error = _optional_str(section, "error", context=context)
+        positions = section.get("positions")
+        if not isinstance(positions, list):
+            raise ApiEvidenceError(
+                f"api_evidence.json {context}.positions must be a list"
+            )
+        if len(positions) != counts["positions_recorded"]:
+            raise ApiEvidenceError(
+                f"api_evidence.json {context}.positions holds {len(positions)} "
+                f"entries but positions_recorded is {counts['positions_recorded']}"
+            )
+        if error is not None and positions:
+            raise ApiEvidenceError(
+                f"api_evidence.json {context} records an error and positions; "
+                "positions after an error cannot be aligned with the answer"
+            )
+        return cls(
+            top_logprobs=counts["top_logprobs"],
+            positions_seen=counts["positions_seen"],
+            positions_recorded=counts["positions_recorded"],
+            reasoning_positions_skipped=counts["reasoning_positions_skipped"],
+            error=error,
+            digest=logprob_section_digest(section),
+        )
+
+
 @dataclass(frozen=True)
 class ApiEvidence:
     """The parts of an ``api_evidence.json`` cross-system comparison needs."""
@@ -238,6 +337,8 @@ class ApiEvidence:
     """``(role, content_sha256)`` per message. Digests only, never text."""
     stream_rules_tripped: tuple[str, ...] = ()
     """Stream conformance rules the collector reported as tripped."""
+    logprobs: LogprobSummary | None = None
+    """Present when the run asked for per-token logprobs."""
 
     @property
     def timing_rules_tripped(self) -> tuple[str, ...]:
@@ -270,6 +371,9 @@ class ApiEvidence:
             "decode_settings": self.decode_settings.to_dict(),
             "client_ttft_ms": self.client_ttft_ms,
             "stream_rules_tripped": list(self.stream_rules_tripped),
+            # Only when present, so a run without logprobs keeps the
+            # fingerprint it had before they could be recorded.
+            **({} if self.logprobs is None else {"logprobs": self.logprobs.to_dict()}),
         }
 
     @classmethod
@@ -372,7 +476,14 @@ class ApiEvidence:
         except ValueError as exc:
             raise ApiEvidenceError(f"api_evidence.json {exc}") from exc
 
+        logprobs = (
+            None
+            if data.get("logprobs") is None
+            else LogprobSummary.from_dict(data["logprobs"])
+        )
+
         return cls(
+            logprobs=logprobs,
             schema_version=_optional_str(
                 data, "schema_version", context="api_evidence"
             ),
