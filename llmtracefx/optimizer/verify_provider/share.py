@@ -12,17 +12,25 @@ the commitment and recompute the split.
 ``report --salt-file`` asks, for each candidate, whether it did better
 against the reference on the public workloads than on the private ones.
 The statistic is the sum, over the private workloads, of the candidate's
-passes minus the reference's on the rows both answered. It is calibrated
+passes minus the reference's on the rows both graded. It is calibrated
 by the split itself: the salt was drawn at random, so if no host knew the
 split, every choice of which workloads are private was as likely as the
 one made, whatever the answers were. The one-sided p-value is the share of
 those choices whose sum is as low as the observed one. It is counted
 exactly when that is cheap and otherwise estimated from random choices
-drawn with a fresh seed that the report records. Alpha is split across
-candidates.
+drawn with a fresh seed that the report records.
 
-The test holds only if the salt was drawn once, before any answer was
-seen. Trying salts until a split looks a certain way would invalidate it,
+Provider errors and timeouts are graded as fails, so they count in that
+test. A row left without any grade (never attempted, untrustworthy or
+ungradable) drops out of it, so a second test asks the same question of
+coverage: per workload, the rows the reference graded and the candidate did
+not, one-sided for more of them on the private share. Alpha is split across
+the pass test of every candidate and the coverage test of every candidate
+that left such a row; that total is the same whichever workloads are
+private, so choosing the tests from it leaves the correction valid.
+
+The tests hold only if the salt was drawn once, before any answer was
+seen. Trying salts until a split looks a certain way would invalidate them,
 which a commitment published before the run rules out.
 """
 
@@ -83,6 +91,8 @@ class ShareVerdict(StrEnum):
     NOT_DETECTED = "not_detected"
     TOO_FEW_WORKLOADS = "too_few_workloads"
     UNSUPPORTED = "unsupported"
+    ALL_GRADED = "all_graded"
+    """Coverage only: every row the reference graded, the candidate did too."""
 
 
 # --- Salt and commitment --------------------------------------------------------
@@ -505,8 +515,8 @@ def detect_public_better(
 ) -> ShareTest:
     """Decide, at ``level``, whether the private workloads sum lower.
 
-    ``public`` and ``private`` hold one value per workload: candidate passes
-    minus reference passes over its paired rows.
+    ``public`` and ``private`` hold one value per workload, lower where the
+    candidate did worse against the reference.
     """
     if not public or not private:
         return ShareTest(ShareVerdict.UNSUPPORTED, None, None, None, None)
@@ -544,6 +554,19 @@ def _side(pairs: Sequence[tuple[bool, bool]], workloads: int) -> dict[str, Any]:
     }
 
 
+def _test_fields(test: ShareTest) -> dict[str, Any]:
+    return {
+        "p_value": None if test.p_value is None else significant(float(test.p_value)),
+        "smallest_p_value": (
+            None
+            if test.smallest_p_value is None
+            else significant(float(test.smallest_p_value))
+        ),
+        "method": test.method,
+        "draws": test.draws,
+    }
+
+
 def compare_shares(
     label: str,
     pairs_by_workload: Mapping[str, Sequence[tuple[bool, bool]]],
@@ -575,12 +598,102 @@ def compare_shares(
         "verdict": test.verdict.value,
         "public": _side(pairs(sides[False]), len(sides[False])),
         "private": _side(pairs(sides[True]), len(sides[True])),
-        "p_value": None if test.p_value is None else significant(float(test.p_value)),
-        "smallest_p_value": (
-            None
-            if test.smallest_p_value is None
-            else significant(float(test.smallest_p_value))
-        ),
-        "method": test.method,
-        "draws": test.draws,
+        **_test_fields(test),
     }
+
+
+def _left_ungraded(graded_by_workload: Mapping[str, Sequence[bool]]) -> bool:
+    return not all(all(rows) for rows in graded_by_workload.values())
+
+
+def compare_coverage(
+    graded_by_workload: Mapping[str, Sequence[bool]],
+    private: frozenset[str],
+    *,
+    level: float,
+    rng: random.Random,
+) -> dict[str, Any]:
+    """Test whether the candidate left more private rows without a grade.
+
+    ``graded_by_workload`` holds, for each row the reference graded, whether
+    the candidate graded it too.
+    """
+    sides: dict[bool, list[str]] = {True: [], False: []}
+    for name in sorted(graded_by_workload):
+        if graded_by_workload[name]:
+            sides[name in private].append(name)
+
+    def values(names: list[str]) -> list[int]:
+        return [
+            -sum(not graded for graded in graded_by_workload[name]) for name in names
+        ]
+
+    def side(names: list[str]) -> dict[str, int]:
+        rows = [graded for name in names for graded in graded_by_workload[name]]
+        return {
+            "workloads": len(names),
+            "rows": len(rows),
+            "ungraded": rows.count(False),
+        }
+
+    if not _left_ungraded(graded_by_workload):
+        test = ShareTest(ShareVerdict.ALL_GRADED, None, None, None, None)
+    else:
+        test = detect_public_better(
+            values(sides[False]), values(sides[True]), level=level, rng=rng
+        )
+    return {
+        "verdict": test.verdict.value,
+        "public": side(sides[False]),
+        "private": side(sides[True]),
+        **_test_fields(test),
+    }
+
+
+@dataclass(frozen=True)
+class CandidateRows:
+    """One candidate's rows against the reference's, by workload."""
+
+    label: str
+    pairs: Mapping[str, Sequence[tuple[bool, bool]]]
+    """(candidate, reference) passes on the rows both graded."""
+    graded: Mapping[str, Sequence[bool]]
+    """For each row the reference graded, whether the candidate did."""
+
+    @property
+    def left_ungraded(self) -> bool:
+        return _left_ungraded(self.graded)
+
+
+def check_shares(
+    candidates: Sequence[CandidateRows],
+    private: frozenset[str],
+    *,
+    alpha: float,
+    seed: int,
+) -> dict[str, Any]:
+    """Run both tests for every candidate under one Bonferroni correction.
+
+    The coverage test joins the family only for a candidate that left a row
+    ungraded. Which rows those are does not depend on the split, so under
+    the null each test's p-value stays calibrated given the family chosen.
+    """
+    tests = len(candidates) + sum(1 for rows in candidates if rows.left_ungraded)
+    level = alpha / tests
+    comparisons: list[dict[str, Any]] = []
+    for rows in candidates:
+        item = compare_shares(
+            rows.label,
+            rows.pairs,
+            private,
+            level=level,
+            rng=random.Random(f"{seed}:{rows.label}"),
+        )
+        item["coverage"] = compare_coverage(
+            rows.graded,
+            private,
+            level=level,
+            rng=random.Random(f"{seed}:{rows.label}:coverage"),
+        )
+        comparisons.append(item)
+    return {"level": level, "tests": tests, "comparisons": comparisons}

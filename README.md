@@ -2053,7 +2053,8 @@ detects a change in behaviour; it never proves which model an endpoint serves.
 chat template. `verify-provider commit`, before the run, keeps a salted share
 of the workloads private behind a published commitment, and
 `report --salt-file` then exits 2 when a candidate did better on the public
-share than on the private one.
+share than on the private one, or left more of the private share without a
+grade.
 
 `verify-provider drift --baseline-dir output/verify` compares each provider
 with itself in an earlier run and exits 2 when its pass rate changed beyond
