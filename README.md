@@ -1317,8 +1317,14 @@ against its full-precision reference; `compare-ab` does not read them yet.
   `logprobs.error` with no positions.
 - Positions that stream with reasoning deltas are counted as
   `reasoning_positions_skipped` and never recorded, because their tokens
-  spell the reasoning text. A chunk mixing reasoning and answer text ends
-  the section with an error.
+  spell the reasoning text. Positions on a chunk with no text, which SGLang
+  sends when a parser holds text back, go with the next chunk that has text,
+  or with the last one at the end of the stream.
+- The section ends with an error, rather than record positions out of line
+  with the answer, when a chunk mixes reasoning and answer text, or when an
+  answer chunk without positions follows a reasoning chunk with some. SGLang
+  puts all of a decode step's positions on its first chunk, so the answer's
+  first tokens can arrive with the end of the reasoning.
 - Values are clamped to [-9999, 0], the floor vLLM uses for `-inf`. At most
   8192 positions or 16 MiB of token text are kept; `positions_seen` counts
   the rest.

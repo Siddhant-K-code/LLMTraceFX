@@ -48,6 +48,7 @@ from llmtracefx.optimizer.collectors.openai_api import (
     APICollectionConfig,
     FinishReasonVocabulary,
     HTTPRequest,
+    LogprobPosition,
     OpenAIStreamCollectorError,
     ProviderExtensions,
     ProviderRouting,
@@ -56,6 +57,7 @@ from llmtracefx.optimizer.collectors.openai_api import (
     TransportTimeout,
     _contains_credential,
     _covers_a_credential,
+    _logprob_cost,
     _names_a_credential,
     _Redactor,
     _response_socket,
@@ -6813,3 +6815,132 @@ def test_a_cut_or_capped_section_ending_inside_the_credential_is_withheld(
     assert section["positions"] == []
     assert section["positions_seen"] == len(entries) + len(rest)
     assert prefix not in (capped.output_dir / "api_evidence.json").read_text()
+
+
+def flush_chunk(*entries: dict[str, Any]) -> bytes:
+    """An SGLang flush: entries for held-back tokens on a chunk without text."""
+    return sse(
+        {
+            "id": "chatcmpl-lp",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": None, "reasoning_content": None},
+                    "logprobs": {"content": list(entries)},
+                }
+            ],
+        }
+    )
+
+
+def test_answer_logprobs_left_on_a_reasoning_chunk_drop_the_section(
+    tmp_path: Path,
+) -> None:
+    # SGLang puts a decode step's entries on its first chunk, so the step
+    # that ends the reasoning carries the answer's first token with it.
+    config = make_config(tmp_path, top_logprobs=1)
+    answer = sse(
+        {
+            "id": "chatcmpl-lp",
+            "choices": [{"index": 0, "delta": {"content": "Hi"}, "logprobs": None}],
+        }
+    )
+    chunks = logprob_stream(
+        logprob_chunk(
+            lp("mulling", -0.1),
+            lp("</think>", -0.1),
+            lp("Hi", -0.2),
+            content="",
+            reasoning_content="mulling",
+        ),
+        answer,
+        logprob_chunk(lp(" there", -0.3)),
+    )
+
+    result, _ = run(config, chunks)
+
+    assert result.response_text == "Hi there"
+    section = persisted_logprobs(config)
+    assert "straight after a reasoning chunk" in section["error"]
+    assert section["positions"] == []
+    assert "mulling" not in (config.output_dir / "api_evidence.json").read_text()
+
+
+def test_held_back_entries_take_the_phase_of_the_next_text(tmp_path: Path) -> None:
+    config = make_config(tmp_path, top_logprobs=1)
+    chunks = logprob_stream(
+        flush_chunk(lp("<think>", -0.1)),
+        logprob_chunk(lp("plotting", -0.1), content="", reasoning_content="plotting"),
+        flush_chunk(lp("</think>", -0.1)),
+        flush_chunk(lp("Hel", -0.2)),
+        logprob_chunk(lp("lo", -0.3), content="Hello"),
+        flush_chunk(lp("!", -0.4)),
+    )
+
+    run(config, chunks)
+
+    section = persisted_logprobs(config)
+    assert section["error"] is None
+    assert section["reasoning_positions_skipped"] == 2
+    assert [position[0] for position in section["positions"]] == [
+        "</think>",
+        "Hel",
+        "lo",
+        "!",
+    ]
+    assert section["positions_seen"] == 4
+    text = (config.output_dir / "api_evidence.json").read_text()
+    assert "<think>" not in text and "plotting" not in text
+
+
+def test_held_back_entries_after_the_reasoning_are_never_persisted(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path, top_logprobs=1)
+    chunks = logprob_stream(
+        logprob_chunk(lp("Answer", -0.1)),
+        logprob_chunk(lp("a secret", -0.1), content="", reasoning_content="a secret"),
+        flush_chunk(lp(" plan", -0.2)),
+    )
+
+    run(config, chunks)
+
+    section = persisted_logprobs(config)
+    assert section["reasoning_positions_skipped"] == 2
+    assert [position[0] for position in section["positions"]] == ["Answer"]
+    assert " plan" not in (config.output_dir / "api_evidence.json").read_text()
+
+
+@pytest.mark.parametrize("limit", ["positions", "cost"])
+def test_held_back_entries_past_the_cap_keep_the_positions_a_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    import llmtracefx.optimizer.collectors.openai_api as module
+
+    small = _logprob_cost(LogprobPosition(token="a", logprob=-0.1))
+    if limit == "positions":
+        monkeypatch.setattr(module, "_MAX_LOGPROB_POSITIONS", 2)
+    else:
+        # The long held entry overflows the budget, and the short one after
+        # it would still fit, so only the cap keeps it out.
+        monkeypatch.setattr(module, "_MAX_LOGPROB_EVIDENCE_COST", 3 * small)
+    config = make_config(tmp_path, top_logprobs=1)
+    chunks = logprob_stream(
+        flush_chunk(lp("a", -0.1), lp("b", -0.2), lp("c" * 100, -0.3)),
+        logprob_chunk(lp("d", -0.4), content="abcd"),
+    )
+
+    run(config, chunks)
+
+    section = persisted_logprobs(config)
+    assert (section["positions_seen"], section["positions_recorded"]) == (4, 2)
+    assert [position[0] for position in section["positions"]] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "token", ["plain", "caf\u00e9", "\u2028", "\U0001f600" * 100, '"\\\x01']
+)
+def test_logprob_cost_bounds_the_serialized_size(token: str) -> None:
+    position = LogprobPosition(token=token, logprob=-1.0, alternatives=((token, -1.0),))
+    serialized = len(json.dumps(position.to_list()))
+    assert _logprob_cost(position) >= serialized

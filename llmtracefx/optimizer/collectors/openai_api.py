@@ -3319,9 +3319,9 @@ class LogprobEvidence:
     read block can no longer be aligned with the tokens it describes.
     ``positions_seen`` keeps counting past the recording cap, so a capped
     section says how much it left out. ``reasoning_positions_skipped``
-    counts the entries that arrived with reasoning deltas: their token
-    strings are the reasoning text, which is never persisted, so they are
-    neither recorded nor part of ``positions_seen``.
+    counts the entries that belong to the reasoning: their token strings
+    are the reasoning text, which is never persisted, so they are neither
+    recorded nor part of ``positions_seen``.
     """
 
     top_logprobs: int
@@ -3397,9 +3397,16 @@ def _parse_logprob_entry(entry: Any) -> LogprobPosition | str:
 
 
 def _logprob_cost(position: LogprobPosition) -> int:
-    """Worst-case serialized size of one position: six bytes a character."""
+    """Worst-case serialized size of one position.
+
+    ``json.dumps`` escapes at most six bytes per UTF-16 code unit, so a
+    character outside the Basic Multilingual Plane, written as a surrogate
+    pair, can cost twelve.
+    """
     strings = [position.token, *(token for token, _ in position.alternatives)]
-    return sum(len(text) * 6 + _LOGPROB_STRING_OVERHEAD for text in strings)
+    return sum(
+        len(text.encode("utf-16-le")) * 3 + _LOGPROB_STRING_OVERHEAD for text in strings
+    )
 
 
 @dataclass(frozen=True)
@@ -3567,6 +3574,16 @@ class _StreamAccumulator:
         self._logprobs_returned = False
         self.logprob_positions_seen = 0
         self.logprob_reasoning_positions = 0
+        # Entries from chunks without text, waiting for a chunk with text to
+        # say whether they belong to the reasoning or the answer. Past the
+        # recording budget only their number is kept.
+        self._logprob_pending: list[LogprobPosition] = []
+        self._logprob_pending_cost = 0
+        self._logprob_pending_overflow = 0
+        # The phase of the last chunk with text, and of the last that
+        # carried entries.
+        self._logprob_text_phase: str | None = None
+        self._logprob_entries_phase: str | None = None
         self.tool_call_delta_count = 0
         self.tool_call_characters = 0
         self.finish_reasons = finish_reasons or FinishReasonVocabulary()
@@ -4134,52 +4151,137 @@ class _StreamAccumulator:
         tokens they describe. Past the recording cap entries are still read
         and counted, so a malformed tail is still caught.
 
-        Entries that arrive with a reasoning delta spell the reasoning text,
-        so they are only counted. A chunk carrying both reasoning and answer
-        text cannot be split between them, so it ends the section.
+        Entries belong to the text of the chunk that carries them, and those
+        on a reasoning chunk spell the reasoning, so they are only counted.
+        Servers do not always keep the two aligned:
+
+        * A chunk without text (SGLang sends one when a parser holds a
+          step's text back) takes the phase of the next chunk with text, or
+          at the end of the stream the phase of the last.
+        * A chunk with reasoning and answer text together cannot be split
+          between them, so it ends the section.
+        * SGLang puts a whole step's entries on the step's first chunk, so a
+          step that closes the reasoning and opens the answer leaves the
+          answer's first tokens on the reasoning chunk. An answer chunk
+          without entries straight after a reasoning chunk with them is that
+          case, and ends the section rather than record shifted positions.
         """
-        if raw is None or self._logprob_error is not None:
+        if self._logprob_error is not None:
             return
+        entries = self._logprob_entries(raw)
+        if entries is None:
+            return
+        if reasoning and answer:
+            self._logprob_failed(
+                "a stream chunk carried reasoning and answer text together, "
+                "so its logprobs cannot be kept apart from the reasoning"
+            )
+            return
+        if not reasoning and not answer:
+            self._hold_logprobs(entries)
+            return
+        pending, overflow = self._take_pending_logprobs()
+        carried = bool(pending or overflow or entries)
+        if reasoning:
+            self._logprob_text_phase = "reasoning"
+            if carried:
+                self._logprob_entries_phase = "reasoning"
+            self.logprob_reasoning_positions += len(pending) + overflow + len(entries)
+            return
+        self._logprob_text_phase = "answer"
+        if not carried:
+            if self._logprob_entries_phase == "reasoning":
+                self._logprob_failed(
+                    "an answer chunk arrived without logprobs straight after a "
+                    "reasoning chunk carried some, so the answer's first tokens "
+                    "were reported with the reasoning"
+                )
+            return
+        self._logprob_entries_phase = "answer"
+        self._record_answer_logprobs(pending, overflow, entries)
+
+    def _logprob_entries(self, raw: Any) -> list[LogprobPosition] | None:
+        """One chunk's parsed entries, or None once the section has failed."""
+        if raw is None:
+            return []
         if not isinstance(raw, dict):
             self._logprob_failed("a stream chunk's 'logprobs' is not a JSON object")
-            return
+            return None
         content = raw.get("content")
         if content is None:
-            return
+            return []
         if not isinstance(content, list):
             self._logprob_failed("a stream chunk's 'logprobs.content' is not a list")
-            return
-        if reasoning:
-            if answer and content:
-                self._logprob_failed(
-                    "a stream chunk carried reasoning and answer text together, "
-                    "so its logprobs cannot be kept apart from the reasoning"
-                )
-                return
-            self.logprob_reasoning_positions += len(content)
-            return
-        self._logprobs_returned = True
+            return None
+        entries: list[LogprobPosition] = []
         for entry in content:
             parsed = _parse_logprob_entry(entry)
             if isinstance(parsed, str):
                 self._logprob_failed(f"a 'logprobs.content' entry {parsed}")
-                return
-            self.logprob_positions_seen += 1
-            if self._logprob_capped:
-                continue
-            cost = _logprob_cost(parsed)
+                return None
+            entries.append(parsed)
+        return entries
+
+    def _hold_logprobs(self, entries: Sequence[LogprobPosition]) -> None:
+        # Held within what the section could still record, so holding them
+        # costs no more memory than recording them would.
+        for position in entries:
+            cost = _logprob_cost(position)
             if (
-                len(self._logprob_positions) >= _MAX_LOGPROB_POSITIONS
-                or self._logprob_cost + cost > _MAX_LOGPROB_EVIDENCE_COST
+                self._logprob_capped
+                or self._logprob_pending_overflow
+                or len(self._logprob_positions) + len(self._logprob_pending)
+                >= _MAX_LOGPROB_POSITIONS
+                or self._logprob_cost + self._logprob_pending_cost + cost
+                > _MAX_LOGPROB_EVIDENCE_COST
             ):
-                self._logprob_capped = True
+                self._logprob_pending_overflow += 1
                 continue
-            self._logprob_cost += cost
-            self._logprob_positions.append(parsed)
+            self._logprob_pending_cost += cost
+            self._logprob_pending.append(position)
+
+    def _take_pending_logprobs(self) -> tuple[list[LogprobPosition], int]:
+        pending, overflow = self._logprob_pending, self._logprob_pending_overflow
+        self._logprob_pending = []
+        self._logprob_pending_cost = 0
+        self._logprob_pending_overflow = 0
+        return pending, overflow
+
+    def _record_answer_logprobs(
+        self,
+        pending: Sequence[LogprobPosition],
+        overflow: int,
+        entries: Sequence[LogprobPosition],
+    ) -> None:
+        self._logprobs_returned = True
+        for position in pending:
+            self._record_logprob(position)
+        if overflow:
+            # The held entries past the budget come before ``entries``, so
+            # recording stops here to keep the positions a prefix.
+            self.logprob_positions_seen += overflow
+            self._logprob_capped = True
+        for position in entries:
+            self._record_logprob(position)
+
+    def _record_logprob(self, position: LogprobPosition) -> None:
+        self.logprob_positions_seen += 1
+        if self._logprob_capped:
+            return
+        cost = _logprob_cost(position)
+        if (
+            len(self._logprob_positions) >= _MAX_LOGPROB_POSITIONS
+            or self._logprob_cost + cost > _MAX_LOGPROB_EVIDENCE_COST
+        ):
+            self._logprob_capped = True
+            return
+        self._logprob_cost += cost
+        self._logprob_positions.append(position)
 
     def _logprob_failed(self, message: str) -> None:
         self._logprob_error = message
         self._logprob_positions = []
+        self._take_pending_logprobs()
 
     def logprobs(self, *, force_boundary: bool = False) -> LogprobEvidence | None:
         """The logprobs section, or None when the request did not ask.
@@ -4193,6 +4295,13 @@ class _StreamAccumulator:
         """
         if self._top_logprobs is None:
             return None
+        if self._logprob_error is None:
+            # Entries still held go with the last text the stream sent.
+            pending, overflow = self._take_pending_logprobs()
+            if self._logprob_text_phase != "answer":
+                self.logprob_reasoning_positions += len(pending) + overflow
+            elif pending or overflow:
+                self._record_answer_logprobs(pending, overflow, ())
         error = self._logprob_error
         if (
             error is None
