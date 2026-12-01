@@ -307,6 +307,23 @@ class LogprobSummary:
         )
 
 
+def _server_reported_normalized(section: Any) -> dict[str, Any]:
+    if section is None:
+        return {}
+    if not isinstance(section, dict):
+        raise ApiEvidenceError(
+            "api_evidence.json 'server_reported' must be an object or absent"
+        )
+    normalized = section.get("normalized")
+    if normalized is None:
+        return {}
+    if not isinstance(normalized, dict):
+        raise ApiEvidenceError(
+            "api_evidence.json server_reported.normalized must be an object"
+        )
+    return normalized
+
+
 @dataclass(frozen=True)
 class ApiEvidence:
     """The parts of an ``api_evidence.json`` cross-system comparison needs."""
@@ -339,6 +356,19 @@ class ApiEvidence:
     """Stream conformance rules the collector reported as tripped."""
     logprobs: LogprobSummary | None = None
     """Present when the run asked for per-token logprobs."""
+    generation_window_ms: float | None = None
+    """Client-observed window from the first generated event to the last."""
+    provider_completion_tokens_per_second: float | None = None
+    """Provider-reported completion tokens over ``generation_window_ms``.
+
+    The collector writes this only when every stream validity check passed
+    (usage present, reasoning accounted for, at least two generated events),
+    so its presence is what makes the window usable as a decode time.
+    """
+    draft_tokens: int | None = None
+    """Draft tokens the server proposed (``server_reported.normalized``)."""
+    accepted_draft_tokens: int | None = None
+    """Draft tokens the server accepted (``server_reported.normalized``)."""
 
     @property
     def timing_rules_tripped(self) -> tuple[str, ...]:
@@ -374,6 +404,20 @@ class ApiEvidence:
             # Only when present, so a run without logprobs keeps the
             # fingerprint it had before they could be recorded.
             **({} if self.logprobs is None else {"logprobs": self.logprobs.to_dict()}),
+            # Same reason: each joins only when the sidecar recorded it.
+            **{
+                name: value
+                for name, value in (
+                    ("generation_window_ms", self.generation_window_ms),
+                    (
+                        "provider_completion_tokens_per_second",
+                        self.provider_completion_tokens_per_second,
+                    ),
+                    ("draft_tokens", self.draft_tokens),
+                    ("accepted_draft_tokens", self.accepted_draft_tokens),
+                )
+                if value is not None
+            },
         }
 
     @classmethod
@@ -482,8 +526,39 @@ class ApiEvidence:
             else LogprobSummary.from_dict(data["logprobs"])
         )
 
+        stream_statistics = data.get("statistics")
+        if stream_statistics is None:
+            stream_statistics = {}
+        if not isinstance(stream_statistics, dict):
+            raise ApiEvidenceError("api_evidence.json 'statistics' must be an object")
+        normalized = _server_reported_normalized(data.get("server_reported"))
+
         return cls(
             logprobs=logprobs,
+            generation_window_ms=_optional_finite_float(
+                stream_statistics,
+                "generation_window_ms",
+                context="statistics",
+                minimum=0.0,
+            ),
+            provider_completion_tokens_per_second=_optional_finite_float(
+                stream_statistics,
+                "provider_completion_tokens_per_second",
+                context="statistics",
+                minimum=0.0,
+            ),
+            draft_tokens=_optional_non_negative_int(
+                normalized,
+                "draft_tokens",
+                context="server_reported.normalized",
+                maximum=MAX_EXACT_TOKEN_COUNT,
+            ),
+            accepted_draft_tokens=_optional_non_negative_int(
+                normalized,
+                "accepted_draft_tokens",
+                context="server_reported.normalized",
+                maximum=MAX_EXACT_TOKEN_COUNT,
+            ),
             schema_version=_optional_str(
                 data, "schema_version", context="api_evidence"
             ),

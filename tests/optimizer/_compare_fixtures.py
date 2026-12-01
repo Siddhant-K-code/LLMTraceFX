@@ -74,6 +74,8 @@ def api_evidence_payload(
     system_prompt_hash: str | None = None,
     messages: list[dict[str, Any]] | None = None,
     stream_conformance: dict[str, Any] | None = None,
+    statistics: dict[str, Any] | None = None,
+    server_reported: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the subset of ``api_evidence.json`` the compare loader reads."""
     request_parameters: dict[str, Any] = {}
@@ -145,7 +147,7 @@ def api_evidence_payload(
             "provenance": MetricProvenance.MEASURED_WALL_CLOCK.value,
             "first_content_token_offset_ms": first_content_token_offset_ms,
         },
-        "statistics": {},
+        "statistics": {} if statistics is None else statistics,
         "reasoning_content_returned": reasoning_tokens is not None,
         "reasoning_text_persisted": False,
         **(
@@ -153,6 +155,7 @@ def api_evidence_payload(
             if stream_conformance is None
             else {"stream_conformance": stream_conformance}
         ),
+        **({} if server_reported is None else {"server_reported": server_reported}),
     }
 
 
@@ -185,6 +188,9 @@ def write_run(
     total_ms: float | None = 4200.0,
     total_provenance: MetricProvenance = MetricProvenance.MEASURED_WALL_CLOCK,
     prefill_ms: float | None = 310.0,
+    decode_ms: float | None = None,
+    generated_tokens: int | None = 400,
+    speculative: SpeculativeDecodingInfo | None = None,
     peak_bytes: float | None = 9 * 1024**3,
     success: bool = True,
     quality_score: float | None = 1.0,
@@ -258,13 +264,22 @@ def write_run(
                 repetition_index=repetition_index,
                 seed=seed,
             ),
-            tokens=TokenCounts(input_tokens=1000, generated_tokens=400),
+            tokens=TokenCounts(input_tokens=1000, generated_tokens=generated_tokens),
             timing=TimingMetrics(
                 prefill=(
                     None
                     if prefill_ms is None
                     else Measurement(
                         value=prefill_ms,
+                        provenance=MetricProvenance.MEASURED_NATIVE,
+                        unit="ms",
+                    )
+                ),
+                decode=(
+                    None
+                    if decode_ms is None
+                    else Measurement(
+                        value=decode_ms,
                         provenance=MetricProvenance.MEASURED_NATIVE,
                         unit="ms",
                     )
@@ -277,7 +292,11 @@ def write_run(
                     )
                 ),
             ),
-            speculative=SpeculativeDecodingInfo(enabled=False),
+            speculative=(
+                SpeculativeDecodingInfo(enabled=False)
+                if speculative is None
+                else speculative
+            ),
             memory=MemoryMetrics(
                 peak=(
                     None
@@ -391,6 +410,8 @@ def write_api_run(
     quality_score: float | None = 1.0,
     write_run_seal: bool = True,
     stream_conformance: dict[str, Any] | None = None,
+    statistics: dict[str, Any] | None = None,
+    server_reported: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> Path:
     """Write one synthetic hosted-API run, sidecar and run seal included."""
@@ -438,6 +459,8 @@ def write_api_run(
             reasoning_tokens=reasoning_tokens,
             first_content_token_offset_ms=first_content_token_offset_ms,
             stream_conformance=stream_conformance,
+            statistics=statistics,
+            server_reported=server_reported,
         ),
         **kwargs,
     )
