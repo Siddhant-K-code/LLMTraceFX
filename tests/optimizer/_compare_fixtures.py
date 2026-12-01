@@ -205,6 +205,8 @@ def write_run(
     corrupt_final_record: bool = False,
     reason: str | None = None,
     engine: EngineConfigInfo | None = None,
+    started_at: str | None = None,
+    ended_at: str | None = None,
 ) -> Path:
     """Write one synthetic run under ``results_dir/runs/<run_id>/``.
 
@@ -233,7 +235,8 @@ def write_run(
         final_record_path = run_dir / "final_record.json"
         record = ExperimentRecord(
             run_id=run_id,
-            started_at=utc_now_iso(),
+            started_at=utc_now_iso() if started_at is None else started_at,
+            ended_at=ended_at,
             platform=PlatformInfo(
                 os_name="Darwin",
                 os_version="26.0",

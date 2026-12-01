@@ -11,6 +11,7 @@ from enum import StrEnum
 from typing import Any
 
 from ..verify_provider.stats import significant
+from .report import TtftBasis
 
 
 class Metric(StrEnum):
@@ -19,6 +20,10 @@ class Metric(StrEnum):
     TTFT = "ttft"
     TPOT = "tpot"
     """Time per output token; only with ``--speculative``."""
+    FIRST_TTFT = "first_ttft"
+    """Time to first token on a unit's first run per side; ``--kv-cache``."""
+    REPEAT_TTFT = "repeat_ttft"
+    """Time to first token on a unit's later runs per side; ``--kv-cache``."""
 
 
 class AbVerdict(StrEnum):
@@ -71,3 +76,29 @@ class MetricResult:
             "basis": self.basis,
             "notes": list(self.notes),
         }
+
+
+@dataclass(frozen=True)
+class MetricSamples:
+    """Balanced per-pair samples for one metric, before any statistic."""
+
+    metric: Metric
+    pairs: tuple[tuple[list[float], list[float]], ...]
+    runs_used: dict[str, int]
+    runs_dropped_to_balance: dict[str, int]
+    runs_not_usable: dict[str, int]
+    basis: str | None
+    unsupported_reason: str | None
+
+
+def ttft_basis(bases: set[TtftBasis]) -> tuple[str | None, str | None]:
+    """The one basis a TTFT test may use, or why there is none."""
+    if len(bases) > 1:
+        return None, (
+            "the runs measure time to first token in different ways (a local "
+            "prefill on one, a client-observed stream offset on another), and "
+            "those are different quantities"
+        )
+    if bases:
+        return next(iter(bases)).value, None
+    return None, None

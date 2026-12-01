@@ -1211,8 +1211,8 @@ their named fields; accept `execution_config_hash` to rely on those alone.
 Each metric gets an exact two-sided sign test over pairs, at `--alpha`
 (default 0.05) split evenly across the metrics that have data, plus the
 logprob test when both sides recorded logprobs (see "Per-token logprobs"
-below) and two tests with `--speculative` (see "Speculative decoding"
-below). A pair counts
+below), two tests with `--speculative` (see "Speculative decoding"
+below) and three with `--kv-cache` (see "KV cache" below). A pair counts
 once however many runs it has, and each side contributes the same number of
 runs to it (extra runs are dropped in a fixed order and counted in the
 report). The output states the fewest pairs that can reach significance;
@@ -1473,6 +1473,85 @@ Limits:
   between events.
 - Acceptance rate and accepted share answer different questions. A deeper
   draft can raise the share while lowering the rate.
+
+##### KV cache
+
+`compare-ab --kv-cache` asks whether a change moved the first run of a
+prompt, the runs after it, or both. A prefix cache makes the second request
+for a prompt cheaper than the first, so a unit that ran several times per
+side mixes two populations. Pooling them hides a change that leaves the
+first run alone and speeds every later one, such as a larger cache or a
+host memory tier.
+
+Each unit's runs on a side are ordered by their recorded start time. The
+earliest is the first sight; the rest are repeats. Three tests follow:
+
+- `first_ttft`: time to first token on the first sight, as a median B/A
+  ratio with the same sign test as the other metrics;
+- `repeat_ttft`: the same on the repeats. Repeats are matched by position
+  before any run is filtered. With three runs of a unit on A and two on B,
+  only the second run on each side is compared and A's third counts as
+  dropped to balance. A later run never stands in for a failed one;
+- `repeat_reuse`: the share of the prompt the server reported as cached
+  (`cached_prompt_tokens` over `prompt_tokens`), pooled over the matched
+  repeats of each unit and side, as the median B minus A difference.
+
+| `repeat_reuse` verdict | Meaning |
+|---|---|
+| `a_higher`, `b_higher` | That side's repeats reuse a significantly larger share of the prompt |
+| `no_difference_detected` | Neither direction is significant |
+| `unsupported` | No unit has a repeat with both counts on both sides; `runs_not_usable` says why, per side |
+| `inconclusive` | The pre-check is not `clean` |
+
+The reuse sign test keeps tied units. Two sides often reuse exactly the
+same share, and dropping those ties would test a different question: 8
+units up and 24 unchanged have a median difference of zero, yet 8 of 8 is
+significant on its own.
+
+Only the start time orders runs. The run id and the results directory never
+break a tie, since neither says which request reached the server first. A
+unit is left out of all three tests, and named in `notes`, when a start or
+end time on either side has no time zone or cannot be read, when two of its
+runs started at the same instant, or when one started before another ended.
+A failed run keeps its place: it may still have shown the server the
+prompt, so the run after it is a repeat.
+
+`--kv-cache` adds the three tests to the `--alpha` split whether or not the
+runs carry the evidence, so the split is fixed before anything is compared.
+With three metrics at 0.05, each of the six tests gets 0.05/6 and a verdict
+needs at least 8 pairs; with `--speculative` as well, 9. The verdicts never
+change the exit code. Without `--kv-cache` the report's `kv_cache` is
+`null`, and its `notes` say when some unit ran more than once and reported
+cached tokens.
+
+For each side the report also describes the first-sight and repeat runs:
+how many failed, the median time to first token, the pooled cached share,
+and the median over units of repeat over first-sight time to first token.
+SGLang with HiCache reports where cached tokens came from
+(`cached_tokens_details`); the report sums them over the repeats by tier
+(`device`, `host`, `storage`) and names the storage backend.
+
+First sight is not the same as a cold cache. Nothing recorded shows the
+cache was empty, so the strata are named for the order the runs came in.
+To make the first sight cold:
+
+1. Reset the cache before each side: restart the server, or call
+   `POST /flush_cache` on SGLang or `POST /reset_prefix_cache` on vLLM
+   (started with `VLLM_SERVER_DEV_MODE=1`).
+2. Run each side as one block, A then B, one request at a time. The report
+   notes every endpoint where A's runs and B's runs overlap in time, since
+   one side may have warmed the cache for the other.
+
+Limits:
+
+- Units that share a cache are not independent. A common system prompt
+  cached by one unit speeds the next. Read p-values as conditional on the
+  workload and the order it ran in.
+- Hosted APIs report cached tokens on their own terms. A provider that
+  caches only long prefixes reports zero for short prompts on both sides.
+- A unit that ran once per side has a first sight and no repeats, so
+  `repeat_ttft` and `repeat_reuse` need two or more runs of each unit per
+  side.
 
 ### Optimize an approved path
 

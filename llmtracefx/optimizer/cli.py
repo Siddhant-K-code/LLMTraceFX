@@ -2383,6 +2383,7 @@ def _cmd_compare_ab(args: argparse.Namespace) -> int:
             min_speedup=(
                 DEFAULT_MIN_SPEEDUP if args.min_speedup is None else args.min_speedup
             ),
+            kv_cache=args.kv_cache,
         )
     except AbInputError as exc:
         print(f"Invalid compare-ab input: {exc}", file=sys.stderr)
@@ -5021,8 +5022,9 @@ def build_parser() -> argparse.ArgumentParser:
             "context tier, checks that only the declared settings differ "
             "between the sides, then gives a sign-test verdict per metric "
             "(pass rate, total latency, time to first token, and with "
-            "--speculative time per output token and draft acceptance). Exit "
-            "0 when the pre-check is clean, 2 when it is not, 1 on bad input."
+            "--speculative time per output token and draft acceptance, and "
+            "with --kv-cache first-sight and repeat runs apart). Exit 0 when "
+            "the pre-check is clean, 2 when it is not, 1 on bad input."
         ),
     )
     compare_ab_parser.add_argument(
@@ -5074,8 +5076,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Family-wise significance level, split evenly across the "
             "metrics that have data, the logprob test when both sides "
-            "requested logprobs, and the two --speculative tests when given "
-            "(default: 0.05)"
+            "requested logprobs, the two --speculative tests and the three "
+            "--kv-cache tests when given (default: 0.05)"
         ),
     )
     compare_ab_parser.add_argument(
@@ -5099,6 +5101,18 @@ def build_parser() -> argparse.ArgumentParser:
             "more drafts should show: the flag reads acceptance_without_speedup "
             "only when the interval rules out a speedup this large (default: "
             "0.05, between 0 and 1)"
+        ),
+    )
+    compare_ab_parser.add_argument(
+        "--kv-cache",
+        action="store_true",
+        help=(
+            "Also split each unit's runs per side by start time into its "
+            "first sight and its repeats, and test time to first token on "
+            "each and the cached share of the prompt on the repeats. Reset "
+            "the cache before each side and run each side as one block, or "
+            "first sight is not a cold cache. Adds three tests to the "
+            "Bonferroni family; the exit code is unchanged."
         ),
     )
     compare_ab_parser.add_argument(

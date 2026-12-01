@@ -43,8 +43,18 @@ from ..verify_provider.stats import (
     two_sided_sign_test,
 )
 from ..workloads.verify import RowStatus
-from .ab_result import AbVerdict, Metric, MetricResult
+from .ab_result import AbVerdict, Metric, MetricResult, MetricSamples, ttft_basis
 from .evidence import CompareEvidenceError, SystemRun, load_comparison_evidence
+from .kv_cache import FAMILY_SLOTS as KV_FAMILY_SLOTS
+from .kv_cache import (
+    KvCacheResult,
+    compare_kv_cache,
+    first_ttft_samples,
+    format_kv_cache_lines,
+    plan_kv,
+    repeat_cache_seen,
+    repeat_ttft_samples,
+)
 from .logprobs import (
     LogprobResult,
     compare_logprobs,
@@ -657,23 +667,10 @@ def min_pairs_for_significance(alpha: float) -> int:
     return trials
 
 
-@dataclass(frozen=True)
-class _MetricSamples:
-    """Balanced per-pair samples for one metric, before any statistic."""
-
-    metric: Metric
-    pairs: tuple[tuple[list[float], list[float]], ...]
-    runs_used: dict[str, int]
-    runs_dropped_to_balance: dict[str, int]
-    runs_not_usable: dict[str, int]
-    basis: str | None
-    unsupported_reason: str | None
-
-
 def _samples(
     metric: Metric,
     pairs: Mapping[PairKey, tuple[Sequence[SystemRun], Sequence[SystemRun]]],
-) -> _MetricSamples:
+) -> MetricSamples:
     balanced: list[tuple[list[float], list[float]]] = []
     used = {"a": 0, "b": 0}
     dropped = {"a": 0, "b": 0}
@@ -710,18 +707,10 @@ def _samples(
     basis: str | None = None
     reason: str | None = None
     if metric is Metric.TTFT:
-        all_bases = bases["a"] | bases["b"]
-        if len(all_bases) > 1:
-            reason = (
-                "the runs measure time to first token in different ways (a local "
-                "prefill on one, a client-observed stream offset on another), and "
-                "those are different quantities"
-            )
-        elif all_bases:
-            basis = next(iter(all_bases)).value
+        basis, reason = ttft_basis(bases["a"] | bases["b"])
     if reason is None and not balanced:
         reason = "no pair has a usable run on both sides"
-    return _MetricSamples(
+    return MetricSamples(
         metric=metric,
         pairs=tuple(balanced),
         runs_used=used,
@@ -733,7 +722,7 @@ def _samples(
 
 
 def _evaluate(
-    samples: _MetricSamples, *, alpha_per_metric: float, attributable: bool
+    samples: MetricSamples, *, alpha_per_metric: float, attributable: bool
 ) -> MetricResult:
     notes: list[str] = []
     if samples.unsupported_reason is not None:
@@ -866,6 +855,8 @@ _ESTIMATE_KIND = {
     Metric.TOTAL_LATENCY: "median_ratio_b_over_a",
     Metric.TTFT: "median_ratio_b_over_a",
     Metric.TPOT: "median_ratio_b_over_a",
+    Metric.FIRST_TTFT: "median_ratio_b_over_a",
+    Metric.REPEAT_TTFT: "median_ratio_b_over_a",
 }
 
 
@@ -949,6 +940,7 @@ class AbReport:
     engine: EngineCoverage
     logprobs: LogprobResult | None = None
     speculative: SpeculativeResult | None = None
+    kv_cache: KvCacheResult | None = None
     notes: tuple[str, ...] = ()
 
     @property
@@ -984,6 +976,7 @@ class AbReport:
             "speculative": (
                 None if self.speculative is None else self.speculative.to_dict()
             ),
+            "kv_cache": None if self.kv_cache is None else self.kv_cache.to_dict(),
             "notes": list(self.notes),
         }
 
@@ -1037,6 +1030,7 @@ def compare_ab(
     alpha: float = DEFAULT_ALPHA,
     speculative: bool = False,
     min_speedup: float = DEFAULT_MIN_SPEEDUP,
+    kv_cache: bool = False,
 ) -> AbReport:
     """Pair A with B by task, check what differs, then test each metric."""
     if not 0 < alpha < 0.5:
@@ -1311,13 +1305,15 @@ def compare_ab(
     samples = [_samples(metric, pairs) for metric in _CORE_METRICS]
     # Whether the logprob test joins the family depends on how the runs were
     # collected, never on what they returned, so the split is fixed before
-    # anything is compared. The speculative tests join whenever they are
-    # asked for, for the same reason.
+    # anything is compared. The speculative and KV cache tests join whenever
+    # they are asked for, for the same reason.
     logprobs_in_family = logprobs_requested(pairs)
     supported = sum(1 for item in samples if item.unsupported_reason is None)
     supported += logprobs_in_family
     if speculative:
         supported += FAMILY_SLOTS
+    if kv_cache:
+        supported += KV_FAMILY_SLOTS
     alpha_per_metric = alpha / max(supported, 1)
     attributable = status is PrecheckStatus.CLEAN
     metrics = tuple(
@@ -1331,7 +1327,7 @@ def compare_ab(
         used, dropped, not_usable = cohort.tpot_counts()
         basis, reason = cohort.tpot_basis()
         tpot = _evaluate(
-            _MetricSamples(
+            MetricSamples(
                 metric=Metric.TPOT,
                 pairs=cohort.tpot_pairs(),
                 runs_used=used,
@@ -1358,6 +1354,36 @@ def compare_ab(
                 f"{seen} paired run(s) show speculative decoding (draft counters "
                 "or a draft model); give --speculative to test draft acceptance "
                 "against time per output token"
+            )
+    kv_result: KvCacheResult | None = None
+    if kv_cache:
+        plan = plan_kv(pairs)
+        kv_result = compare_kv_cache(
+            plan,
+            pairs,
+            first_ttft=_evaluate(
+                first_ttft_samples(plan, ttft=_ttft_value),
+                alpha_per_metric=alpha_per_metric,
+                attributable=attributable,
+            ),
+            repeat_ttft=_evaluate(
+                repeat_ttft_samples(plan, ttft=_ttft_value),
+                alpha_per_metric=alpha_per_metric,
+                attributable=attributable,
+            ),
+            ttft=_ttft_value,
+            timed=_timed,
+            alpha=alpha_per_metric,
+            attributable=attributable,
+            interval=median_interval,
+        )
+    else:
+        repeated = repeat_cache_seen(pairs)
+        if repeated:
+            notes.append(
+                f"{repeated} unit(s) ran more than once on a side and some of "
+                "their runs reported cached prompt tokens; give --kv-cache to "
+                "test first-sight and repeat runs separately"
             )
     logprobs = (
         compare_logprobs(
@@ -1430,6 +1456,7 @@ def compare_ab(
         engine=engine_summary,
         logprobs=logprobs,
         speculative=speculative_result,
+        kv_cache=kv_result,
         notes=tuple(notes),
     )
 
@@ -1566,6 +1593,20 @@ def format_ab_text(report: AbReport, *, explain: bool = False) -> str:
                 report.speculative,
                 tpot_lines=_metric_lines(
                     report.speculative.tpot, confidence=confidence, explain=explain
+                ),
+                confidence=confidence,
+            )
+        )
+    if report.kv_cache is not None:
+        lines.append("")
+        lines.extend(
+            format_kv_cache_lines(
+                report.kv_cache,
+                first_lines=_metric_lines(
+                    report.kv_cache.first_ttft, confidence=confidence, explain=explain
+                ),
+                repeat_lines=_metric_lines(
+                    report.kv_cache.repeat_ttft, confidence=confidence, explain=explain
                 ),
                 confidence=confidence,
             )
