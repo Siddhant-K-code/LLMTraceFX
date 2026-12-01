@@ -105,6 +105,7 @@ from .compare.report import (
 from .compare.report_html import render_compare_report_html
 from .compare.speculative import DEFAULT_MIN_SPEEDUP
 from .doctor.speculative import diagnose_speculative_regression
+from .engine_audit.cli import add_audit_engine_parser
 from .export import (
     ExportError,
     PerfettoProtoTrace,
@@ -4150,6 +4151,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_replay_parser(subparsers)
     add_verify_provider_parser(subparsers)
+    add_audit_engine_parser(subparsers)
 
     native_mtp_parser = subparsers.add_parser(
         "native-mtp",

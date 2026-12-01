@@ -2472,6 +2472,29 @@ runs both weekly and opens an issue on a change. See
 [`docs/verify-provider.md`](docs/verify-provider.md) for the providers file,
 the statistics, resume, the private share, drift and changepoint.
 
+### Audit what a local engine silently changes
+
+`audit-engine` checks whether a local engine does what a request asks
+without saying otherwise: that the model runs with the requested context,
+that a repeated prompt is read from the prompt cache, that a prompt which
+fits is evaluated whole, and that one which does not fit is refused rather
+than cut:
+
+```bash
+uv run llmtracefx-optimizer audit-engine \
+  --engine ollama --model qwen2.5:0.5b --num-ctx 2048 \
+  --output-dir output/engine-audit
+```
+
+Prompts are sized from the engine's own prompt-token counts, and the prompt
+cache is judged by the client's time to first token. Each claim is
+`observed`, `not_observed`, `inconclusive` or `unsupported`, with a remedy
+where one exists; the command exits 2 when any claim was `not_observed`. On
+Ollama 0.35.1, a prompt longer than `num_ctx` is cut to about half the
+context with HTTP 200 unless the request sends `truncate: false`. Ollama is
+supported now. See [`docs/engine-audit.md`](docs/engine-audit.md) for the
+probes, thresholds and report.
+
 ## Perf gate in CI
 
 Commit baseline `record.json` files for a workload, produce candidate records
@@ -2576,7 +2599,8 @@ The console scripts below come from `pyproject.toml`.
 Under `llmtracefx-optimizer`, the per-backend collectors are `collect-mlx`,
 `collect-api` and `collect-ollama`, and the load sweeps are `sweep-api`,
 `sweep-llama-cpp`, `sweep-mlx` and `sweep-ollama`. `verify-provider` compares
-providers that serve one model.
+providers that serve one model, and `audit-engine` checks what a local engine
+silently changes.
 
 Use `uv run llmtracefx-optimizer --help`,
 `uv run llmtracefx-cache-audit --help`, and
