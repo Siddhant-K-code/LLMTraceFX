@@ -108,14 +108,18 @@ nvml = [
 ]
 
 # Hugging Face `tokenizers` for `replay plan|run --tokenizer`, which makes
-# synthetic prompt lengths exact in a named tokenizer. Optional: nothing
-# imports it at module scope and `replay` refuses `--tokenizer` with an
-# install hint when it is missing. `huggingface-hub` is listed because the
-# replay code imports it directly to fetch `tokenizer.json` by repo id.
+# synthetic prompt lengths exact in a named tokenizer, and for
+# `verify-provider report --tokenizer`, which counts each row's prompt
+# through the model's chat template. Optional: nothing imports these at
+# module scope and both commands refuse `--tokenizer` with an install hint
+# when they are missing. `huggingface-hub` is listed because the code
+# imports it directly to fetch files by repo id; `jinja2` renders chat
+# templates, and 3.1.6 is the first release without known sandbox escapes.
 # Install it with `uv sync --extra tokenizer`.
 tokenizer = [
     "tokenizers>=0.19.0",
     "huggingface-hub>=0.23.0",
+    "jinja2>=3.1.6",
 ]
 
 dev = [
@@ -135,6 +139,7 @@ test = [
     "pytest-cov>=4.0.0",
     "httpx>=0.24.0",
     "pyyaml>=6.0",
+    "jinja2>=3.1.6",
 ]
 
 mlx = [

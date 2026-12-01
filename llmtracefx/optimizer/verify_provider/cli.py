@@ -10,7 +10,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from ...extras import extra_install_hint
 from ..collectors._shared import atomic_write_text
+from ..replay.tokenizer import TokenizerError
 from ..workloads.matrix import (
     DECODE_MODE_AUTOREGRESSIVE,
     MatrixManifest,
@@ -49,6 +51,7 @@ from .run import (
     plan_verification,
     total_cost_upper_bound,
 )
+from .tokens import ChatTokenizer, load_chat_tokenizer
 
 PLAN_NAME = "verify_plan.json"
 _PROG = "llmtracefx-optimizer verify-provider"
@@ -191,6 +194,25 @@ def add_verify_provider_parser(subparsers: Any) -> argparse.ArgumentParser:
             f"equivalent; choose it before the run. Default {DEFAULT_MARGIN}"
         ),
     )
+    report.add_argument(
+        "--tokenizer",
+        default=None,
+        help=(
+            "Set each provider's reported prompt tokens beside this "
+            "tokenizer's count of the same messages through its chat "
+            "template: a Hugging Face repo id (fetched from the Hub), a "
+            "tokenizer.json file, or a directory holding one and the "
+            f"template. Needs the optional extra: {extra_install_hint('tokenizer')}"
+        ),
+    )
+    report.add_argument(
+        "--tokenizer-revision",
+        default=None,
+        help=(
+            "Branch, tag or commit for a --tokenizer repo id. The resolved "
+            "commit and the file hashes are recorded either way."
+        ),
+    )
     report.add_argument("--json", action="store_true", help="Print the report as JSON")
     report.set_defaults(func=_cmd_report)
 
@@ -329,6 +351,14 @@ def _load(
                 if getattr(args, "history_dir", None) is not None
                 else {}
             ),
+            **{
+                flag: str(value)
+                for flag, value in (
+                    ("--tokenizer", getattr(args, "tokenizer", None)),
+                    ("--tokenizer-revision", getattr(args, "tokenizer_revision", None)),
+                )
+                if value is not None
+            },
         },
         environ=os.environ,
     )
@@ -505,10 +535,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
+    if args.tokenizer_revision is not None and args.tokenizer is None:
+        return _fail("--tokenizer-revision needs --tokenizer")
     loaded = _load(args)
     if isinstance(loaded, int):
         return loaded
     config, manifest = loaded
+    tokenizer: ChatTokenizer | None = None
+    if args.tokenizer is not None:
+        try:
+            tokenizer = load_chat_tokenizer(args.tokenizer, args.tokenizer_revision)
+        except TokenizerError as exc:
+            return _fail(str(exc))
     matrix_path = Path(args.matrix)
     output_dir = Path(args.output_dir)
     report = build_report(
@@ -520,6 +558,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         selection=_selection(args),
         alpha=args.alpha,
         margin=args.margin,
+        tokenizer=tokenizer,
     )
     if report["rows_selected"] == 0:
         return _fail("no autoregressive matrix rows matched the selection filters")

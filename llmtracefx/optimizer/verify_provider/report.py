@@ -47,6 +47,7 @@ from ..workloads.verify import (
 from .config import ProviderSpec, VerifyProviderConfig
 from .run import provider_output_dir
 from .stats import Comparison, PairedCounts, Verdict, compare
+from .tokens import ChatTokenizer, reconcile, render_lines
 
 REPORT_SCHEMA_VERSION = "1"
 REPORT_KIND = "llmtracefx.verify_provider_report"
@@ -480,8 +481,13 @@ def build_report(
     selection: RowSelection,
     alpha: float = DEFAULT_ALPHA,
     margin: float = DEFAULT_MARGIN,
+    tokenizer: ChatTokenizer | None = None,
 ) -> dict[str, Any]:
-    """Compare every candidate with the reference, row by row."""
+    """Compare every candidate with the reference, row by row.
+
+    With a ``tokenizer``, each provider's reported prompt tokens are also
+    set beside the count of that tokenizer and its chat template.
+    """
     evidence = collect_evidence(
         config,
         manifest,
@@ -516,7 +522,7 @@ def build_report(
             }
         )
     verdicts = {item["verdict"] for item in comparisons}
-    return {
+    report: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "kind": REPORT_KIND,
         "caveat": CAVEAT,
@@ -536,6 +542,11 @@ def build_report(
         "comparisons": comparisons,
         "degraded": Verdict.DEGRADED.value in verdicts,
     }
+    if tokenizer is not None:
+        report["tokenizer_reconciliation"] = reconcile(
+            evidence, tokenizer, manifest=manifest, manifest_dir=manifest_dir
+        )
+    return report
 
 
 def write_report(report: Mapping[str, Any], output_dir: Path) -> Path:
@@ -608,6 +619,8 @@ def render_text(report: Mapping[str, Any]) -> str:
         )
         lines.append(f"  {label:<28} {_row_columns(provider['rows'])} {pass_text:>12}")
     lines.extend(_serving_lines(report["providers"]))
+    if "tokenizer_reconciliation" in report:
+        lines.extend(render_lines(report["tokenizer_reconciliation"], _printable))
     for item in report["comparisons"]:
         lines.append("")
         lines.append(f"  {item['candidate']} vs {report['reference']}:")

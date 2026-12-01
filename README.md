@@ -2048,6 +2048,9 @@ against the reference and a verdict against a margin chosen before the run:
 when a candidate is `degraded`. An exact sign test must agree with `degraded`
 and `exceeds_reference`, so a few rows never call a difference. A verdict
 detects a change in behaviour; it never proves which model an endpoint serves.
+`report --tokenizer` (with the `tokenizer` extra) also sets each provider's
+`prompt_tokens` beside a local count through the model's own tokenizer and
+chat template.
 
 `verify-provider drift --baseline-dir output/verify` compares each provider
 with itself in an earlier run and exits 2 when its pass rate changed beyond

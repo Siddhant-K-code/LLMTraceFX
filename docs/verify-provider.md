@@ -24,6 +24,7 @@ weights an endpoint serves.
 - [The providers file](#the-providers-file)
 - [Rows, order and resume](#rows-order-and-resume)
 - [Metrics](#metrics)
+- [Prompt tokens against the tokenizer](#prompt-tokens-against-the-tokenizer)
 - [Statistics](#statistics)
 - [Cost](#cost)
 - [Trust](#trust)
@@ -188,6 +189,72 @@ escaped. For each candidate the report compares prompt token
 counts with the reference's, row by row. The same prompt through the same
 model and chat template tokenizes to the same count, so a persistent
 difference points at a different tokenizer, template or injected system text.
+`report --tokenizer` checks each provider's count against the model's own.
+
+## Prompt tokens against the tokenizer
+
+`report --tokenizer` counts each trusted row's prompt locally, with the
+model's `tokenizer.json` and chat template, and sets every provider's
+reported `prompt_tokens` beside that count. It needs the optional extra
+(`uv sync --extra tokenizer`):
+
+```bash
+uv run llmtracefx-optimizer verify-provider report \
+  --config providers.json \
+  --matrix output/verify-matrix/manifest.json \
+  --output-dir output/verify \
+  --tokenizer zai-org/GLM-5.3
+```
+
+`--tokenizer` takes a Hugging Face repo id, a `tokenizer.json` file, or a
+directory holding one and the template files. `--tokenizer-revision` pins a
+branch, tag or commit of a repo. A local path is read offline. A repo id is
+fetched through the Hugging Face cache, and every file comes from the commit
+`tokenizer.json` came from; a gated repo needs `hf auth login`, and
+`HF_HUB_OFFLINE=1` reads only the cache.
+
+The template is read where transformers reads it: `chat_template.jinja`
+first, else the `chat_template` in `tokenizer_config.json`, whose
+`tool_use` template is used for rows that offer tools. Each row's messages,
+the providers file's `system_prompt` and the row's tools are rendered with
+the generation prompt, and the text is encoded without adding special tokens,
+as vLLM and SGLang count it; the template writes the BOS token when the model
+needs one. A chat template is code from the model repo, so it renders in
+Jinja's sandbox with the helpers transformers provides, and jinja2 older than
+3.1.6, which has known sandbox escapes, is refused.
+
+```text
+  prompt tokens against zai-org/GLM-5.3 (commit 3f9a1c0b2d4e), chat template from chat_template.jinja:
+    zai: 120/120 match
+    openrouter-deepinfra: 0/120 match; every row +9
+```
+
+| Pattern | Reading |
+| --- | --- |
+| `N/N match` | The provider counts as this tokenizer and template do |
+| `every row +k` | The server adds, or leaves out, the same text on every request: a default system prompt, a BOS token, a date line |
+| `a to b, median m` | The difference varies by row: a different tokenizer or template, or tools rendered differently |
+
+Rows without `prompt_tokens` are listed as not reported. Rows the template
+cannot render are not counted, and the report names the first. Nothing here
+changes a verdict or the exit code; it is evidence for reading one.
+`verify_report.json` carries the section as `tokenizer_reconciliation`: the
+tokenizer's name, revision, commit and `tokenizer.json` sha256, the template
+file and its sha256, the jinja2 version, and per provider the rows compared,
+`exact`, `pattern` (`matches`, `constant_offset` or `varies`), the median,
+minimum and maximum difference, and the most common differences.
+
+The local count can differ from a faithful server's in three ways:
+
+- Only `tools` and the generation prompt are passed to the template. A
+  provider that turns on a template option, such as `enable_thinking` or
+  `reasoning_effort`, renders different text.
+- A template that writes today's date counts the date of the report, not of
+  the request.
+- transformers 5 rebuilds the pre-tokenizer of older Llama tokenizers and can
+  count one token fewer after a special token. The report reads
+  `tokenizer.json` as written, as transformers 4 and the `tokenizers` library
+  do.
 
 ## Statistics
 
@@ -453,6 +520,4 @@ These are planned in
 - The rows are public. An endpoint that recognises them could answer them
   differently from other traffic. A salted private partition with a published
   commitment will make that harder.
-- Prompt token counts are compared between providers but not yet reconciled
-  against the local tokenizer and chat template.
 

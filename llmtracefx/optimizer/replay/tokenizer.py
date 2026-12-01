@@ -156,6 +156,10 @@ def _local_file(spec: str) -> Path | None:
     return None
 
 
+def _first_line(exc: BaseException) -> str:
+    return (str(exc).strip().splitlines() or [type(exc).__name__])[0]
+
+
 def _download(repo_id: str, revision: str | None) -> tuple[Path, str | None]:
     hub = _import("huggingface_hub")
     try:
@@ -165,16 +169,48 @@ def _download(repo_id: str, revision: str | None) -> tuple[Path, str | None]:
             )
         )
     except Exception as exc:  # the hub raises many exception types
-        reason = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
         raise TokenizerError(
             f"could not fetch {TOKENIZER_FILE} from {repo_id}"
-            f"{'' if revision is None else '@' + revision}: {reason} (only fast "
-            f"tokenizers with a {TOKENIZER_FILE} are supported; gated repos need "
-            "a Hugging Face login)"
+            f"{'' if revision is None else '@' + revision}: {_first_line(exc)} "
+            f"(only fast tokenizers with a {TOKENIZER_FILE} are supported; gated "
+            "repos need a Hugging Face login)"
         ) from exc
     # The hub cache keeps files under snapshots/<commit>/.
     commit = downloaded.parent.name
     return downloaded, commit if _COMMIT.fullmatch(commit) else None
+
+
+def fetch_optional_file(
+    repo_id: str, filename: str, revision: str | None
+) -> Path | None:
+    """Fetch one more file from a repo, or None when the repo has no such file.
+
+    Only "the repo has no such file" is None: a 404 for the file, or, with
+    ``HF_HUB_OFFLINE``, the cache's record of an earlier 404. Anything else,
+    an unreachable hub or a file offline mode never cached, is refused
+    rather than read as absent.
+    """
+    hub = _import("huggingface_hub")
+    try:
+        return Path(
+            hub.hf_hub_download(repo_id=repo_id, filename=filename, revision=revision)
+        )
+    except Exception as exc:  # the hub raises many exception types
+        # Matched by name: the hub has moved these classes between modules.
+        names = {cls.__name__ for cls in type(exc).__mro__}
+        if "LocalEntryNotFoundError" not in names and names & {
+            "EntryNotFoundError",
+            "RemoteEntryNotFoundError",
+        }:
+            return None
+        if "LocalEntryNotFoundError" in names:
+            cached = hub.try_to_load_from_cache(repo_id, filename, revision=revision)
+            if cached is not None and not isinstance(cached, str):
+                return None
+        raise TokenizerError(
+            f"could not fetch {filename} from {repo_id}"
+            f"{'' if revision is None else '@' + revision}: {_first_line(exc)}"
+        ) from exc
 
 
 def load_tokenizer(spec: str, revision: str | None = None) -> ReplayTokenizer:

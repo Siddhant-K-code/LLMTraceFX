@@ -444,7 +444,7 @@ def run(
 
 
 def report(
-    config: VerifyProviderConfig, bundle: Bundle, output_dir: Path
+    config: VerifyProviderConfig, bundle: Bundle, output_dir: Path, **options: Any
 ) -> dict[str, Any]:
     manifest, manifest_dir, matrix_path = bundle
     return build_report(
@@ -454,6 +454,7 @@ def report(
         matrix_path=matrix_path,
         output_dir=output_dir,
         selection=SELECTION,
+        **options,
     )
 
 
