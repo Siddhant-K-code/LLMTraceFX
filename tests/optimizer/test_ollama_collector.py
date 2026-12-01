@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from llmtracefx.optimizer.collectors._shared import config_hash
 from llmtracefx.optimizer.collectors.ollama import (
     API_GENERATE,
     NDJSONDecoder,
@@ -332,6 +333,8 @@ def test_collect_writes_record_with_provider_reported_phases(tmp_path: Path) -> 
         json.loads((out / "record.json").read_text(encoding="utf-8"))
     )
     assert record == result.record
+    assert config_hash(record.command.config) == record.command.config_hash
+    assert "prompt" not in record.command.config["body_without_prompt"]
     assert record.outcome.success is True
     assert record.runtime.name == "ollama"
     assert record.runtime.version == "0.12.3"

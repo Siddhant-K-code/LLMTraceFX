@@ -388,18 +388,34 @@ class RuntimeInfo:
 
 @dataclass(frozen=True)
 class CommandInfo:
-    """The exact invocation that produced this run, plus content hashes."""
+    """The exact invocation that produced this run, plus content hashes.
+
+    ``config`` is the exact JSON object ``config_hash`` was computed from,
+    when the collector records it. It lets a reader say which setting two
+    differing hashes disagree on instead of only that they differ. It is
+    written only when set, so records without it are unchanged.
+    """
 
     argv: tuple[str, ...]
     config_hash: str | None = None
     workload_hash: str | None = None
+    config: dict[str, Any] | None = field(default=None, hash=False)
+
+    def __post_init__(self) -> None:
+        if self.config is not None:
+            # A private JSON-typed copy: tuples become lists, so a record
+            # equals its own round trip, and the caller's dict can't mutate it.
+            object.__setattr__(self, "config", json.loads(json.dumps(self.config)))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "argv": list(self.argv),
             "config_hash": self.config_hash,
             "workload_hash": self.workload_hash,
         }
+        if self.config is not None:
+            data["config"] = json.loads(json.dumps(self.config))
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CommandInfo:
@@ -423,12 +439,18 @@ class CommandInfo:
                 "CommandInfo.argv must be a non-empty list of non-empty strings, "
                 f"got {argv!r}"
             )
+        config = data.get("config")
+        if config is not None and not isinstance(config, dict):
+            raise SchemaValidationError(
+                f"CommandInfo.config must be an object or null, got {config!r}"
+            )
         return cls(
             argv=argv_tuple,
             config_hash=_optional_string(data, "config_hash", context="CommandInfo"),
             workload_hash=_optional_string(
                 data, "workload_hash", context="CommandInfo"
             ),
+            config=config,
         )
 
 

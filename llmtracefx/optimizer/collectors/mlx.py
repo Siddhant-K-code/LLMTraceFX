@@ -21,7 +21,6 @@ from ...extras import extra_install_hint
 from ...profiler.mlx_tracer import mlx_memory_snapshot
 from ..manifest import collect_environment_manifest
 from ..schema import (
-    CommandInfo,
     ErrorInfo,
     ExperimentRecord,
     MemoryMetrics,
@@ -37,7 +36,7 @@ from ..schema import (
 from ._shared import (
     atomic_write_text,
     bytes_measurement,
-    config_hash,
+    hashed_command,
     milliseconds,
     record_platform,
     sha256_text,
@@ -530,7 +529,7 @@ class MLXCollectionResult:
     response_text: str
 
 
-def mlx_collection_contract_hash(
+def mlx_collection_contract_payload(
     *,
     model_id: str,
     model_revision: str | None,
@@ -546,9 +545,9 @@ def mlx_collection_contract_hash(
     draft_enabled: bool,
     num_draft_tokens: int,
     timeout_seconds: float | None,
-) -> str:
-    """Hash every semantic collector setting, excluding paths and repetition."""
-    payload = {
+) -> dict[str, Any]:
+    """Every semantic collector setting, excluding paths and repetition."""
+    return {
         "model_id": model_id,
         "model_revision": model_revision,
         "tokenizer_revision": tokenizer_revision,
@@ -564,11 +563,10 @@ def mlx_collection_contract_hash(
         "num_draft_tokens": num_draft_tokens,
         "timeout_seconds": timeout_seconds,
     }
-    return config_hash(payload)
 
 
-def _config_hash(config: MLXCollectionConfig) -> str:
-    return mlx_collection_contract_hash(
+def _config_payload(config: MLXCollectionConfig) -> dict[str, Any]:
+    return mlx_collection_contract_payload(
         model_id=config.model_id,
         model_revision=config.model_revision,
         tokenizer_revision=config.tokenizer_revision,
@@ -705,9 +703,9 @@ def collect_mlx(
             backend="Metal",
             git_revision=None,
         ),
-        command=CommandInfo(
+        command=hashed_command(
             argv=config.command_argv,
-            config_hash=_config_hash(config),
+            config=_config_payload(config),
             workload_hash=sha256_text(config.prompt),
         ),
         repetition=RepetitionInfo(

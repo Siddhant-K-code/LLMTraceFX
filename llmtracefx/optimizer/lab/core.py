@@ -16,7 +16,7 @@ from statistics import mean
 from typing import Any
 
 from ..collectors._shared import atomic_write_text, config_hash
-from ..collectors.mlx import MLXVLMRuntime, mlx_collection_contract_hash
+from ..collectors.mlx import MLXVLMRuntime, mlx_collection_contract_payload
 from ..compare.compare import compare
 from ..compare.policy import CompareConstraints, CompareObjective, ComparePolicy
 from ..compare.report_html import render_compare_report_html
@@ -666,7 +666,7 @@ def _record_matches_manifest(
     ):
         return False
     expected_memory_gb = manifest.safety.required_total_memory_bytes / 1024**3
-    expected_config_hash = mlx_collection_contract_hash(
+    expected_config = mlx_collection_contract_payload(
         model_id=manifest.model.repository_id,
         model_revision=manifest.model.revision,
         tokenizer_revision=manifest.model.revision,
@@ -696,7 +696,7 @@ def _record_matches_manifest(
         == str(manifest.generation.max_output_tokens)
         and _argv_value(record, "--temperature") == str(manifest.generation.temperature)
         and _argv_value(record, "--top-p") == str(manifest.generation.top_p)
-        and record.command.config_hash == expected_config_hash
+        and record.command.config_hash == config_hash(expected_config)
     )
 
 

@@ -61,7 +61,6 @@ from typing import Any, Protocol
 
 from ..manifest import collect_environment_manifest
 from ..schema import (
-    CommandInfo,
     ErrorInfo,
     ExperimentRecord,
     MemoryMetrics,
@@ -78,7 +77,7 @@ from ..schema import (
 from ._shared import (
     atomic_write_text,
     bytes_measurement,
-    config_hash,
+    hashed_command,
     milliseconds,
     record_platform,
     sha256_text,
@@ -513,10 +512,10 @@ class NativeMTPCollectionResult:
     response_text: str = ""
 
 
-def _config_hash_for(
+def _config_payload_for(
     config: NativeMTPCollectionConfig, *, capability_supported: bool
-) -> str:
-    payload = {
+) -> dict[str, Any]:
+    return {
         "model_id": config.model_id,
         "model_revision": config.model_revision,
         "tokenizer_revision": config.tokenizer_revision,
@@ -526,7 +525,6 @@ def _config_hash_for(
         "configured_depth": config.configured_depth,
         "capability_supported": capability_supported,
     }
-    return config_hash(payload)
 
 
 def capability_report_for_target(target_model_path: Path) -> NativeMTPCapabilityReport:
@@ -603,9 +601,9 @@ def collect_native_mtp(
                 backend="Metal",
                 git_revision=None,
             ),
-            command=CommandInfo(
+            command=hashed_command(
                 argv=config.command_argv,
-                config_hash=_config_hash_for(config, capability_supported=False),
+                config=_config_payload_for(config, capability_supported=False),
                 workload_hash=sha256_text(config.prompt),
             ),
             repetition=RepetitionInfo(
@@ -747,9 +745,9 @@ def _collect_with_capable_runtime(
             backend="Metal",
             git_revision=None,
         ),
-        command=CommandInfo(
+        command=hashed_command(
             argv=config.command_argv,
-            config_hash=_config_hash_for(config, capability_supported=True),
+            config=_config_payload_for(config, capability_supported=True),
             workload_hash=sha256_text(config.prompt),
         ),
         repetition=RepetitionInfo(

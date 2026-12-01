@@ -48,7 +48,6 @@ from typing import Any
 
 from ..manifest import collect_environment_manifest
 from ..schema import (
-    CommandInfo,
     ErrorInfo,
     ExperimentRecord,
     Measurement,
@@ -64,7 +63,7 @@ from ..schema import (
 )
 from ._shared import (
     atomic_write_text,
-    config_hash,
+    hashed_command,
     milliseconds,
     record_platform,
     sha256_bytes,
@@ -342,16 +341,14 @@ def request_plan(settings: OllamaSettings) -> dict[str, Any]:
     }
 
 
-def settings_hash(settings: OllamaSettings) -> str:
-    """Hash every setting that shapes the request, excluding the prompt."""
+def settings_payload(settings: OllamaSettings) -> dict[str, Any]:
+    """Every setting that shapes the request, excluding the prompt."""
     plan = request_plan(settings)
-    return config_hash(
-        {
-            "endpoint": plan["endpoint"],
-            "body_without_prompt": plan["body_without_prompt"],
-            "request_timeout_seconds": settings.request_timeout_seconds,
-        }
-    )
+    return {
+        "endpoint": plan["endpoint"],
+        "body_without_prompt": plan["body_without_prompt"],
+        "request_timeout_seconds": settings.request_timeout_seconds,
+    }
 
 
 def resolve_credential(
@@ -909,9 +906,9 @@ def build_record(
         runtime=RuntimeInfo(
             name=RUNTIME_NAME, version=version.version, backend=None, git_revision=None
         ),
-        command=CommandInfo(
+        command=hashed_command(
             argv=config.command_argv,
-            config_hash=settings_hash(settings),
+            config=settings_payload(settings),
             workload_hash=workload_hash(config),
         ),
         repetition=RepetitionInfo(

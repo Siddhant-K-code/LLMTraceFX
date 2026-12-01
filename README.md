@@ -1121,6 +1121,13 @@ shape. Different or unknown settings remain separate. System identity retains
 model and revision, provider, runtime and backend, accelerator, quantization,
 reasoning settings, endpoint route, decode mode, and collection configuration.
 
+The collection configuration is `command.config_hash` in each `record.json`.
+The `collect-mlx`, `native-mtp collect`, `collect-ollama` and `collect-api`
+collectors also write the exact settings they hash as `command.config`,
+including defaults that never appear in `argv`, so a reader can name the
+setting two differing hashes disagree on. Records written before this carry
+only the hash.
+
 The report can carry pass rate, quality, total latency, client or local
 first-token timing, correct cases per minute, provider-reported usage, and
 estimated cost metrics where those values exist. It does not:
