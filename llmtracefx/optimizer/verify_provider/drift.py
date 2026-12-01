@@ -48,7 +48,7 @@ from .report import (
     collect_evidence,
     paired_counts,
 )
-from .stats import Comparison, PairedCounts, Verdict, compare, sign_test_p_value
+from .stats import Comparison, PairedCounts, Verdict, compare, significant
 
 DRIFT_SCHEMA_VERSION = "1"
 DRIFT_KIND = "llmtracefx.verify_provider_drift"
@@ -95,8 +95,11 @@ class MetricDrift:
     """One metric for one provider, this run against its baseline."""
 
     comparison: Comparison
-    sign_test_p_value: float
     verdict: DriftVerdict
+
+    @property
+    def sign_test_p_value(self) -> float:
+        return self.comparison.sign_test_p_value
 
     def to_dict(self) -> dict[str, Any]:
         result = self.comparison
@@ -115,7 +118,7 @@ class MetricDrift:
             ),
             "confidence": result.confidence,
             "margin": result.margin,
-            "sign_test_p_value": _rounded(self.sign_test_p_value),
+            "sign_test_p_value": significant(self.sign_test_p_value),
             "verdict": self.verdict.value,
             "projected_pairs": result.projected_pairs,
         }
@@ -135,29 +138,19 @@ def drift_comparison(
     """Call a change in one metric, this run as candidate, baseline as reference.
 
     ``alpha`` bounds the chance of any false alarm across ``providers``
-    providers and both directions, so each direction of each provider
-    gets ``alpha / (2 * providers)``.
+    providers and both directions, so ``compare`` runs at ``alpha / 2``
+    across ``providers`` and each direction of each provider gets
+    ``alpha / (2 * providers)``, for the interval and the sign test alike.
     """
-    per_direction = alpha / (2 * providers)
     comparison = compare(counts, alpha=alpha / 2, margin=margin, comparisons=providers)
-    discordant = counts.candidate_only + counts.reference_only
-    if counts.reference_only > counts.candidate_only:
-        p_value = sign_test_p_value(counts.reference_only, discordant)
-    else:
-        p_value = sign_test_p_value(counts.candidate_only, discordant)
-    confirmed = p_value <= per_direction
     verdict = {
         Verdict.EQUIVALENT_WITHIN_MARGIN: DriftVerdict.WITHIN_MARGIN,
-        Verdict.DEGRADED: (
-            DriftVerdict.DRIFTED_DOWN if confirmed else DriftVerdict.INCONCLUSIVE
-        ),
-        Verdict.EXCEEDS_REFERENCE: (
-            DriftVerdict.DRIFTED_UP if confirmed else DriftVerdict.INCONCLUSIVE
-        ),
+        Verdict.DEGRADED: DriftVerdict.DRIFTED_DOWN,
+        Verdict.EXCEEDS_REFERENCE: DriftVerdict.DRIFTED_UP,
         Verdict.INCONCLUSIVE: DriftVerdict.INCONCLUSIVE,
         Verdict.UNSUPPORTED: DriftVerdict.UNSUPPORTED,
     }[comparison.verdict]
-    return MetricDrift(comparison, p_value, verdict)
+    return MetricDrift(comparison, verdict)
 
 
 def _gaps(evidence: ProviderEvidence) -> dict[str, int]:

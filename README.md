@@ -2045,12 +2045,13 @@ uv run llmtracefx-optimizer verify-provider report \
 against the reference and a verdict against a margin chosen before the run:
 `equivalent_within_margin`, `degraded`, `exceeds_reference`, `inconclusive`
 (with the number of pairs that would decide it) or `unsupported`. It exits 2
-when a candidate is `degraded`. A verdict detects a change in behaviour; it
-never proves which model an endpoint serves.
+when a candidate is `degraded`. An exact sign test must agree with `degraded`
+and `exceeds_reference`, so a few rows never call a difference. A verdict
+detects a change in behaviour; it never proves which model an endpoint serves.
 
 `verify-provider drift --baseline-dir output/verify` compares each provider
 with itself in an earlier run and exits 2 when its pass rate changed beyond
-the margin. An exact sign test must agree, so a few rows never raise an alarm.
+the margin. As in `report`, an exact sign test must agree.
 [`examples/workflows/verify-provider-drift.yml`](examples/workflows/verify-provider-drift.yml)
 runs it weekly and opens an issue on a change. See
 [`docs/verify-provider.md`](docs/verify-provider.md) for the providers file,
