@@ -29,7 +29,7 @@ from llmtracefx.optimizer.compare.ab import (
     min_pairs_for_significance,
     two_sided_sign_test,
 )
-from llmtracefx.optimizer.schema import ErrorInfo
+from llmtracefx.optimizer.schema import EngineConfigInfo, ErrorInfo
 from llmtracefx.optimizer.workloads.verify import RowStatus
 
 UNITS = tuple(f"unit-{index:02d}" for index in range(8))
@@ -521,6 +521,150 @@ def test_input_errors(tmp_path: Path) -> None:
         compare_ab(a_dirs=(tmp_path,), b_dirs=(b,))
     with pytest.raises(AbInputError, match="nothing to pair"):
         compare_ab(a_dirs=(a,), b_dirs=(other,))
+
+
+# --- Engine settings --------------------------------------------------------
+
+
+def _vllm(**settings: Any) -> EngineConfigInfo:
+    return EngineConfigInfo(probe="vllm", settings=settings)
+
+
+def test_an_undeclared_engine_difference_confounds_until_varied(
+    tmp_path: Path,
+) -> None:
+    a = _side(tmp_path, "a", engine=_vllm(block_size=16, cache_dtype="auto"))
+    b = _side(tmp_path, "b", engine=_vllm(block_size=32, cache_dtype="auto"))
+
+    report = compare_ab(a_dirs=(a,), b_dirs=(b,))
+    assert report.status is PrecheckStatus.CONFOUNDED
+    assert any(
+        reason.startswith("engine.block_size is not declared")
+        for reason in report.reasons
+    )
+    assert _field(report, "engine.block_size").role is FieldRole.UNDECLARED
+
+    for vary in ("engine.block_size", "engine"):
+        varied = compare_ab(a_dirs=(a,), b_dirs=(b,), vary=(vary,))
+        assert varied.status is PrecheckStatus.CLEAN, vary
+    payload = varied.to_dict()["precheck"]["engine"]
+    assert payload["a"] == {
+        "captured": len(UNITS),
+        "failed": 0,
+        "not_captured": 0,
+        "probes": ["vllm"],
+    }
+    assert payload["note"] is None
+    assert (
+        f"engine settings: A {len(UNITS)} captured, 0 failed, 0 not captured (vllm)"
+        in format_ab_text(varied)
+    )
+
+
+def test_an_engine_prefix_names_its_dotted_settings(tmp_path: Path) -> None:
+    def declared(policy: str) -> EngineConfigInfo:
+        settings = {"scheduler.policy": policy, "scheduler.chunk": 2048}
+        return EngineConfigInfo(settings=settings, declared_keys=tuple(settings))
+
+    a = _side(tmp_path, "a", engine=declared("fcfs"))
+    b = _side(tmp_path, "b", engine=declared("priority"))
+
+    report = compare_ab(a_dirs=(a,), b_dirs=(b,), vary=("engine.scheduler",))
+    assert report.status is PrecheckStatus.CLEAN
+    assert report.engine.b.probes == ("declared",)
+
+
+def test_a_captured_run_without_a_setting_is_unverifiable(tmp_path: Path) -> None:
+    a = _side(tmp_path, "a", engine=_vllm(block_size=16, cache_dtype="auto"))
+    b = _side(
+        tmp_path,
+        "b",
+        engine=EngineConfigInfo(probe="sglang", settings={"page_size": 16}),
+    )
+
+    report = compare_ab(a_dirs=(a,), b_dirs=(b,))
+    assert report.status is PrecheckStatus.UNVERIFIABLE
+    engine_reasons = [r for r in report.reasons if r.startswith("engine setting(s)")]
+    # One reason for every key the two engines do not share.
+    assert len(engine_reasons) == 1
+    assert "engine.block_size, engine.cache_dtype, engine.page_size" in (
+        engine_reasons[0]
+    )
+
+    accepted = compare_ab(
+        a_dirs=(a,),
+        b_dirs=(b,),
+        accept_difference=(
+            "engine.block_size",
+            "engine.cache_dtype",
+            "engine.page_size",
+        ),
+    )
+    assert accepted.status is PrecheckStatus.CLEAN
+
+
+def test_runs_without_a_capture_beside_captured_ones_are_unverifiable(
+    tmp_path: Path,
+) -> None:
+    a = _side(tmp_path, "a", engine=_vllm(block_size=16))
+    b = tmp_path / "b"
+    for index, unit in enumerate(UNITS):
+        failed = EngineConfigInfo(probe="vllm", error="GET /metrics answered 503")
+        write_run(b, unit, workload_id=unit, engine=failed if index % 2 else None)
+
+    report = compare_ab(a_dirs=(a,), b_dirs=(b,))
+    assert report.status is PrecheckStatus.UNVERIFIABLE
+    half = len(UNITS) // 2
+    assert any(
+        f"not for {half} whose capture failed and {half} that were not probed, "
+        f"in {len(UNITS)} of {len(UNITS)} pairs" in reason
+        for reason in report.reasons
+    )
+    assert report.engine.b == type(report.engine.b)(
+        captured=0, failed=half, not_captured=half, probes=("vllm",)
+    )
+
+    accepted = compare_ab(
+        a_dirs=(a,), b_dirs=(b,), accept_difference=("engine_capture",)
+    )
+    assert accepted.status is PrecheckStatus.CLEAN
+
+    # Varying a setting B never recorded cannot be shown to differ.
+    varied = compare_ab(
+        a_dirs=(a,),
+        b_dirs=(b,),
+        vary=("engine.block_size",),
+        accept_difference=("engine_capture",),
+    )
+    assert varied.status is PrecheckStatus.UNVERIFIABLE
+    assert any("cannot be shown to differ" in reason for reason in varied.reasons)
+
+
+def test_no_capture_anywhere_is_noted_without_changing_the_status(
+    tmp_path: Path,
+) -> None:
+    a = _side(tmp_path, "a", config=_mlx_config())
+    b = _side(tmp_path, "b", config=_mlx_config())
+
+    report = compare_ab(a_dirs=(a,), b_dirs=(b,))
+    assert report.status is PrecheckStatus.CLEAN
+    assert report.engine.note is not None
+    assert "were not checked" in report.engine.note
+    assert f"note: {report.engine.note}" in format_ab_text(report)
+
+
+def test_engine_input_errors(tmp_path: Path) -> None:
+    a = _side(tmp_path, "a", engine=_vllm(block_size=16))
+    b = _side(tmp_path, "b", engine=_vllm(block_size=16))
+    plain_a = _side(tmp_path, "plain-a")
+    plain_b = _side(tmp_path, "plain-b")
+
+    with pytest.raises(AbInputError, match="matches no engine setting"):
+        compare_ab(a_dirs=(a,), b_dirs=(b,), vary=("engine.nope",))
+    with pytest.raises(AbInputError, match="matches no engine setting"):
+        compare_ab(a_dirs=(plain_a,), b_dirs=(plain_b,), vary=("engine",))
+    with pytest.raises(AbInputError, match="can only be accepted"):
+        compare_ab(a_dirs=(a,), b_dirs=(b,), vary=("engine_capture",))
 
 
 # --- CLI --------------------------------------------------------------------

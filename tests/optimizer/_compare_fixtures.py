@@ -25,6 +25,7 @@ from llmtracefx.optimizer.collectors.openai_api import (
 )
 from llmtracefx.optimizer.schema import (
     CommandInfo,
+    EngineConfigInfo,
     ErrorInfo,
     ExperimentRecord,
     Measurement,
@@ -197,6 +198,7 @@ def write_run(
     write_final_record: bool = True,
     corrupt_final_record: bool = False,
     reason: str | None = None,
+    engine: EngineConfigInfo | None = None,
 ) -> Path:
     """Write one synthetic run under ``results_dir/runs/<run_id>/``.
 
@@ -293,6 +295,7 @@ def write_run(
                 quality_metric=quality_metric,
             ),
             error=error,
+            engine=engine,
         )
         if corrupt_final_record:
             final_record_path.write_text("not json", encoding="utf-8")

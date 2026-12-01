@@ -1588,3 +1588,125 @@ def test_readme_local_quickstart_runs_as_written(
     printed = capsys.readouterr().out.splitlines()
     for expected in sample.splitlines():
         assert expected in printed
+
+
+# --- Engine settings capture -------------------------------------------------
+
+SELF_HOSTED = "https://vllm.internal.example/v1/chat/completions"
+VLLM_METRICS = (
+    b"# TYPE vllm:cache_config_info gauge\n"
+    b'vllm:cache_config_info{block_size="16",enable_prefix_caching="True",'
+    b'engine="0"} 1\n'
+)
+
+
+class EngineRoutingTransport:
+    """Serves vLLM's metrics beside the chat route; /version is absent."""
+
+    requests: list[HTTPRequest] = []
+
+    def open_stream(self, request: HTTPRequest) -> FakeResponse:
+        EngineRoutingTransport.requests.append(request)
+        path = urlsplit(request.url).path
+        if path == "/metrics":
+            return FakeResponse([VLLM_METRICS])
+        if path == "/version":
+            return FakeResponse([b""], status_code=404)
+        return FakeResponse(answer_stream(GOOD_JSON_ANSWER))
+
+
+def self_hosted_argv(tmp_path: Path, *extra: str) -> list[str]:
+    return base_argv(
+        tmp_path,
+        "--provider",
+        "self-hosted",
+        "--endpoint",
+        SELF_HOSTED,
+        "--api-key-env",
+        ENV_VAR,
+        "--mode",
+        DECODE_MODE_AUTOREGRESSIVE,
+        *extra,
+    )
+
+
+def test_dry_run_plan_names_the_engine_capture_without_a_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(ENV_VAR, API_KEY)
+    declared = tmp_path / "engine.json"
+    declared.write_text('{"tensor_parallel_size": 2}', encoding="utf-8")
+    code = invoke(
+        self_hosted_argv(
+            tmp_path,
+            "--engine-probe",
+            "vllm",
+            "--engine-config",
+            str(declared),
+            "--dry-run",
+        )
+    )
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["engine_capture"] == {
+        "probe": "vllm",
+        "probe_paths": ["/metrics", "/version"],
+        "declared_keys": ["tensor_parallel_size"],
+    }
+
+
+def test_a_bad_engine_config_is_refused_before_any_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ENV_VAR, API_KEY)
+    declared = tmp_path / "engine.json"
+    declared.write_text('{"hf_token": "abc"}', encoding="utf-8")
+    code, stdout, stderr = run_main(
+        self_hosted_argv(tmp_path, "--engine-config", str(declared))
+    )
+    assert code == 1
+    assert "names a credential" in stderr
+    assert "abc" not in stderr + stdout
+    assert not (tmp_path / "results").exists()
+
+
+def test_a_probe_that_fails_up_front_stops_the_run_before_any_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(ENV_VAR, API_KEY)
+    # Every request answers with the chat stream, which is no metrics page.
+    monkeypatch.setattr(cli, "UrllibStreamingTransport", FakeTransport)
+    code = invoke(self_hosted_argv(tmp_path, "--engine-probe", "vllm"))
+    assert code == 1
+    assert "--engine-probe vllm failed before any row ran" in capsys.readouterr().err
+    assert [urlsplit(r.url).path for r in FakeTransport.requests] == ["/metrics"]
+    assert not list((tmp_path / "results").glob("runs/*/final_record.json"))
+
+
+def test_a_probed_run_records_the_engine_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ENV_VAR, API_KEY)
+    EngineRoutingTransport.requests = []
+    monkeypatch.setattr(cli, "UrllibStreamingTransport", EngineRoutingTransport)
+    assert invoke(self_hosted_argv(tmp_path, "--engine-probe", "vllm")) == 0
+
+    # Once up front, then again just before the row's request.
+    assert [urlsplit(r.url).path for r in EngineRoutingTransport.requests] == [
+        "/metrics",
+        "/version",
+        "/metrics",
+        "/version",
+        "/v1/chat/completions",
+    ]
+    record = json.loads(
+        next((tmp_path / "results" / "runs").glob("*/final_record.json")).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert record["engine"] == {
+        "probe": "vllm",
+        "settings": {"block_size": 16, "enable_prefix_caching": True},
+        "declared_keys": [],
+        "observed": {},
+        "error": None,
+    }
