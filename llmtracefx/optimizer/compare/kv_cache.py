@@ -85,11 +85,12 @@ def _instant(stamp: str | None) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(stamp)
-    except ValueError:
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        # A valid local time can fall outside datetime's range in UTC.
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None
-    return parsed.astimezone(UTC)
 
 
 def sight_order(runs: Sequence[SystemRun]) -> tuple[OrderState, list[SystemRun]]:

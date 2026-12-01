@@ -221,7 +221,7 @@ def test_the_first_sight_is_the_earliest_start_not_the_run_id(
 def test_units_without_a_readable_order_are_left_out(tmp_path: Path) -> None:
     a, b = _sides(tmp_path, a=[FIRST, WARM], b=[FIRST, WARM])
     odd: dict[str, tuple[tuple[str, str | None], ...]] = {}
-    for index, unit in enumerate(("odd-0", "odd-1", "odd-2", "odd-3")):
+    for index, unit in enumerate(("odd-0", "odd-1", "odd-2", "odd-3", "odd-4")):
         base = B_OFFSET + 50_000 + index * 100
         start, end = _stamp(base), _stamp(base + RUN_SECONDS)
         odd[unit] = (
@@ -229,6 +229,7 @@ def test_units_without_a_readable_order_are_left_out(tmp_path: Path) -> None:
             ((start, end), (_stamp(base + 10), _stamp(base + 9))),
             ((start, end), (start, end)),
             ((start, end), (_stamp(base + 1), _stamp(base + 4))),
+            ((start, end), ("0001-01-01T00:00:00+05:00", None)),
         )[index]
         for repetition, entry in enumerate((FIRST, WARM)):
             start_a = 50_000 + index * 100 + repetition * 10
@@ -247,10 +248,10 @@ def test_units_without_a_readable_order_are_left_out(tmp_path: Path) -> None:
     kv = _kv(compare_ab(a_dirs=(a,), b_dirs=(b,), kv_cache=True))
 
     assert kv.units_ordered == len(UNITS)
-    assert kv.units_order_unknown == 2
+    assert kv.units_order_unknown == 3
     assert kv.units_order_ambiguous == 2
     unknown = next(note for note in kv.notes if "no time zone" in note)
-    assert "odd-0" in unknown and "odd-1" in unknown
+    assert all(f"odd-{index}" in unknown for index in (0, 1, 4))
     ambiguous = next(note for note in kv.notes if "ambiguous" in note)
     assert "odd-2" in ambiguous and "odd-3" in ambiguous
     assert kv.first_ttft.pairs_used == len(UNITS)
