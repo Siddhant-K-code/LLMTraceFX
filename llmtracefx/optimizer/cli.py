@@ -91,6 +91,7 @@ from .collectors.openai_api import (
 )
 from .collectors.stream_conformance import TIMING_RULES as STREAM_TIMING_RULES
 from .collectors.stream_conformance import StreamConformance
+from .compare.ab import AbInputError, compare_ab, format_ab_text
 from .compare.compare import compare
 from .compare.evidence import CompareEvidenceError
 from .compare.explain import format_compare_report_text
@@ -2288,6 +2289,35 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         )
         return 1
     return 0 if report.has_recommendation else 2
+
+
+def _cmd_compare_ab(args: argparse.Namespace) -> int:
+    try:
+        report = compare_ab(
+            a_dirs=tuple(Path(path) for path in args.a),
+            b_dirs=tuple(Path(path) for path in args.b),
+            vary=tuple(args.vary or ()),
+            accept_difference=tuple(args.accept_difference or ()),
+            alpha=args.alpha,
+        )
+    except AbInputError as exc:
+        print(f"Invalid compare-ab input: {exc}", file=sys.stderr)
+        return 1
+
+    print(format_ab_text(report, explain=args.explain))
+
+    if args.output:
+        output_path = Path(args.output)
+        try:
+            atomic_write_text(output_path, report.to_json() + "\n")
+        except OSError as exc:
+            print(
+                f"Could not write compare-ab report JSON to {output_path}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"\nCompare-ab report written to {args.output}")
+    return 0 if report.clean else 2
 
 
 def _cmd_compare_report(args: argparse.Namespace) -> int:
@@ -4860,6 +4890,80 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     compare_parser.set_defaults(func=_cmd_compare)
+
+    compare_ab_parser = subparsers.add_parser(
+        "compare-ab",
+        help=(
+            "Paired A/B verdict between two sets of `workloads run` results "
+            "directories. Pairs runs by workload, version, prompt hash and "
+            "context tier, checks that only the declared settings differ "
+            "between the sides, then gives a sign-test verdict per metric "
+            "(pass rate, total latency, time to first token). Exit 0 when "
+            "the pre-check is clean, 2 when it is not, 1 on bad input."
+        ),
+    )
+    compare_ab_parser.add_argument(
+        "--a",
+        nargs="+",
+        required=True,
+        metavar="DIR",
+        help="Results directories for side A (the baseline)",
+    )
+    compare_ab_parser.add_argument(
+        "--b",
+        nargs="+",
+        required=True,
+        metavar="DIR",
+        help="Results directories for side B (the change)",
+    )
+    compare_ab_parser.add_argument(
+        "--vary",
+        nargs="+",
+        default=None,
+        metavar="NAME",
+        help=(
+            "Settings the experiment changes on purpose, as a named field "
+            "(model_id, temperature, quantization, ...) or config.<path> into "
+            "the recorded command.config. Each must differ in every pair. "
+            "Omit to check that nothing differs (an A/A drift check)."
+        ),
+    )
+    compare_ab_parser.add_argument(
+        "--accept-difference",
+        nargs="+",
+        default=None,
+        metavar="NAME",
+        help=(
+            "Settings allowed to differ without being part of the "
+            "experiment, such as runtime_version. Accept "
+            "execution_config_hash to rely on the named fields when older "
+            "runs carry no command.config."
+        ),
+    )
+    compare_ab_parser.add_argument(
+        "--alpha",
+        type=float,
+        default=0.05,
+        help=(
+            "Family-wise significance level, split evenly across the "
+            "metrics that have data (default: 0.05)"
+        ),
+    )
+    compare_ab_parser.add_argument(
+        "--output",
+        default=None,
+        help="Atomically write the full compare-ab report JSON to this path",
+    )
+    compare_ab_parser.add_argument(
+        "--explain",
+        action="store_true",
+        help=(
+            "Also list every differing field with the values each side "
+            "recorded, the runs each metric used, and every run left out of "
+            "either side and why"
+        ),
+    )
+    compare_ab_parser.set_defaults(func=_cmd_compare_ab)
 
     compare_report_parser = subparsers.add_parser(
         "compare-report",
