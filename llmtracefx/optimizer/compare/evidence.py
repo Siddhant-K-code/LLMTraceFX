@@ -324,6 +324,49 @@ def _server_reported_normalized(section: Any) -> dict[str, Any]:
     return normalized
 
 
+CACHE_TIERS = ("device", "host", "storage")
+"""SGLang HiCache tiers, nearest first, as ``cached_tokens_details`` names them."""
+
+
+def _sglang_cache_tiers(
+    section: Any,
+) -> tuple[tuple[tuple[str, int], ...], str | None]:
+    """Cached prompt tokens by tier and the storage backend, from SGLang."""
+    if not isinstance(section, dict):
+        return (), None
+    raw = section.get("raw")
+    if raw is None:
+        return (), None
+    if not isinstance(raw, dict):
+        raise ApiEvidenceError(
+            "api_evidence.json server_reported.raw must be an object"
+        )
+    sglang = raw.get("sglang_sglext")
+    if sglang is None:
+        return (), None
+    if not isinstance(sglang, dict):
+        raise ApiEvidenceError(
+            "api_evidence.json server_reported.raw.sglang_sglext must be an object"
+        )
+    details = sglang.get("cached_tokens_details")
+    if details is None:
+        return (), None
+    context = "server_reported.raw.sglang_sglext.cached_tokens_details"
+    if not isinstance(details, dict):
+        raise ApiEvidenceError(f"api_evidence.json {context} must be an object")
+    tiers = tuple(
+        (tier, count)
+        for tier in CACHE_TIERS
+        if (
+            count := _optional_non_negative_int(
+                details, tier, context=context, maximum=MAX_EXACT_TOKEN_COUNT
+            )
+        )
+        is not None
+    )
+    return tiers, _optional_str(details, "storage_backend", context=context)
+
+
 @dataclass(frozen=True)
 class ApiEvidence:
     """The parts of an ``api_evidence.json`` cross-system comparison needs."""
@@ -369,6 +412,10 @@ class ApiEvidence:
     """Draft tokens the server proposed (``server_reported.normalized``)."""
     accepted_draft_tokens: int | None = None
     """Draft tokens the server accepted (``server_reported.normalized``)."""
+    cached_tokens_by_tier: tuple[tuple[str, int], ...] = ()
+    """SGLang's cached prompt tokens per HiCache tier, in ``CACHE_TIERS`` order."""
+    cache_storage_backend: str | None = None
+    """SGLang's storage tier backend name, when it reported one."""
 
     @property
     def timing_rules_tripped(self) -> tuple[str, ...]:
@@ -415,9 +462,15 @@ class ApiEvidence:
                     ),
                     ("draft_tokens", self.draft_tokens),
                     ("accepted_draft_tokens", self.accepted_draft_tokens),
+                    ("cache_storage_backend", self.cache_storage_backend),
                 )
                 if value is not None
             },
+            **(
+                {"cached_tokens_by_tier": dict(self.cached_tokens_by_tier)}
+                if self.cached_tokens_by_tier
+                else {}
+            ),
         }
 
     @classmethod
@@ -532,6 +585,7 @@ class ApiEvidence:
         if not isinstance(stream_statistics, dict):
             raise ApiEvidenceError("api_evidence.json 'statistics' must be an object")
         normalized = _server_reported_normalized(data.get("server_reported"))
+        cache_tiers, storage_backend = _sglang_cache_tiers(data.get("server_reported"))
 
         return cls(
             logprobs=logprobs,
@@ -559,6 +613,8 @@ class ApiEvidence:
                 context="server_reported.normalized",
                 maximum=MAX_EXACT_TOKEN_COUNT,
             ),
+            cached_tokens_by_tier=cache_tiers,
+            cache_storage_backend=storage_backend,
             schema_version=_optional_str(
                 data, "schema_version", context="api_evidence"
             ),
