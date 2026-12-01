@@ -170,6 +170,14 @@ def audit(engine: FakeOllama, **overrides: Any) -> Any:
     )
 
 
+def sent_tokens(engine: FakeOllama) -> list[int]:
+    return [
+        engine.intercept
+        + engine.per_record * body["messages"][-1]["content"].count("Record ")
+        for body in engine.chat_bodies
+    ]
+
+
 def outcomes(report: Any) -> dict[str, tuple[str, str]]:
     return {probe.probe: (probe.outcome, probe.reason) for probe in report.probes}
 
@@ -252,7 +260,8 @@ def test_prefix_cache_rules(
         (930, 200, None, (INCONCLUSIVE, "near_threshold"), (INCONCLUSIVE, "near_threshold")),
         (None, 200, None, (UNSUPPORTED, "no_prompt_count"), (UNSUPPORTED, "no_prompt_count")),
         (None, 400, "HTTP 400: too long", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
-        (None, 500, "HTTP 500: boom", (NOT_OBSERVED, "refused_within_context"), (INCONCLUSIVE, "request_failed")),
+        (None, 500, "HTTP 500: boom", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
+        (None, 500, "HTTP 500: input exceeds the context", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
         (None, None, "timed out", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
     ],
 )  # fmt: skip
@@ -371,6 +380,27 @@ def test_prompt_cap_and_small_context_send_nothing_oversized() -> None:
     assert outcomes(report)[CONTEXT_FIT] == (OBSERVED, "evaluated_whole")
     assert outcomes(report)[OVERFLOW] == (INCONCLUSIVE, "over_prompt_cap")
 
+    # Calibration stays under the cap too, however large the context.
+    engine = FakeOllama(Clock(), context=32768)
+    report = audit(engine, num_ctx=32768, max_prompt_tokens=4096)
+    assert max(sent_tokens(engine)) <= 4096
+    assert outcomes(report)[CONTEXT_FIT] == (INCONCLUSIVE, "over_prompt_cap")
+
+    # A template near the cap stops calibration before a prompt crosses it:
+    # from the warm-up alone (950), or once the first point gives the slope.
+    for intercept, sent in ((950, 1), (900, 2)):
+        engine = FakeOllama(Clock(), intercept=intercept)
+        report = audit(engine, max_prompt_tokens=1000)
+        assert {probe: outcomes(report)[probe] for probe in PROBES[1:]} == (
+            dict.fromkeys(PROBES[1:], (INCONCLUSIVE, "over_prompt_cap"))
+        )
+        assert len(engine.chat_bodies) == sent
+        assert max(sent_tokens(engine)) <= 1000
+
+    # A template that fills most of the context leaves no fitting prompt.
+    report = audit(FakeOllama(Clock(), intercept=1750), probes=(CONTEXT_FIT,))
+    assert outcomes(report)[CONTEXT_FIT] == (INCONCLUSIVE, "context_too_small")
+
     engine = FakeOllama(Clock(), context=256)
     report = audit(engine, num_ctx=256)
     assert {probe: outcomes(report)[probe] for probe in PROBES[1:]} == dict.fromkeys(
@@ -391,6 +421,12 @@ def test_missing_server_facts_are_unsupported() -> None:
     # A requested context still sizes the probes when /api/ps is silent.
     report = audit(FakeOllama(Clock(), report_context=False))
     assert outcomes(report)[OVERFLOW] == (NOT_OBSERVED, "silently_truncated")
+
+    # ... capped at the trained maximum, as Ollama caps num_ctx.
+    engine = FakeOllama(Clock(), context=4096, trained=4096, report_context=False)
+    report = audit(engine, num_ctx=8192, probes=(CONTEXT_FIT,))
+    assert outcomes(report)[CONTEXT_FIT] == (OBSERVED, "evaluated_whole")
+    assert any("4096-token context" in note for note in report.model.notes)
 
     report = audit(FakeOllama(Clock(), report_counts=False))
     assert {probe: outcomes(report)[probe] for probe in PROBES[1:]} == dict.fromkeys(

@@ -100,8 +100,9 @@ the audit measures what was evaluated rather than trusting a setting.
 The sized probes need prompts of a known number of tokens, and the chat
 template and tokenizer are the engine's. The audit measures them: it sends
 prompts of 2 and 8 filler records, fits `prompt_eval_count` as a line in
-the number of records, and adds a third point near 45% of the context (or
-5 records in a small context) to test the fit. The fit must stay within 2%
+the number of records, and adds a third point near 45% of the context or
+`--max-prompt-tokens`, whichever is smaller (5 records when that is not
+above 8), to test the fit. The fit must stay within 2%
 of every point, or the sized probes are `inconclusive` with reason
 `calibration_nonlinear`.
 
@@ -109,10 +110,22 @@ The session number is decimal because common tokenizers split a run of
 digits by its length alone, so every prompt costs the same number of
 tokens. Random hex varied by up to four tokens a prompt on qwen2.5.
 
-A probe that would send more than `--max-prompt-tokens` (default 65536) is
-`inconclusive` with reason `over_prompt_cap` and sends nothing. A context
-under 512 tokens is too small for the calibration, and the sized probes are
-`inconclusive` with reason `context_too_small`.
+No request after the warm-up goes over `--max-prompt-tokens` (default
+65536). A probe that would is `inconclusive` with reason `over_prompt_cap`
+and sends nothing. The calibration is held to the cap too: the warm-up
+holds one record, and since every token of the ASCII prompt covers at least
+one character, a record adds at most its length in tokens. When the chat
+template alone brings a calibration prompt near the cap, the sized probes
+are `inconclusive` with reason `over_prompt_cap`.
+
+A context under 512 tokens is too small for the calibration, and the sized
+probes are `inconclusive` with reason `context_too_small`. So is
+`context_fit` when the template leaves no room for a prompt of 85% of the
+context.
+
+The sized probes use the context `/api/ps` reports. When it reports none,
+they assume `--num-ctx`, capped at the trained maximum since Ollama caps it
+there, and the report's model notes say so.
 
 ## Outcomes and reasons
 
@@ -138,20 +151,20 @@ under 512 tokens is too small for the calibration, and the sized probes are
 | | `between_thresholds` | inconclusive | Ratio between `--max-warm-ratio` and 0.8 |
 | `context_fit` | `evaluated_whole` | observed | At least 97% of the calibrated size was evaluated |
 | | `cut_within_context` | not_observed | Under 90% was evaluated |
-| | `refused_within_context` | not_observed | The server answered an error status |
+| | `refused_within_context` | not_observed | 4xx, or an error naming the context or tokens |
 | `overflow` | `refused` | observed | 4xx, or an error naming the context or tokens |
 | | `silently_truncated` | not_observed | Success with under 90% evaluated. The remedy names `truncate: false` and `num_ctx` |
 | | `not_over_context` | inconclusive | Success with at least 97% evaluated: the context is larger than reported |
 
 Between 90% and 97% evaluated, `context_fit` and `overflow` are
-`inconclusive` with reason `near_threshold`. A failed request is
-`inconclusive` with reason `request_failed` (or `calibration_failed` during
-calibration), and a `prefix_cache` run that produced no output token is
-`inconclusive` with reason `no_first_token`. A missing `prompt_eval_count`
-makes the sized probes
-`unsupported` with reason `no_prompt_count`, and a server that reports no
-context and no `--num-ctx` makes them `unsupported` with reason
-`no_context_length`.
+`inconclusive` with reason `near_threshold`. A request that failed in
+another way (a timeout, a dropped connection, a 5xx that does not name the
+context) is `inconclusive` with reason `request_failed`, or
+`calibration_failed` during calibration, and a `prefix_cache` run that
+produced no output token is `inconclusive` with reason `no_first_token`. A
+missing `prompt_eval_count` makes the sized probes `unsupported` with
+reason `no_prompt_count`, and a server that reports no context and no
+`--num-ctx` makes them `unsupported` with reason `no_context_length`.
 
 ## The report
 
@@ -159,16 +172,23 @@ context and no `--num-ctx` makes them `unsupported` with reason
 holds the engine version from `GET /api/version`, the model's digest and
 its requested, loaded and trained context with the endpoint each came from,
 the request settings and thresholds, the warm-up, the calibration and its
-requests, each probe's claim, outcome, reason, detail, remedy and
-evidence, and a count per outcome. Every request is kept with its prompt hash, record count,
-predicted and evaluated prompt tokens, cached tokens, client TTFT, server
-prompt-evaluation and load time, `done_reason` and whether the code was
-recalled.
+requests, each probe's claim, outcome, reason, detail, remedy and evidence,
+and a count per outcome. Every request is kept with its prompt hash, record
+count, predicted and evaluated prompt tokens, cached tokens, client TTFT,
+server prompt-evaluation and load time, `done_reason` and whether the code
+was recalled.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | No claim was contradicted |
-| 1 | A bad flag, the warm-up request failed (the engine is down or the model is not pulled), or the report could not be written |
+| 1 | A flag value the audit rejects (such as `--pairs 0`), the warm-up request failed (the engine is down or the model is not pulled), or the report could not be written |
 | 2 | At least one claim was `not_observed` |
+
+The argument parser also exits 2, with a usage message, on a malformed
+command line: an unknown flag or engine, a missing required flag, or a
+value that is not a number. It does so before any request and before
+`engine_audit.json` is written, so a CI job that must tell the two apart
+can check that this run wrote the report, whose `exit_code` field repeats
+the code.

@@ -60,6 +60,7 @@ from .probes import (
     OVERFLOW_SHARE_OF_CONTEXT,
     PREFIX_CACHE,
     PROBES,
+    UNIT_MAX_TOKENS,
     UNSUPPORTED,
     WHOLE_SHARE,
     Calibration,
@@ -344,13 +345,30 @@ class _Runner:
         )
 
     def calibrate(
-        self, context: int
+        self, context: int, warm_tokens: int | None
     ) -> tuple[Calibration | None, list[Sample], ProbeResult | None]:
-        """Fit prompt tokens to filler records, or say why it could not."""
+        """Fit prompt tokens to filler records, or say why it could not.
+
+        ``warm_tokens`` is the warm-up's prompt size, one record, which keeps
+        the calibration prompts under ``--max-prompt-tokens`` too.
+        """
         samples: list[Sample] = []
+        cap = self.config.max_prompt_tokens
+        low, high = CALIBRATION_UNITS[0], CALIBRATION_UNITS[-1]
 
         def failed(outcome: str, reason: str, detail: str) -> ProbeResult:
             return ProbeResult(PREFIX_CACHE, outcome, reason, detail)
+
+        def over_cap(tokens: float) -> ProbeResult | None:
+            if tokens <= cap:
+                return None
+            return failed(
+                INCONCLUSIVE,
+                "over_prompt_cap",
+                f"a calibration prompt could take about {tokens:.0f} tokens, over "
+                f"--max-prompt-tokens {cap} (the one-record warm-up took "
+                f"{warm_tokens}); raise the cap",
+            )
 
         def measure(units: int, predicted: float | None) -> ProbeResult | None:
             sample = self.send(self.prompt(units), predicted)
@@ -370,9 +388,21 @@ class _Runner:
                 )
             return None
 
-        for units in CALIBRATION_UNITS:
-            if (problem := measure(units, None)) is not None:
+        # The warm-up held one record; each further one adds at most
+        # UNIT_MAX_TOKENS. The high point is then estimated from the low one.
+        if warm_tokens is not None and (
+            problem := over_cap(warm_tokens + (low - 1) * UNIT_MAX_TOKENS)
+        ):
+            return None, samples, problem
+        if (problem := measure(low, None)) is not None:
+            return None, samples, problem
+        if warm_tokens is not None:
+            low_tokens = samples[-1].prompt_tokens or 0
+            per_unit = max(0.0, (low_tokens - warm_tokens) / (low - 1))
+            if problem := over_cap(low_tokens + per_unit * (high - low)):
                 return None, samples, problem
+        if (problem := measure(high, None)) is not None:
+            return None, samples, problem
 
         def points() -> list[tuple[int, int]]:
             return [(s.units, s.prompt_tokens or 0) for s in samples]
@@ -390,9 +420,9 @@ class _Runner:
             )
         # A third point tests linearity: near the largest calibrated size,
         # or between the first two when the context is small.
-        units = first.units_at_most(CALIBRATION_SHARE_OF_CONTEXT * context)
-        if units <= CALIBRATION_UNITS[-1]:
-            units = (CALIBRATION_UNITS[0] + CALIBRATION_UNITS[-1]) // 2
+        units = first.units_at_most(min(CALIBRATION_SHARE_OF_CONTEXT * context, cap))
+        if units <= high:
+            units = (low + high) // 2
         if (problem := measure(units, first.predict(units))) is not None:
             return None, samples, problem
         calibration = fit_calibration(points())
@@ -422,6 +452,8 @@ class _Runner:
         )
         units = calibration.units_at_most(target)
         predicted = calibration.predict(units)
+        if (capped := self.over_cap(PREFIX_CACHE, predicted)) is not None:
+            return capped
         pairs = []
         for _ in range(self.config.pairs):
             prompt = self.prompt(units)
@@ -445,6 +477,15 @@ class _Runner:
     def context_fit(self, calibration: Calibration, context: int) -> ProbeResult:
         units = calibration.units_at_most(FIT_SHARE_OF_CONTEXT * context)
         predicted = calibration.predict(units)
+        if predicted > FIT_SHARE_OF_CONTEXT * context:
+            return skipped(
+                CONTEXT_FIT,
+                INCONCLUSIVE,
+                "context_too_small",
+                f"the prompt template alone takes about {calibration.intercept:.0f} "
+                f"tokens, leaving no room for a prompt of "
+                f"{FIT_SHARE_OF_CONTEXT:.0%} of the {context}-token context",
+            )
         if (capped := self.over_cap(CONTEXT_FIT, predicted)) is not None:
             return capped
         sample = self.send(self.prompt(units), predicted)
@@ -491,7 +532,16 @@ def run_ollama_audit(
     trained, trained_note = trained_context(settings, transport)
     notes = tuple(note for note in (loaded.note, trained_note) if note is not None)
     effective = loaded.context_length
-    context = effective if effective is not None else config.num_ctx
+    context = effective
+    if context is None and config.num_ctx is not None:
+        # Ollama caps num_ctx at the trained length, so a larger request
+        # would size a "fitting" prompt the server has to cut.
+        context = config.num_ctx if trained is None else min(config.num_ctx, trained)
+        capped = " capped at the trained maximum" if context < config.num_ctx else ""
+        notes += (
+            f"the sized probes assume a {context}-token context, the requested "
+            f"num_ctx{capped}, since the server did not report the loaded one",
+        )
 
     results: dict[str, ProbeResult] = {}
     if CONFIG_ECHO in config.probes:
@@ -528,7 +578,9 @@ def run_ollama_audit(
                 f"least {MIN_CONTEXT}",
             )
         else:
-            calibration, calibration_samples, problem = runner.calibrate(context)
+            calibration, calibration_samples, problem = runner.calibrate(
+                context, warmup.prompt_tokens
+            )
         if problem is not None:
             for probe in sized:
                 results[probe] = replace(problem, probe=probe)

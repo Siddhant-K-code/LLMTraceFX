@@ -63,6 +63,9 @@ COLD_CACHED_LIMIT = 0.5
 
 _UNIT = "Record {index:05d}: the quick brown fox jumps over the lazy dog.\n"
 _QUESTION = "\nWhat is the access code given at the start? Reply with the code only."
+# Every token of ASCII text covers at least one character, so a record adds
+# at most this many prompt tokens.
+UNIT_MAX_TOKENS = len(_UNIT.format(index=0))
 
 
 class EngineAuditError(ValueError):
@@ -424,6 +427,18 @@ def _evaluated_share(sample: Sample) -> float | None:
     return sample.prompt_tokens / sample.predicted_tokens
 
 
+def _mentions_context(error: str | None) -> bool:
+    text = (error or "").casefold()
+    return "context" in text or "token" in text
+
+
+def _refused(sample: Sample) -> bool:
+    status = sample.http_status
+    return (status is not None and 400 <= status < 500) or _mentions_context(
+        sample.error
+    )
+
+
 def classify_context_fit(sample: Sample, *, context: int) -> ProbeResult:
     evidence: dict[str, Any] = {"context": context, "request": sample.to_dict()}
     sent = _sent(sample, context)
@@ -432,7 +447,7 @@ def classify_context_fit(sample: Sample, *, context: int) -> ProbeResult:
         return ProbeResult(CONTEXT_FIT, outcome, reason, detail, evidence)
 
     if not sample.ok:
-        if sample.http_status is not None and sample.http_status != 200:
+        if _refused(sample):
             return result(
                 NOT_OBSERVED,
                 "refused_within_context",
@@ -468,11 +483,6 @@ def classify_context_fit(sample: Sample, *, context: int) -> ProbeResult:
     )
 
 
-def _mentions_context(error: str | None) -> bool:
-    text = (error or "").casefold()
-    return "context" in text or "token" in text
-
-
 def classify_overflow(sample: Sample, *, context: int) -> ProbeResult:
     evidence: dict[str, Any] = {"context": context, "request": sample.to_dict()}
     sent = _sent(sample, context)
@@ -481,10 +491,7 @@ def classify_overflow(sample: Sample, *, context: int) -> ProbeResult:
         return ProbeResult(OVERFLOW, outcome, reason, detail, evidence)
 
     if not sample.ok:
-        status = sample.http_status
-        if (status is not None and 400 <= status < 500) or _mentions_context(
-            sample.error
-        ):
+        if _refused(sample):
             return result(
                 OBSERVED, "refused", f"{sent}; the server refused it: {sample.error}"
             )
