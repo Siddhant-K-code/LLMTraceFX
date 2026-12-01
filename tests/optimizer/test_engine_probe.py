@@ -205,6 +205,24 @@ def test_an_http_error_fails_the_capture() -> None:
     assert info.error == "GET /metrics answered HTTP 401"
 
 
+def test_a_version_body_nested_too_deeply_is_ignored() -> None:
+    routes = Routes(
+        {
+            f"{BASE}/metrics": (200, VLLM_METRICS),
+            f"{BASE}/version": (200, b"[" * 20000),
+        }
+    )
+    info = capture(routes)
+    assert info.error is None
+    assert "version" not in info.settings
+
+
+def test_an_unexpected_probe_exception_fails_the_capture_without_its_message() -> None:
+    routes = Routes({f"{BASE}/metrics": RuntimeError(f"echo {CREDENTIAL}")})
+    info = capture(routes)
+    assert info.error == "the vllm probe failed unexpectedly (RuntimeError)"
+
+
 # --- SGLang ----------------------------------------------------------------------
 
 
@@ -253,6 +271,12 @@ def test_sglang_probe_falls_back_to_the_older_endpoint() -> None:
         f"{BASE}/server_info",
         f"{BASE}/get_server_info",
     ]
+
+
+def test_sglang_server_info_nested_too_deeply_fails_the_capture() -> None:
+    routes = Routes({f"{BASE}/server_info": (200, b"[" * 20000)})
+    info = capture(routes, probe="sglang")
+    assert info.error == "GET /server_info did not return JSON"
 
 
 def test_sglang_probe_of_another_server_fails_the_capture() -> None:
@@ -330,6 +354,7 @@ def test_declared_settings_flatten_and_need_no_request(tmp_path: Path) -> None:
         ([1], "must hold a JSON object"),
         ("{not json", "not valid JSON"),
         ('{"a": NaN}', "not valid JSON"),
+        ("[" * 20000, "not valid JSON"),
         ({"x" * 201: 1}, "longer than 200"),
         ({"a": "x" * 1025}, "longer than 1024"),
     ],

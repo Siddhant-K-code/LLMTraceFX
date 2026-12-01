@@ -2285,3 +2285,27 @@ def test_rows_that_send_nothing_never_capture(tmp_path):
     )
     assert result.verification.status is RowStatus.UNSUPPORTED
     assert capture.calls == 0
+
+
+def test_a_capture_that_raises_leaves_the_prior_artifacts_untouched(tmp_path):
+    bundle = build_manifest(tmp_path)
+    first = run_one(
+        tmp_path,
+        transport=FakeTransport(FakeResponse(answer_stream(GOOD_JSON_ANSWER))),
+        manifest_bundle=bundle,
+    )
+    run_dir = Path(first.verification.final_record_path).parent
+    marker = (run_dir / RUN_MANIFEST_NAME).read_bytes()
+
+    def stop() -> EngineConfigInfo:
+        raise RuntimeError("stop the batch")
+
+    with pytest.raises(RuntimeError, match="stop the batch"):
+        run_one(
+            tmp_path,
+            transport=ExplodingTransport(),
+            manifest_bundle=bundle,
+            resume=False,
+            engine_capture=stop,
+        )
+    assert (run_dir / RUN_MANIFEST_NAME).read_bytes() == marker

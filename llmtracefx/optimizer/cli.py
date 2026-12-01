@@ -1941,6 +1941,10 @@ def _effective_api_key_env(args: argparse.Namespace) -> str | None:
     return profile.credential_env_var if profile is not None else None
 
 
+class _EngineProbeUnusable(Exception):
+    """The run's first engine capture failed, so no row should send."""
+
+
 def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
     # Resolved once, up front, so that every failure path below scrubs
     # against the same name the request would have used.
@@ -2115,9 +2119,15 @@ def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
 
     engine_capture = None
     if engine_plan is not None:
+        # A probe that cannot work at all should stop the run before any
+        # row spends a request, not leave every record unverifiable. Only
+        # the first capture can stop it, and it happens only once a row is
+        # about to send, so resumed or unsupported rows never probe.
+        probe_proven = args.engine_probe is None
 
         def engine_capture() -> EngineConfigInfo:
-            return capture_engine_config(
+            nonlocal probe_proven
+            info = capture_engine_config(
                 probe=args.engine_probe,
                 endpoint=binding.endpoint,
                 declared=declared,
@@ -2125,34 +2135,34 @@ def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
                 timeout_seconds=binding.request_timeout_seconds,
                 transport_factory=UrllibStreamingTransport,
             )
+            if not probe_proven:
+                if info.error is not None:
+                    raise _EngineProbeUnusable(info.error)
+                probe_proven = True
+            return info
 
-        if args.engine_probe is not None:
-            # A probe that cannot work at all should stop the run before
-            # any row spends a request, not leave every record unverifiable.
-            preflight = engine_capture()
-            if preflight.error is not None:
-                print(
-                    f"llmtracefx-optimizer: error: --engine-probe "
-                    f"{args.engine_probe} failed before any row ran: "
-                    f"{_scrub_argv_values(preflight.error)}",
-                    file=sys.stderr,
-                )
-                return 1
-
-    results = run_selected_api_rows(
-        manifest,
-        manifest_dir=manifest_dir,
-        matrix_path=matrix_path,
-        output_dir=output_dir,
-        selection=selection,
-        binding=binding,
-        resume=not args.no_resume,
-        transport_factory=UrllibStreamingTransport,
-        environ=os.environ,
-        budget_gate=budget_gate,
-        budget_request_id=args.budget_request_id,
-        engine_capture=engine_capture,
-    )
+    try:
+        results = run_selected_api_rows(
+            manifest,
+            manifest_dir=manifest_dir,
+            matrix_path=matrix_path,
+            output_dir=output_dir,
+            selection=selection,
+            binding=binding,
+            resume=not args.no_resume,
+            transport_factory=UrllibStreamingTransport,
+            environ=os.environ,
+            budget_gate=budget_gate,
+            budget_request_id=args.budget_request_id,
+            engine_capture=engine_capture,
+        )
+    except _EngineProbeUnusable as exc:
+        print(
+            f"llmtracefx-optimizer: error: --engine-probe {args.engine_probe} "
+            f"failed before any request was sent: {_scrub_argv_values(str(exc))}",
+            file=sys.stderr,
+        )
+        return 1
     if not results:
         print("No matrix rows matched the selection filters", file=sys.stderr)
         return 1
@@ -4641,8 +4651,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Record the serving engine's settings in each row's record by "
             "reading the engine's own endpoints beside --endpoint: vLLM's "
             "vllm:cache_config_info metric and /version, or SGLang's "
-            "/server_info. Read once before the first row (the run stops if "
-            "that fails) and again before each request. compare-ab then "
+            "/server_info. Read just before each request; if the first read "
+            "fails, the run stops before sending anything. compare-ab then "
             "treats a difference there as a confound."
         ),
     )

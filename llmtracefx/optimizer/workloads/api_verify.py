@@ -1143,8 +1143,10 @@ def execute_api_row(
     never constructs a transport and therefore never opens a socket.
     ``engine_capture``, when given, is called the same way: once per row
     that will send a request, just before it, and its result is written
-    into the row's final record. It reports a failed capture in its result
-    rather than raising, so a probe that fails mid-run never stops a row.
+    into the row's final record. A failed capture is reported in its result
+    and the row still runs. Anything it raises propagates before this row's
+    existing artifacts are touched, so a caller can use that to stop a
+    batch.
     """
     resolved_environ = os.environ if environ is None else environ
     credential = resolved_environ.get(binding.credential_env_var, "").strip() or None
@@ -1405,16 +1407,17 @@ def execute_api_row(
                 artifacts_verified=True,
             )
 
+    # Read before the request so the settings are the ones it was served
+    # under, before the budget claim so nothing is left claimed, and before
+    # the marker is dropped so a capture that stops the batch leaves this
+    # row's prior artifacts as they were.
+    engine = None if engine_capture is None else engine_capture()
+
     # 6. Execute through the unmodified collector. Resume has declined to
     #    trust whatever was here, so the marker vouching for it is dropped
     #    before the first byte is overwritten and rewritten only once the
     #    replacement set is complete.
     (run_dir / RUN_MANIFEST_NAME).unlink(missing_ok=True)
-
-    # Read before the request so the settings are the ones it was served
-    # under, and before the budget claim so nothing is left claimed if the
-    # capture itself fails unexpectedly.
-    engine = None if engine_capture is None else engine_capture()
 
     if (budget_gate is None) != (budget_request_id is None):
         return _finish(

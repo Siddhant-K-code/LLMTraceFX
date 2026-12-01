@@ -384,7 +384,7 @@ def load_engine_config(path: Path, *, credential: str | None) -> dict[str, Any]:
         raise EngineConfigError(f"--engine-config could not be read: {exc}") from None
     try:
         payload = json.loads(text, parse_constant=reject_non_finite_json_constant)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise EngineConfigError(
             "--engine-config is not valid JSON with finite numbers"
         ) from None
@@ -547,7 +547,7 @@ def _probe_vllm(
     if status == 200:
         try:
             payload = json.loads(body, parse_constant=reject_non_finite_json_constant)
-        except ValueError:
+        except (ValueError, RecursionError):
             payload = None
         version = payload.get("version") if isinstance(payload, dict) else None
         if isinstance(version, str):
@@ -586,7 +586,7 @@ def _probe_sglang(
         raise _ProbeFailure(f"GET {path} answered HTTP {status}")
     try:
         payload = json.loads(body, parse_constant=reject_non_finite_json_constant)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise _ProbeFailure(f"GET {path} did not return JSON") from None
     if not isinstance(payload, dict):
         raise _ProbeFailure(f"GET {path} did not return a JSON object")
@@ -642,6 +642,14 @@ def capture_engine_config(
     except _ProbeFailure as exc:
         return EngineConfigInfo(
             probe=probe, error=redact_text_for_dry_run(str(exc), credential)
+        )
+    except Exception as exc:
+        # Whatever a server sends, the capture's caller sees a failed
+        # capture, never an exception. Only the type is kept: the message
+        # could quote the response.
+        return EngineConfigInfo(
+            probe=probe,
+            error=f"the {probe} probe failed unexpectedly ({type(exc).__name__})",
         )
     conflicts = sorted(
         key

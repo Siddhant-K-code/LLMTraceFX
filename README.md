@@ -1272,10 +1272,11 @@ Only an allowlist is kept, so launch commands, paths and keys an engine
 reports never reach a record. Values the engine works out at startup, such
 as how many KV blocks fit, go under `engine.observed` and are never
 compared. The probe sends GET requests with the run's credential to the
-endpoint's origin, once before the first row (a failure there exits 1
-before any request) and again just before each row's request, so every
-record carries the settings its request was served under. A later failure
-is written to that row's `engine.error` and the row still runs.
+endpoint's origin just before each row's request, so every record carries
+the settings its request was served under. If the first of those fails,
+the run exits 1 before sending any request. A later failure is written to
+that row's `engine.error` and the row still runs. Rows that resume or are
+unsupported send nothing, so they are never probed.
 
 Engine settings are not part of the configuration hash. A resumed row keeps
 the capture it was collected with, so adding `--engine-probe` to a finished
