@@ -172,9 +172,15 @@ attempt of each row.
 | `tool_call_schema_valid` | The first tool call names a declared tool and its arguments satisfy that tool's schema; expected values are not checked |
 
 Only `pass` decides the verdict and the exit code. The other metrics get the
-same paired analysis for diagnosis.
+same paired analysis for diagnosis. So does each workload category: every
+comparison's `by_category` gives the paired `pass` table, the difference and
+the sign test per category, and the text report lists them when there are two
+or more. These have no verdict and no correction for the number of
+categories; a low p in one category says where to look, not that it changed.
 
 Each provider's summary also tallies finish reasons, failure categories, the
+HTTP status of each failed request (`http_statuses`; `none` when it failed
+without one, as on a timeout or a stream that broke after a 200), the
 model name each response reported, tripped
 [stream conformance](load-sweeps.md#stream-conformance) rules, and the cost
 the provider reported. It also tallies where each response says it was served:
@@ -541,25 +547,50 @@ output directory with the same salt file. The commitment is the same, so the
 one already published covers it.
 
 `report` checks the salt and the matrix against `commitment.json` and refuses
-a commitment written after any row was sent. For each candidate it adds a
-verdict on `pass`:
+a commitment written after any row was sent. For each candidate it adds two
+verdicts, one on `pass` and one on coverage. On `pass`:
 
 | Verdict | Meaning |
 | --- | --- |
 | `public_better` | Against the reference, the candidate passed the public workloads more often than the private ones, past the level |
 | `not_detected` | No such difference at the level |
 | `too_few_workloads` | No split of this many workloads could reach the level |
-| `unsupported` | One of the shares has no row both providers answered |
+| `unsupported` | One of the shares has no row both providers graded |
 
 The statistic is the sum, over the private workloads, of the candidate's
-passes minus the reference's, on the rows both answered. The salt was drawn
-at random, so if the candidate could not tell the shares apart, every choice
-of which workloads are private was as likely as the one made. The one-sided
-p-value is the share of those choices whose sum is as low as the observed
-one. `--alpha` (default 0.05) is split across candidates. When the choices
-are few enough the p-value counts every one (`method: exact`); otherwise it
-draws random choices as `changepoint` does, with the seed the report records
-and `--seed` to reproduce it.
+passes minus the reference's, on the rows both graded. A row the provider
+answered with an error, or did not answer in time, is graded as a fail, so it
+counts here. The salt was drawn at random, so if the candidate could not tell
+the shares apart, every choice of which workloads are private was as likely
+as the one made. The one-sided p-value is the share of those choices whose
+sum is as low as the observed one. When the choices are few enough the
+p-value counts every one (`method: exact`); otherwise it draws random choices
+as `changepoint` does, with the seed the report records and `--seed` to
+reproduce it.
+
+A row drops out of that test when the candidate has no grade for it: it is
+`missing` because the run stopped before sending it, it is `untrusted`, or
+the grader could not score its answer. A candidate that recognised the public
+prompts could leave private rows that way rather than answer them worse. So
+for each workload `report` also counts the rows the reference graded and the
+candidate did not, and runs the same test on those counts, one-sided for more
+of them in the private share. Its verdict is in `coverage`:
+
+| Coverage verdict | Meaning |
+| --- | --- |
+| `public_better` | The candidate left more of the private workloads' rows ungraded than the public ones', past the level |
+| `not_detected` | No such difference at the level |
+| `too_few_workloads` | No split of this many workloads could reach the level |
+| `unsupported` | One of the shares has no row the reference graded |
+| `all_graded` | The candidate graded every row the reference graded, so there is nothing to test |
+
+`private_share.public_better` lists the candidates flagged on `pass`, and
+`public_better_coverage` those flagged on coverage. `--alpha` (default 0.05)
+is split by Bonferroni across the tests: the `pass` test of every candidate,
+and the coverage test of every candidate that left a row ungraded. Which rows
+a candidate left ungraded does not depend on the split, so choosing the tests
+this way keeps each one calibrated. When every row was graded, each candidate
+is tested at `alpha / candidates`, as before.
 
 The bound holds only if the salt was drawn once, before any answer was seen,
 and the split not redrawn until it looked a certain way; publishing the
@@ -569,12 +600,12 @@ than the reference does, not one that both treat alike. It needs enough
 workloads: with half of them private, the smallest p-value is
 `1 / C(m, m/2)`, and `commit` warns when that is above 0.05.
 
-| Level per candidate | Workloads |
+| Level per test | Workloads |
 | --- | --- |
 | 0.05 | 6 |
-| 0.025 (alpha 0.05, two candidates) | 8 |
+| 0.025 (alpha 0.05, two tests) | 8 |
 | 0.005 | 10 |
-| 0.0025 (alpha 0.005, two candidates) | 11 |
+| 0.0025 (alpha 0.005, two tests) | 11 |
 
 `verify_report.json` names no private workload, even where `--tokenizer`
 could not count one of its rows, so it can be published with the commitment.
@@ -604,7 +635,7 @@ the baseline's artifact expires, point the variable at a newer run.
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | `run` | Every row has an answer | Bad input, a refused run, or a row that could not be sent | `--dry-run` found a blocker |
-| `report` | No candidate is `degraded` or, with `--salt-file`, `public_better` | Bad input | A candidate is `degraded` or `public_better` |
+| `report` | No candidate is `degraded` or, with `--salt-file`, `public_better` on `pass` or coverage | Bad input | A candidate is `degraded`, or `public_better` on `pass` or coverage |
 | `commit` | The commitment was written, or is already there | Bad input, or rows already in the output directory | |
 | `drift` | No provider drifted | Bad input, or a provider is `incomplete` | A provider drifted, as `--alarm` defines it |
 | `changepoint` | No provider changed, or there are too few runs to tell | Bad input, or a provider is `incomplete` | A provider changed, as `--alarm` defines it |

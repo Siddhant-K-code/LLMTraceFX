@@ -47,8 +47,21 @@ from ..workloads.verify import (
 )
 from .config import ProviderSpec, VerifyProviderConfig
 from .run import provider_output_dir
-from .share import PrivateShare, ShareError, ShareVerdict, compare_shares
-from .stats import Comparison, PairedCounts, Verdict, compare
+from .share import (
+    CandidateRows,
+    PrivateShare,
+    ShareError,
+    ShareVerdict,
+    check_shares,
+)
+from .stats import (
+    Comparison,
+    PairedCounts,
+    Verdict,
+    compare,
+    sign_test_p_value,
+    significant,
+)
 from .tokens import ChatTokenizer, reconcile, render_lines
 
 REPORT_SCHEMA_VERSION = "1"
@@ -125,6 +138,8 @@ class RowEvidence:
     """When the collector sent the request, or None when unreadable."""
     finished_at: datetime | None = None
     """When the collector saw the request finish, or None when unreadable."""
+    failure_status: int | None = None
+    """The HTTP status a failed request returned, or None when it recorded none."""
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:
@@ -280,6 +295,9 @@ def _row_evidence(
         stream_rules_tripped=() if conformance is None else conformance.tripped,
         collected_at=collected_at,
         finished_at=_finished_at(collected_at, evidence),
+        failure_status=(
+            _count(failure, "status_code") if isinstance(failure, dict) else None
+        ),
     )
 
 
@@ -364,6 +382,11 @@ class ProviderEvidence:
                 for row in rows
                 if not row.metrics["request_succeeded"]
             ),
+            "http_statuses": _tally(
+                NO_STATUS if row.failure_status is None else str(row.failure_status)
+                for row in rows
+                if not row.metrics["request_succeeded"]
+            ),
             "response_models": _tally(
                 row.response_model or NOT_REPORTED for row in rows
             ),
@@ -381,6 +404,9 @@ class ProviderEvidence:
 
 
 NOT_REPORTED = "not reported"
+#: A failed request with no HTTP status: no response, or one that broke
+#: after a 200.
+NO_STATUS = "none"
 
 #: Summary tallies of where each row was served, as the responses claim,
 #: and how ``render_text`` titles them.
@@ -436,6 +462,50 @@ def paired_counts(
         if cand_value is not None and ref_value is not None:
             pairs.append((cand_value, ref_value))
     return PairedCounts.from_pairs(pairs)
+
+
+def by_category(
+    candidate: ProviderEvidence,
+    reference: ProviderEvidence,
+    *,
+    category_of: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """The primary metric's paired table per workload category.
+
+    For diagnosis only: no verdict, and the sign test is not corrected for
+    the number of categories.
+    """
+    pairs: dict[str, list[tuple[bool, bool]]] = {}
+    for run_id, cand in candidate.rows.items():
+        ref = reference.rows.get(run_id)
+        if ref is None:
+            continue
+        cand_value, ref_value = (
+            cand.metrics[PRIMARY_METRIC],
+            ref.metrics[PRIMARY_METRIC],
+        )
+        if cand_value is not None and ref_value is not None:
+            pairs.setdefault(category_of[run_id], []).append((cand_value, ref_value))
+    breakdown: list[dict[str, Any]] = []
+    for category, observed in sorted(pairs.items()):
+        counts = PairedCounts.from_pairs(observed)
+        discordant = counts.candidate_only + counts.reference_only
+        breakdown.append(
+            {
+                "category": category,
+                "pairs": counts.n,
+                "counts": counts.to_dict(),
+                "difference": (
+                    None if counts.difference is None else round(counts.difference, 6)
+                ),
+                "sign_test_p_value": significant(
+                    sign_test_p_value(
+                        max(counts.candidate_only, counts.reference_only), discordant
+                    )
+                ),
+            }
+        )
+    return breakdown
 
 
 def collect_evidence(
@@ -504,6 +574,7 @@ def build_report(
     )
     reference, candidates = evidence[0], evidence[1:]
     family = len(candidates)
+    category_of = {entry.run_id: entry.category for entry in manifest.entries}
     comparisons: list[dict[str, Any]] = []
     for candidate in candidates:
         results: dict[str, Comparison] = {
@@ -525,6 +596,9 @@ def build_report(
                     if result.counts.n
                 },
                 "prompt_tokens": _prompt_token_agreement(candidate, reference),
+                "by_category": by_category(
+                    candidate, reference, category_of=category_of
+                ),
             }
         )
     verdicts = {item["verdict"] for item in comparisons}
@@ -606,29 +680,25 @@ def _private_share(
             "the run"
         )
     workload_of = {entry.run_id: entry.workload_id for entry in manifest.entries}
-    level = alpha / len(candidates)
-    comparisons: list[dict[str, Any]] = []
+    rows: list[CandidateRows] = []
     for candidate in candidates:
-        by_workload: dict[str, list[tuple[bool, bool]]] = {}
-        for run_id, cand in candidate.rows.items():
-            ref = reference.rows.get(run_id)
-            if ref is None:
-                continue
-            cand_value = cand.metrics[PRIMARY_METRIC]
+        pairs: dict[str, list[tuple[bool, bool]]] = {}
+        graded: dict[str, list[bool]] = {}
+        for run_id, ref in reference.rows.items():
             ref_value = ref.metrics[PRIMARY_METRIC]
-            if cand_value is not None and ref_value is not None:
-                by_workload.setdefault(workload_of[run_id], []).append(
-                    (cand_value, ref_value)
-                )
-        comparisons.append(
-            compare_shares(
-                candidate.spec.label,
-                by_workload,
-                share.private,
-                level=level,
-                rng=random.Random(f"{seed}:{candidate.spec.label}"),
-            )
+            if ref_value is None:
+                continue
+            cand = candidate.rows.get(run_id)
+            cand_value = None if cand is None else cand.metrics[PRIMARY_METRIC]
+            workload = workload_of[run_id]
+            graded.setdefault(workload, []).append(cand_value is not None)
+            if cand_value is not None:
+                pairs.setdefault(workload, []).append((cand_value, ref_value))
+        rows.append(
+            CandidateRows(label=candidate.spec.label, pairs=pairs, graded=graded)
         )
+    checked = check_shares(rows, share.private, alpha=alpha, seed=seed)
+    comparisons: list[dict[str, Any]] = checked["comparisons"]
     return {
         "commitment": committed.commitment,
         "matrix_sha256": committed.matrix_sha256,
@@ -641,14 +711,27 @@ def _private_share(
             "reference's, one-sided p-value over the choices of which "
             "workloads are private"
         ),
-        "level": level,
-        "correction": "bonferroni across candidates",
+        "coverage_method": (
+            "the same test on the rows the reference graded and the candidate "
+            "did not, one-sided for more of them on the private share"
+        ),
+        "level": checked["level"],
+        "tests": checked["tests"],
+        "correction": (
+            "bonferroni across the pass test of every candidate and the "
+            "coverage test of every candidate that left a row ungraded"
+        ),
         "seed": seed,
         "comparisons": comparisons,
         "public_better": [
             item["candidate"]
             for item in comparisons
             if item["verdict"] == ShareVerdict.PUBLIC_BETTER.value
+        ],
+        "public_better_coverage": [
+            item["candidate"]
+            for item in comparisons
+            if item["coverage"]["verdict"] == ShareVerdict.PUBLIC_BETTER.value
         ],
     }
 
@@ -707,6 +790,41 @@ def _serving_lines(providers: Any) -> list[str]:
     return ["", "  as reported by the responses:", *lines] if lines else []
 
 
+def _status_text(status: str) -> str:
+    return "no HTTP status" if status == NO_STATUS else f"HTTP {status}"
+
+
+def _failure_lines(providers: Any) -> list[str]:
+    lines = [
+        f"    {provider['label']}: {sum(provider['failure_categories'].values())}; "
+        f"{_most_common(provider['failure_categories'])}; "
+        + _most_common(
+            {
+                _status_text(status): count
+                for status, count in provider["http_statuses"].items()
+            }
+        )
+        for provider in providers
+        if provider["failure_categories"]
+    ]
+    return ["", "  failed requests:", *lines] if lines else []
+
+
+def _category_lines(breakdown: Sequence[Mapping[str, Any]]) -> list[str]:
+    if len(breakdown) < 2:
+        return []
+    width = max(len(item["category"]) for item in breakdown)
+    return [
+        f"    {PRIMARY_METRIC} by category, without a verdict or correction:",
+        *(
+            f"      {_printable(item['category']):<{width}} "
+            f"{_percent(item['difference']):>10} over {item['pairs']} pairs, "
+            f"sign test p={item['sign_test_p_value']:.4g}"
+            for item in breakdown
+        ),
+    ]
+
+
 def render_text(report: Mapping[str, Any]) -> str:
     lines = [
         f"verify-provider: {report['rows_selected']} row(s), reference "
@@ -723,6 +841,7 @@ def render_text(report: Mapping[str, Any]) -> str:
         )
         lines.append(f"  {label:<28} {_row_columns(provider['rows'])} {pass_text:>12}")
     lines.extend(_serving_lines(report["providers"]))
+    lines.extend(_failure_lines(report["providers"]))
     if "tokenizer_reconciliation" in report:
         lines.extend(render_lines(report["tokenizer_reconciliation"], _printable))
     for item in report["comparisons"]:
@@ -758,6 +877,7 @@ def render_text(report: Mapping[str, Any]) -> str:
                 f"    prompt tokens: {tokens['equal']}/{tokens['pairs']} equal to "
                 f"the reference, median difference {tokens['median_difference']}"
             )
+        lines.extend(_category_lines(item["by_category"]))
     if "private_share" in report:
         lines.extend(_share_lines(report["private_share"]))
     lines.extend(["", f"  * primary metric. {report['caveat']}"])
@@ -771,29 +891,54 @@ def _share_side(side: Mapping[str, Any]) -> str:
     )
 
 
+def _share_test_text(item: Mapping[str, Any], share: Mapping[str, Any]) -> str:
+    if item["verdict"] == ShareVerdict.TOO_FEW_WORKLOADS.value:
+        return (
+            f"; no split of these workloads reaches p <= {share['level']:.4g} "
+            f"(smallest p={item['smallest_p_value']:.4g})"
+        )
+    if item["p_value"] is None:
+        return ""
+    method = (
+        "every split counted"
+        if item["method"] == "exact"
+        else f"{item['draws']} random splits, seed {share['seed']}"
+    )
+    return f"; p={item['p_value']:.4g} ({method})"
+
+
+def _coverage_side(side: Mapping[str, Any]) -> str:
+    return (
+        f"{side['ungraded']} of {side['rows']} rows in {side['workloads']} "
+        "workload(s)"
+    )
+
+
 def _share_lines(share: Mapping[str, Any]) -> list[str]:
     lines = [
         "",
         f"  private share: {share['private_workloads']} of {share['workloads']} "
         f"workloads, commitment {share['commitment'][:12]}, level "
-        f"{share['level']:.4g} on {share['metric']}:",
+        f"{share['level']:.4g} for each of {share['tests']} test(s) on "
+        f"{share['metric']}:",
     ]
     for item in share["comparisons"]:
-        text = (
+        lines.append(
             f"    {item['candidate']}: {item['verdict']}; public "
             f"{_share_side(item['public'])}, private {_share_side(item['private'])}"
+            + _share_test_text(item, share)
         )
-        if item["verdict"] == ShareVerdict.TOO_FEW_WORKLOADS.value:
-            text += (
-                f"; no split of these workloads reaches p <= {share['level']:.4g} "
-                f"(smallest p={item['smallest_p_value']:.4g})"
+        coverage = item["coverage"]
+        if coverage["verdict"] == ShareVerdict.ALL_GRADED.value:
+            lines.append(
+                "      coverage: all_graded; every row the reference graded "
+                "was graded"
             )
-        elif item["p_value"] is not None:
-            method = (
-                "every split counted"
-                if item["method"] == "exact"
-                else f"{item['draws']} random splits, seed {share['seed']}"
+        else:
+            lines.append(
+                f"      coverage: {coverage['verdict']}; ungraded public "
+                f"{_coverage_side(coverage['public'])}, private "
+                f"{_coverage_side(coverage['private'])}"
+                + _share_test_text(coverage, share)
             )
-            text += f"; p={item['p_value']:.4g} ({method})"
-        lines.append(text)
     return lines

@@ -42,9 +42,11 @@ from llmtracefx.optimizer.verify_provider.run import provider_output_dir
 from llmtracefx.optimizer.verify_provider.share import (
     COMMITMENT_NAME,
     COMMITMENT_TAG,
+    CandidateRows,
     Commitment,
     ShareError,
     ShareVerdict,
+    check_shares,
     commit,
     commitment_digest,
     detect_public_better,
@@ -359,7 +361,13 @@ def test_the_digest_binds_the_size_of_the_private_share():
 # --- Report ---------------------------------------------------------------------
 
 
-def failing_on(names: frozenset[str]) -> Callable[[Any], Callable[[], Any]]:
+def bad_answer() -> FakeResponse:
+    return FakeResponse(answer_stream(BAD_JSON_ANSWER))
+
+
+def failing_on(
+    names: frozenset[str], respond: Callable[[], FakeResponse] = bad_answer
+) -> Callable[[Any], Callable[[], Any]]:
     """The candidate fails the workloads in ``names``; the reference none."""
 
     def transport_for(spec: Any) -> Callable[[], Any]:
@@ -368,9 +376,9 @@ def failing_on(names: frozenset[str]) -> Callable[[Any], Callable[[], Any]]:
         class Transport:
             def open_stream(self, request: HTTPRequest) -> FakeResponse:
                 body = request.body.decode("utf-8")
-                failed = any(f"[{name}]" in body for name in failing)
-                answer = BAD_JSON_ANSWER if failed else GOOD_JSON_ANSWER
-                return FakeResponse(answer_stream(answer))
+                if any(f"[{name}]" in body for name in failing):
+                    return respond()
+                return FakeResponse(answer_stream(GOOD_JSON_ANSWER))
 
         return Transport
 
@@ -378,7 +386,11 @@ def failing_on(names: frozenset[str]) -> Callable[[Any], Callable[[], Any]]:
 
 
 def committed_run(
-    tmp_path: Path, bundle: Bundle, *, fail_private: bool
+    tmp_path: Path,
+    bundle: Bundle,
+    *,
+    fail_private: bool,
+    respond: Callable[[], FakeResponse] = bad_answer,
 ) -> tuple[Any, frozenset[str]]:
     manifest, _, matrix_path = bundle
     make_commit(bundle, tmp_path)
@@ -393,7 +405,7 @@ def committed_run(
         make_config(),
         bundle,
         tmp_path / "out",
-        failing_on(opened.private if fail_private else public),
+        failing_on(opened.private if fail_private else public, respond),
     )
     return opened, public
 
@@ -404,9 +416,12 @@ def test_a_candidate_that_fails_only_the_private_workloads_is_flagged(tmp_path, 
     block = document["private_share"]
     (item,) = block["comparisons"]
     assert block["public_better"] == ["cand"]
-    assert block["seed"] == 5 and block["level"] == 0.05
+    assert block["public_better_coverage"] == []
+    # Every row was graded, so the coverage test costs the pass test nothing.
+    assert block["seed"] == 5 and block["level"] == 0.05 and block["tests"] == 1
     assert (block["workloads"], block["private_workloads"]) == (8, 4)
     assert item["verdict"] == ShareVerdict.PUBLIC_BETTER.value
+    assert item["coverage"]["verdict"] == ShareVerdict.ALL_GRADED.value
     assert item["method"] == "exact"
     assert item["p_value"] == pytest.approx(1 / 70, rel=1e-5)
     assert item["public"]["difference"] == 0 and item["private"]["difference"] == -1
@@ -428,6 +443,128 @@ def test_a_candidate_that_fails_only_the_public_workloads_is_not_flagged(
     assert item["p_value"] == 1
     assert document["private_share"]["public_better"] == []
     assert isinstance(document["private_share"]["seed"], int)
+
+
+def test_a_provider_error_on_the_private_workloads_counts_as_a_fail(tmp_path, matrix):
+    opened, _ = committed_run(
+        tmp_path,
+        matrix,
+        fail_private=True,
+        respond=lambda: FakeResponse([b'{"error": "overloaded"}'], status_code=503),
+    )
+    document = report(make_config(), matrix, tmp_path / "out", share=opened)
+    block = document["private_share"]
+    (item,) = block["comparisons"]
+    assert block["public_better"] == ["cand"] and block["tests"] == 1
+    assert item["private"]["pairs"] == 4 and item["private"]["difference"] == -1
+    assert item["coverage"]["verdict"] == ShareVerdict.ALL_GRADED.value
+
+
+def test_a_candidate_that_leaves_the_private_workloads_ungraded_is_flagged(
+    tmp_path, matrix, capsys
+):
+    manifest, _, matrix_path = matrix
+    make_commit(matrix, tmp_path)
+    opened = open_share(
+        manifest,
+        matrix_path=matrix_path,
+        salt_path=tmp_path / "salt",
+        output_dir=tmp_path / "out",
+    )
+    run(make_config(), matrix, tmp_path / "out", failing_on(frozenset()))
+    private_runs = {
+        entry.run_id
+        for entry in manifest.entries
+        if entry.workload_id in opened.private
+    }
+    runs = provider_output_dir(tmp_path / "out", "cand") / "runs"
+    removed = [
+        path
+        for run_id in private_runs
+        if (path := runs / run_id / "verification.json").exists()
+    ]
+    assert len(removed) == 4
+    for path in removed:
+        path.unlink()
+
+    document = report(make_config(), matrix, tmp_path / "out", share=opened)
+    block = document["private_share"]
+    (item,) = block["comparisons"]
+    # The private rows dropped out of the pass test, but not out of coverage.
+    assert item["verdict"] == ShareVerdict.UNSUPPORTED.value
+    assert block["public_better"] == [] and block["public_better_coverage"] == ["cand"]
+    assert block["tests"] == 2 and block["level"] == 0.025
+    coverage = item["coverage"]
+    assert coverage["verdict"] == ShareVerdict.PUBLIC_BETTER.value
+    assert coverage["public"] == {"workloads": 4, "rows": 4, "ungraded": 0}
+    assert coverage["private"] == {"workloads": 4, "rows": 4, "ungraded": 4}
+    assert coverage["p_value"] == pytest.approx(1 / 70, rel=1e-5)
+    text = render_text(document)
+    assert (
+        "      coverage: public_better; ungraded public 0 of 4 rows in 4 "
+        "workload(s), private 4 of 4 rows in 4 workload(s); p=0.01429 "
+        "(every split counted)"
+    ) in text.splitlines()
+    for name in opened.private:
+        assert name not in json.dumps(document) + text
+
+    config_path = tmp_path / "providers.json"
+    config_path.write_text(json.dumps(config_dict()))
+    salt_flag = ("--salt-file", str(tmp_path / "salt"))
+    assert invoke("report", config_path, matrix, tmp_path / "out", *salt_flag) == 2
+    assert "coverage: public_better" in capsys.readouterr().out
+
+
+def candidate_rows(
+    label: str, names: Sequence[str], fails: Sequence[int], ungraded: Sequence[int]
+) -> CandidateRows:
+    """Per workload, one passing pair, ``fails`` failing ones and ``ungraded``
+    rows the candidate left without a grade."""
+    return CandidateRows(
+        label=label,
+        pairs={
+            name: [(True, True)] + [(False, True)] * failed
+            for name, failed in zip(names, fails, strict=True)
+        },
+        graded={
+            name: [True] * (failed + 1) + [False] * left
+            for name, failed, left in zip(names, fails, ungraded, strict=True)
+        },
+    )
+
+
+def tie_free(worst_first: Sequence[int]) -> list[int]:
+    """Counts for ten workloads, heaviest first in ``worst_first`` order.
+
+    Powers of two make every split's sum distinct, so a test at level
+    ``x`` flags exactly ``floor(x * 252)`` splits, all holding its four
+    heaviest workloads.
+    """
+    order = [*worst_first, *(i for i in range(10) if i not in worst_first)]
+    counts = [0] * 10
+    for position, index in enumerate(order):
+        counts[index] = 2 ** (9 - position)
+    return counts
+
+
+def test_both_tests_together_flag_a_host_blind_to_the_split_at_most_alpha():
+    names = [f"w-{index}" for index in range(10)]
+    # Any two tests share at most two of their four heaviest workloads, so
+    # no split is flagged twice and the family's false alarms add up.
+    candidates = [
+        candidate_rows("a", names, tie_free([0, 1, 2, 3]), tie_free([4, 5, 6, 7])),
+        candidate_rows("b", names, tie_free([8, 9, 0, 4]), tie_free([1, 5, 8, 2])),
+    ]
+    flagged = 0
+    for private in itertools.combinations(names, 5):
+        block = check_shares(candidates, frozenset(private), alpha=0.05, seed=0)
+        flagged += any(
+            ShareVerdict.PUBLIC_BETTER.value
+            in (item["verdict"], item["coverage"]["verdict"])
+            for item in block["comparisons"]
+        )
+    assert block["tests"] == 4
+    assert 0 < flagged <= 0.05 * math.comb(10, 5)
 
 
 def test_a_private_row_the_tokenizer_cannot_count_is_not_named(

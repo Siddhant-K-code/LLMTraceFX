@@ -653,7 +653,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
     else:
         print(render_text(report))
         print(f"\nwrote {path}")
-    flagged = report.get("private_share", {}).get("public_better")
+    shared = report.get("private_share", {})
+    flagged = shared.get("public_better") or shared.get("public_better_coverage")
     return 2 if report["degraded"] or flagged else 0
 
 

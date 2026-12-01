@@ -518,7 +518,11 @@ def test_provider_errors_fail_the_row_and_are_retried_on_rerun(tmp_path, bundle)
     assert failed["metrics"]["pass"]["sign_test_p_value"] == 0.125
     assert failed["verdict"] == Verdict.INCONCLUSIVE.value
     assert first["degraded"] is False
-    assert "sign test p=0.125: inconclusive" in render_text(first)
+    assert cand["http_statuses"] == {"503": 3}
+    assert by_label(first)["ref"]["http_statuses"] == {}
+    text = render_text(first)
+    assert "sign test p=0.125: inconclusive" in text
+    assert "    cand: 3; http_status (3); HTTP 503 (3)" in text.splitlines()
 
     rerun = Answers(cand=stream(GOOD_JSON_ANSWER))
     plans, _ = run(make_config(), bundle, output_dir, rerun)
@@ -530,6 +534,67 @@ def test_provider_errors_fail_the_row_and_are_retried_on_rerun(tmp_path, bundle)
     assert comparison["verdict"] == Verdict.INCONCLUSIVE.value
     assert comparison["metrics"]["pass"]["projected_pairs"] > 3
     assert second["degraded"] is False
+
+
+def test_pass_is_broken_down_by_workload_category(tmp_path):
+    pack = {
+        **REFUND_TOOL_PACK,
+        "workloads": [
+            *REFUND_TOOL_PACK["workloads"],
+            {
+                **STRUCTURED_JSON_PROFILE_EXTRACTION.to_dict(),
+                "workload_id": "profile",
+            },
+        ],
+    }
+    matrix_dir = tmp_path / "matrix"
+    write_matrix(
+        generate_matrix(
+            model_id="local/test-model",
+            model_family="qwen3_next",
+            output_dir=str(matrix_dir),
+            workload_pack=WorkloadPack.from_dict(pack),
+            context_tiers=TIERS,
+            mtp_depths=(2,),
+        )
+    )
+    matrix_path = matrix_dir / "manifest.json"
+    mixed = (MatrixManifest.read_json(matrix_path), matrix_dir, matrix_path)
+    data = config_dict()
+    data["providers"].append({**data["providers"][1], "label": "cut"})
+    config = make_config(data)
+
+    # The reference answers every row with JSON, so only its JSON rows pass.
+    run(
+        config,
+        mixed,
+        tmp_path / "out",
+        Answers(
+            ref=stream(GOOD_JSON_ANSWER),
+            cand=unavailable,
+            cut=lambda: FakeResponse([b"data: {not json\n\n"]),
+        ),
+    )
+    document = report(config, mixed, tmp_path / "out")
+
+    breakdown = document["comparisons"][0]["by_category"]
+    assert [
+        (item["category"], item["pairs"], item["difference"]) for item in breakdown
+    ] == [("structured_json", 3, -1.0), ("tool_call", 3, 0.0)]
+    assert [item["sign_test_p_value"] for item in breakdown] == [0.125, 1.0]
+    assert breakdown[0]["counts"]["reference_only"] == 3
+    assert by_label(document)["cand"]["http_statuses"] == {"503": 6}
+    assert by_label(document)["cut"]["http_statuses"] == {"none": 6}
+    lines = render_text(document).splitlines()
+    start = lines.index("    pass by category, without a verdict or correction:")
+    assert lines[start + 1 : start + 3] == [
+        "      structured_json  -100.0 pp over 3 pairs, sign test p=0.125",
+        "      tool_call          +0.0 pp over 3 pairs, sign test p=1",
+    ]
+    assert any(
+        line.startswith("    cut: 6; ") and line.endswith("; no HTTP status (6)")
+        for line in lines
+    )
 
 
 def test_evidence_from_an_edited_providers_file_is_not_compared(tmp_path, bundle):
