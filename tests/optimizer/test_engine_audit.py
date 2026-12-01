@@ -1,0 +1,482 @@
+"""``audit-engine`` against a simulated Ollama. Nothing is sent."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from llmtracefx.optimizer.cli import main
+from llmtracefx.optimizer.collectors.openai_api import (
+    HTTPRequest,
+    TransportConnectionError,
+)
+from llmtracefx.optimizer.engine_audit import cli as audit_cli
+from llmtracefx.optimizer.engine_audit.ollama import (
+    OllamaAuditConfig,
+    run_ollama_audit,
+)
+from llmtracefx.optimizer.engine_audit.probes import (
+    CONFIG_ECHO,
+    CONTEXT_FIT,
+    INCONCLUSIVE,
+    NOT_OBSERVED,
+    OBSERVED,
+    OVERFLOW,
+    PREFIX_CACHE,
+    PROBES,
+    UNSUPPORTED,
+    EngineAuditError,
+    Sample,
+    classify_config_echo,
+    classify_context_fit,
+    classify_overflow,
+    classify_prefix_cache,
+    fit_calibration,
+    random_nonce,
+)
+
+ROOT = "http://127.0.0.1:11434"
+MODEL = "qwen2.5:0.5b"
+CODE = re.compile(r"The access code is (\S+)\.")
+
+
+@dataclass
+class FakeResponse:
+    status_code: int
+    chunks: Sequence[bytes]
+
+    def iter_bytes(self) -> Iterator[bytes]:
+        yield from self.chunks
+
+    def close(self) -> None:
+        pass
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def advance(self, ms: float) -> None:
+        self.now += ms / 1000.0
+
+    def __call__(self) -> float:
+        self.now += 0.0001
+        return self.now
+
+
+@dataclass
+class FakeOllama:
+    """Enough of Ollama for the probes.
+
+    A prompt costs ``intercept + per_record * records`` tokens. Over the
+    context, ``overflow`` decides: ``truncate`` keeps the last half like
+    Ollama does, ``refuse`` answers HTTP 400. ``cache`` decides what a
+    repeated prompt costs: ``reuse`` skips its prefill, ``recompute`` does
+    not, and ``claim`` recomputes while reporting it cached.
+    """
+
+    clock: Clock
+    context: int | None = 2048
+    report_context: bool = True
+    trained: int = 32768
+    overflow: str = "truncate"
+    cache: str = "reuse"
+    report_counts: bool = True
+    chat_status: int = 200
+    up: bool = True
+    intercept: int = 78
+    per_record: int = 18
+    ms_per_token: float = 0.05
+    seen: set[str] = field(default_factory=set)
+    requests: list[HTTPRequest] = field(default_factory=list)
+    chat_bodies: list[dict[str, Any]] = field(default_factory=list)
+
+    def open_stream(self, request: HTTPRequest) -> FakeResponse:
+        self.requests.append(request)
+        if not self.up:
+            raise TransportConnectionError("refused")
+        path = request.url.removeprefix(ROOT)
+        if path == "/api/version":
+            return self._json({"version": "0.35.1"})
+        if path == "/api/ps":
+            entry: dict[str, Any] = {"name": MODEL, "model": MODEL, "digest": "ab" * 32}
+            if self.report_context and self.context is not None:
+                entry["context_length"] = self.context
+            return self._json({"models": [entry]})
+        if path == "/api/show":
+            return self._json(
+                {
+                    "model_info": {
+                        "general.architecture": "qwen2",
+                        "qwen2.context_length": self.trained,
+                    }
+                }
+            )
+        assert path == "/api/chat", path
+        body = json.loads(request.body)
+        self.chat_bodies.append(body)
+        if self.chat_status != 200:
+            return self._json({"error": "model not found"}, self.chat_status)
+        return self._chat(body["messages"][-1]["content"])
+
+    def _json(self, payload: Any, status: int = 200) -> FakeResponse:
+        return FakeResponse(status, [json.dumps(payload).encode()])
+
+    def _chat(self, prompt: str) -> FakeResponse:
+        tokens = self.intercept + self.per_record * prompt.count("Record ")
+        cut = self.context is not None and tokens > self.context
+        if cut and self.overflow == "refuse":
+            return self._json(
+                {"error": "the input length exceeds the context length"}, 400
+            )
+        evaluated = self.context // 2 + 2 if cut and self.context else tokens
+        warm = prompt in self.seen
+        self.seen.add(prompt)
+        cached = evaluated - 1 if warm and self.cache != "recompute" else 20
+        prefill = 1 if warm and self.cache == "reuse" else evaluated
+        self.clock.advance(prefill * self.ms_per_token)
+        match = CODE.search(prompt)
+        answer = "unknown" if cut or match is None else match.group(1)
+        final: dict[str, Any] = {
+            "message": {"role": "assistant", "content": ""},
+            "done": True,
+            "done_reason": "stop",
+            "load_duration": 1_000_000,
+        }
+        if self.report_counts:
+            final.update(
+                prompt_eval_count=evaluated,
+                prompt_eval_cached_count=cached,
+                prompt_eval_duration=int(prefill * self.ms_per_token * 1e6),
+            )
+        lines = [
+            {"message": {"role": "assistant", "content": answer}, "done": False},
+            final,
+        ]
+        return FakeResponse(200, [(json.dumps(line) + "\n").encode() for line in lines])
+
+
+def audit(engine: FakeOllama, **overrides: Any) -> Any:
+    values: dict[str, Any] = {"model": MODEL, "base_url": ROOT, "num_ctx": 2048}
+    values.update(overrides)
+    return run_ollama_audit(
+        OllamaAuditConfig(**values), transport=engine, clock=engine.clock
+    )
+
+
+def sent_tokens(engine: FakeOllama) -> list[int]:
+    return [
+        engine.intercept
+        + engine.per_record * body["messages"][-1]["content"].count("Record ")
+        for body in engine.chat_bodies
+    ]
+
+
+def outcomes(report: Any) -> dict[str, tuple[str, str]]:
+    return {probe.probe: (probe.outcome, probe.reason) for probe in report.probes}
+
+
+def sample(
+    *,
+    ttft: float | None = 100.0,
+    prompt: int | None = 1000,
+    cached: int | None = 0,
+    predicted: float | None = 1000.0,
+    status: int | None = 200,
+    failure: str | None = None,
+    error: str | None = None,
+) -> Sample:
+    return Sample(
+        prompt_sha256="0" * 64,
+        units=50,
+        predicted_tokens=predicted,
+        http_status=status,
+        failure=failure,
+        error=error,
+        ttft_ms=ttft,
+        prompt_tokens=prompt,
+        cached_tokens=cached,
+        prompt_eval_ms=None,
+        done_reason="stop",
+        needle_found=None,
+    )
+
+
+def test_random_nonce_is_fixed_length_digits() -> None:
+    nonces = {random_nonce() for _ in range(50)}
+    assert len(nonces) == 50
+    assert all(len(nonce) == 12 and nonce.isdigit() for nonce in nonces)
+
+
+def test_calibration_recovers_a_line_and_flags_a_curve() -> None:
+    line = fit_calibration([(2, 114), (5, 168), (8, 222)])
+    assert line is not None and line.linear
+    assert line.intercept == pytest.approx(78)
+    assert line.tokens_per_unit == pytest.approx(18)
+    assert line.units_at_most(1734) == 92
+    assert line.units_at_least(3072) == 167
+    curve = fit_calibration([(2, 114), (5, 200), (8, 222)])
+    assert curve is not None and not curve.linear
+    assert fit_calibration([(2, 100), (8, 100)]) is None
+
+
+@pytest.mark.parametrize(
+    ("cold", "warm", "cold_cached", "warm_cached", "expected"),
+    [
+        (100, 10, 0, 990, (OBSERVED, "reused")),
+        (100, 10, 0, 0, (INCONCLUSIVE, "speedup_without_reported_reuse")),
+        (100, 95, 0, 0, (NOT_OBSERVED, "recomputed")),
+        (100, 95, 0, 990, (NOT_OBSERVED, "reported_reuse_without_speedup")),
+        (20, 19, 0, 0, (INCONCLUSIVE, "prefill_too_short")),
+        (100, 10, 600, 990, (INCONCLUSIVE, "cold_already_cached")),
+        (100, 65, 0, 990, (INCONCLUSIVE, "between_thresholds")),
+    ],
+)
+def test_prefix_cache_rules(
+    cold: float,
+    warm: float,
+    cold_cached: int,
+    warm_cached: int,
+    expected: tuple[str, str],
+) -> None:
+    pairs = [
+        (sample(ttft=cold, cached=cold_cached), sample(ttft=warm, cached=warm_cached))
+    ] * 3
+    result = classify_prefix_cache(pairs)
+    assert (result.outcome, result.reason) == expected
+
+
+@pytest.mark.parametrize(
+    ("evaluated", "status", "error", "fit", "overflow"),
+    [
+        (1000, 200, None, (OBSERVED, "evaluated_whole"), (INCONCLUSIVE, "not_over_context")),
+        (500, 200, None, (NOT_OBSERVED, "cut_within_context"), (NOT_OBSERVED, "silently_truncated")),
+        (930, 200, None, (INCONCLUSIVE, "near_threshold"), (INCONCLUSIVE, "near_threshold")),
+        (None, 200, None, (UNSUPPORTED, "no_prompt_count"), (UNSUPPORTED, "no_prompt_count")),
+        (None, 400, "HTTP 400: too long", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
+        (None, 500, "HTTP 500: boom", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
+        (None, 500, "HTTP 500: input exceeds the context", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
+        (None, None, "timed out", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
+    ],
+)  # fmt: skip
+def test_context_rules(
+    evaluated: int | None,
+    status: int | None,
+    error: str | None,
+    fit: tuple[str, str],
+    overflow: tuple[str, str],
+) -> None:
+    measured = sample(
+        prompt=evaluated,
+        status=status,
+        error=error,
+        failure=None if error is None else "failed",
+    )
+    fit_result = classify_context_fit(measured, context=2048)
+    overflow_result = classify_overflow(measured, context=2048)
+    assert (fit_result.outcome, fit_result.reason) == fit
+    assert (overflow_result.outcome, overflow_result.reason) == overflow
+
+
+@pytest.mark.parametrize(
+    ("requested", "effective", "expected"),
+    [
+        (2048, 2048, (OBSERVED, "matches_request")),
+        (65536, 32768, (NOT_OBSERVED, "changed")),
+        (None, 4096, (INCONCLUSIVE, "not_requested")),
+        (2048, None, (UNSUPPORTED, "no_effective_context")),
+    ],
+)
+def test_config_echo_rules(
+    requested: int | None, effective: int | None, expected: tuple[str, str]
+) -> None:
+    result = classify_config_echo(
+        requested=requested, effective=effective, trained=32768
+    )
+    assert (result.outcome, result.reason) == expected
+
+
+def test_silent_truncation_is_not_observed_and_exits_2() -> None:
+    engine = FakeOllama(Clock())
+    report = audit(engine)
+    assert outcomes(report) == {
+        CONFIG_ECHO: (OBSERVED, "matches_request"),
+        PREFIX_CACHE: (OBSERVED, "reused"),
+        CONTEXT_FIT: (OBSERVED, "evaluated_whole"),
+        OVERFLOW: (NOT_OBSERVED, "silently_truncated"),
+    }
+    assert report.exit_code == 2
+    overflow = report.probes[-1]
+    assert overflow.remedy is not None and "truncate: false" in overflow.remedy
+    assert overflow.evidence["request"]["needle_found"] is False
+    assert report.probes[2].evidence["request"]["needle_found"] is True
+    assert report.calibration is not None
+    assert report.calibration.intercept == pytest.approx(78)
+    assert report.model.digest == "ab" * 32
+    assert report.model.trained_context == 32768
+
+    # One set of options throughout, since a num_ctx change reloads the model.
+    options = {
+        json.dumps(body["options"], sort_keys=True) for body in engine.chat_bodies
+    }
+    assert options == {
+        json.dumps(
+            {"num_ctx": 2048, "num_predict": 16, "seed": 0, "temperature": 0.0},
+            sort_keys=True,
+        )
+    }
+    assert all("think" not in body for body in engine.chat_bodies)
+
+    # Each cold run is a new prompt; its warm run repeats it.
+    pairs = report.probes[1].evidence["pairs"]
+    colds = [pair["cold"]["prompt_sha256"] for pair in pairs]
+    assert len(set(colds)) == len(colds)
+    assert all(
+        pair["warm"]["prompt_sha256"] == pair["cold"]["prompt_sha256"] for pair in pairs
+    )
+
+    payload = json.loads(json.dumps(report.to_dict()))
+    assert payload["kind"] == "llmtracefx.engine_audit"
+    assert payload["counts"] == {
+        OBSERVED: 3,
+        NOT_OBSERVED: 1,
+        INCONCLUSIVE: 0,
+        UNSUPPORTED: 0,
+    }
+    assert "access code" not in json.dumps(payload)
+
+
+def test_refused_overflow_and_recomputed_cache() -> None:
+    report = audit(FakeOllama(Clock(), overflow="refuse", cache="recompute"))
+    assert outcomes(report)[OVERFLOW] == (OBSERVED, "refused")
+    assert outcomes(report)[PREFIX_CACHE] == (NOT_OBSERVED, "recomputed")
+    report = audit(FakeOllama(Clock(), overflow="refuse", cache="claim"))
+    assert outcomes(report)[PREFIX_CACHE] == (
+        NOT_OBSERVED,
+        "reported_reuse_without_speedup",
+    )
+    assert audit(FakeOllama(Clock(), overflow="refuse")).exit_code == 0
+
+
+def test_clamped_context_names_the_cap() -> None:
+    engine = FakeOllama(Clock(), context=32768)
+    report = audit(engine, num_ctx=65536, probes=(CONFIG_ECHO,))
+    (echo,) = report.probes
+    assert (echo.outcome, echo.reason) == (NOT_OBSERVED, "changed")
+    assert echo.remedy is not None and "32768 or less" in echo.remedy
+    assert not engine.chat_bodies[1:], "only the warm-up is sent"
+
+
+def test_prompt_cap_and_small_context_send_nothing_oversized() -> None:
+    report = audit(
+        FakeOllama(Clock(), context=4096), num_ctx=4096, max_prompt_tokens=4096
+    )
+    assert outcomes(report)[CONTEXT_FIT] == (OBSERVED, "evaluated_whole")
+    assert outcomes(report)[OVERFLOW] == (INCONCLUSIVE, "over_prompt_cap")
+
+    # Calibration stays under the cap too, however large the context.
+    engine = FakeOllama(Clock(), context=32768)
+    report = audit(engine, num_ctx=32768, max_prompt_tokens=4096)
+    assert max(sent_tokens(engine)) <= 4096
+    assert outcomes(report)[CONTEXT_FIT] == (INCONCLUSIVE, "over_prompt_cap")
+
+    # A template near the cap stops calibration before a prompt crosses it:
+    # from the warm-up alone (950), or once the first point gives the slope.
+    for intercept, sent in ((950, 1), (900, 2)):
+        engine = FakeOllama(Clock(), intercept=intercept)
+        report = audit(engine, max_prompt_tokens=1000)
+        assert {probe: outcomes(report)[probe] for probe in PROBES[1:]} == (
+            dict.fromkeys(PROBES[1:], (INCONCLUSIVE, "over_prompt_cap"))
+        )
+        assert len(engine.chat_bodies) == sent
+        assert max(sent_tokens(engine)) <= 1000
+
+    # A template that fills most of the context leaves no fitting prompt.
+    report = audit(FakeOllama(Clock(), intercept=1750), probes=(CONTEXT_FIT,))
+    assert outcomes(report)[CONTEXT_FIT] == (INCONCLUSIVE, "context_too_small")
+
+    engine = FakeOllama(Clock(), context=256)
+    report = audit(engine, num_ctx=256)
+    assert {probe: outcomes(report)[probe] for probe in PROBES[1:]} == dict.fromkeys(
+        PROBES[1:], (INCONCLUSIVE, "context_too_small")
+    )
+    assert len(engine.chat_bodies) == 1
+
+
+def test_missing_server_facts_are_unsupported() -> None:
+    engine = FakeOllama(Clock(), report_context=False)
+    report = audit(engine, num_ctx=None)
+    assert set(outcomes(report).values()) == {
+        (UNSUPPORTED, "no_effective_context"),
+        (UNSUPPORTED, "no_context_length"),
+    }
+    assert any("context_length" in note for note in report.model.notes)
+
+    # A requested context still sizes the probes when /api/ps is silent.
+    report = audit(FakeOllama(Clock(), report_context=False))
+    assert outcomes(report)[OVERFLOW] == (NOT_OBSERVED, "silently_truncated")
+
+    # ... capped at the trained maximum, as Ollama caps num_ctx.
+    engine = FakeOllama(Clock(), context=4096, trained=4096, report_context=False)
+    report = audit(engine, num_ctx=8192, probes=(CONTEXT_FIT,))
+    assert outcomes(report)[CONTEXT_FIT] == (OBSERVED, "evaluated_whole")
+    assert any("4096-token context" in note for note in report.model.notes)
+
+    report = audit(FakeOllama(Clock(), report_counts=False))
+    assert {probe: outcomes(report)[probe] for probe in PROBES[1:]} == dict.fromkeys(
+        PROBES[1:], (UNSUPPORTED, "no_prompt_count")
+    )
+
+
+def test_warmup_failure_explains_itself() -> None:
+    with pytest.raises(EngineAuditError, match="ollama pull qwen2.5:0.5b"):
+        audit(FakeOllama(Clock(), chat_status=404))
+    with pytest.raises(EngineAuditError, match="is Ollama running"):
+        audit(FakeOllama(Clock(), up=False))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"pairs": 0}, {"max_warm_ratio": 0.8}, {"probes": ()}, {"num_ctx": 0}],
+)
+def test_config_rejects_bad_settings(overrides: dict[str, Any]) -> None:
+    with pytest.raises(EngineAuditError):
+        OllamaAuditConfig(model=MODEL, **overrides)
+
+
+def test_cli_writes_the_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        audit_cli, "UrllibStreamingTransport", lambda: FakeOllama(Clock())
+    )
+    argv = ["audit-engine", "--engine", "ollama", "--model", MODEL]
+    with pytest.raises(SystemExit) as exited:
+        main([*argv, "--num-ctx", "2048", "--output-dir", str(tmp_path)])
+    assert exited.value.code == 2
+    payload = json.loads((tmp_path / "engine_audit.json").read_text())
+    assert payload["engine"] == {
+        "name": "ollama",
+        "endpoint": ROOT,
+        "version": "0.35.1",
+        "version_source": f"GET {ROOT}/api/version",
+        "version_error": None,
+    }
+    assert payload["exit_code"] == 2
+    out = capsys.readouterr().out
+    assert "overflow      NOT OBSERVED" in out
+    assert "Remedy: send truncate: false" in out
+
+    with pytest.raises(SystemExit) as exited:
+        main([*argv, "--pairs", "0", "--output-dir", str(tmp_path / "bad")])
+    assert exited.value.code == 1
+    assert "--pairs must be from 1 to 10" in capsys.readouterr().err
+    assert not (tmp_path / "bad").exists()
