@@ -28,6 +28,8 @@ weights an endpoint serves.
 - [Cost](#cost)
 - [Trust](#trust)
 - [Drift](#drift)
+- [Changepoint](#changepoint)
+- [On a schedule](#on-a-schedule)
 - [Exit codes](#exit-codes)
 - [Not yet covered](#not-yet-covered)
 
@@ -310,7 +312,13 @@ is not a bound over a schedule. Every check shares one baseline, so a baseline
 that came out unusually well or badly can raise alarms on several checks in a
 row. Use a smaller alpha for frequent checks, and when an alarm looks wrong,
 run again and record a new baseline. This is a fixed-baseline check, like a
-Shewhart chart; it does not accumulate small changes across runs.
+Shewhart chart; it does not accumulate small changes across runs, which
+[`changepoint`](#changepoint) does.
+
+The sign test also treats each flipped row as an independent coin flip. Rows
+that fail together, as they can when an endpoint has a bad hour, raise an
+alarm more often than alpha. `changepoint` assumes nothing about the rows
+inside a run.
 
 `--alarm any` (the default) exits 2 on `drifted_down` or `drifted_up`, since a
 provider that got better has changed too. `--alarm down` exits 2 only on
@@ -328,16 +336,105 @@ Each provider also lists the model name, `served_by`, `system_fingerprint` and
 route its responses reported in both runs, and the text names those that
 changed. A new fingerprint with an unchanged pass rate is still worth a look.
 
-### On a schedule
+## Changepoint
+
+`drift` compares this run with one baseline. `changepoint` reads every earlier
+run of the same providers file and matrix and asks whether a provider's pass
+count changed at some point across them. Put each earlier run's output
+directory in one parent directory, then:
+
+```bash
+uv run llmtracefx-optimizer verify-provider changepoint \
+  --config providers.json \
+  --matrix output/verify-matrix/manifest.json \
+  --output-dir output/verify-latest \
+  --history-dir output/verify-history
+```
+
+Each subdirectory of `--history-dir` must be the `--output-dir` of one earlier
+run, and is named by its directory name. The runs are put in order by when
+their requests were sent, and this run must be the newest. For each provider
+it prints every run's pass count and a verdict, and for a change the two runs
+it falls between and the pass rate on each side. It writes
+`changepoint_report.json` to the output directory, sends nothing and needs no
+API key.
+
+| Verdict | Meaning |
+| --- | --- |
+| `changed_down` | The pass count fell at some point across the runs |
+| `changed_up` | The pass count rose at some point across the runs |
+| `no_change_detected` | The runs show no change at the level |
+| `too_few_runs` | No order of this many runs could reach the level. The text says how many it needs |
+| `incomplete` | This run has missing, untrusted or ungraded rows or a row with no readable request time, two runs overlap in time, or an earlier run is not older than this one |
+| `unsupported` | This run has no row the provider supports |
+
+The statistic is the standardised CUSUM statistic on each run's pass count.
+For every split of the runs into an earlier and a later part, it takes the
+difference in mean pass count, scaled for the size of each part, and keeps the
+largest. The p-value is the share of orders of the runs that reach a statistic
+as large. When a provider did not change, every order of its runs was as
+likely as the one observed, so `--alpha` bounds the chance of a false alarm
+whatever happens inside each run. Rows that fail together in a bad hour make
+one unusual run, not more evidence. `--alpha` (default 0.05) covers both
+directions and is split across providers. `--alarm` works as in `drift`.
+
+Only `pass` decides. Each run also lists the rate of every other metric, and
+the model name, `served_by`, `system_fingerprint` and route its responses
+reported; the text names those that changed from one run to the next. Testing
+every metric would add false alarms or need a smaller level for each.
+
+The bound rests on the runs being exchangeable when nothing changed. A slow
+trend breaks that too, so a change means the runs are not alike, not that a
+single step happened between the two runs named. It also rests on which runs
+are read being fixed in advance: choose the window, for example every run
+since the baseline, before looking, and do not drop runs because they look
+odd. A change that came and went may not show.
+
+With `T` runs, no order can have a p-value below `2 / C(T, floor(T / 2))`, so
+a change needs at least this many runs:
+
+| Level per provider | Runs |
+| --- | --- |
+| 0.05 | 8 |
+| 0.025 (alpha 0.05, two providers) | 9 |
+| 0.005 | 11 |
+| 0.0025 (alpha 0.005, two providers) | 12 |
+
+With fewer, the verdict is `too_few_runs` and the exit code 0.
+
+When the runs are few, or their pass counts repeat, the p-value counts every
+distinct order and is exact (`method: exact`). Otherwise it draws at least
+9,999 random orders, and at least 100 divided by the level, and reports
+`(1 + hits) / (draws + 1)`, which keeps the bound (`method: monte_carlo`). The
+draws use a fresh seed each time, which the report records. `--seed` reruns a
+report with that seed; it is for reproducing one only, since a seed chosen
+after seeing the result voids the bound.
+
+A run whose rows for a provider are missing, untrusted or ungraded, or lack a
+readable request time, is left out of that provider's runs and listed with the
+reason. The same in this run makes the provider `incomplete`. So do two runs
+whose requests overlap in time, which is what a copy of a run, or a run
+resumed from one, contains, since it would count the same answers twice.
+
+## On a schedule
 
 [`examples/workflows/verify-provider-drift.yml`](../examples/workflows/verify-provider-drift.yml)
-runs this weekly in GitHub Actions. It runs every provider under
-`--max-cost-usd`, keeps each run as an artifact, and compares it with the run
-named by the repository variable `VERIFY_PROVIDER_BASELINE_RUN_ID` at alpha
-0.01. On a drift it opens an issue labelled `provider-drift`, or comments on
-the open one, linking both runs. The file's header lists the setup. Artifacts
-expire, after 90 days by default, so point the variable at a newer run before
-the baseline's does.
+runs both checks weekly in GitHub Actions. It runs every provider under
+`--max-cost-usd` and keeps each run as an artifact. `drift` compares the run
+with the one named by the repository variable `VERIFY_PROVIDER_BASELINE_RUN_ID`,
+and `changepoint` reads every finished run on the same branch since that one
+whose artifact has not expired. Each check runs at alpha 0.005, so a run
+raises a false alarm with probability at most 0.01, under each check's
+assumptions. On a change it opens an issue labelled `provider-drift`, or
+comments on the open one, with the reports and links to the runs. The file's
+header lists the setup.
+
+With two providers at 0.005, `changepoint` needs 12 runs, about three months
+of weekly runs. Artifacts expire after 90 days by default, which keeps about
+13 runs in the window; run it more often for a longer one. A change keeps
+showing until the baseline variable moves past it, and moving the variable
+restarts the window, so move it once you have dealt with the change. Before
+the baseline's artifact expires, point the variable at a newer run.
 
 ## Exit codes
 
@@ -346,6 +443,7 @@ the baseline's does.
 | `run` | Every row has an answer | Bad input, a refused run, or a row that could not be sent | `--dry-run` found a blocker |
 | `report` | No candidate is `degraded` | Bad input | A candidate is `degraded` |
 | `drift` | No provider drifted | Bad input, or a provider is `incomplete` | A provider drifted, as `--alarm` defines it |
+| `changepoint` | No provider changed, or there are too few runs to tell | Bad input, or a provider is `incomplete` | A provider changed, as `--alarm` defines it |
 
 ## Not yet covered
 
@@ -358,7 +456,3 @@ These are planned in
 - Prompt token counts are compared between providers but not yet reconciled
   against the local tokenizer and chat template.
 
-Planned in [#226](https://github.com/Siddhant-K-code/LLMTraceFX/issues/226):
-
-- `drift` compares each run with one baseline. Accumulating evidence across a
-  history of runs, as CUSUM does, would catch a small lasting change sooner.

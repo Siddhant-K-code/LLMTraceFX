@@ -18,6 +18,14 @@ from ..workloads.matrix import (
 )
 from ..workloads.schema import ContextTier, WorkloadCategory
 from ..workloads.verify import RowSelection, RowStatus
+from .changepoint import (
+    CHANGEPOINT_NAME,
+    ChangepointError,
+    build_changepoint_report,
+    find_history,
+    render_changepoint_text,
+    write_changepoint_report,
+)
 from .config import VerifyProviderConfig, VerifyProviderConfigError
 from .drift import (
     DRIFT_NAME,
@@ -226,7 +234,65 @@ def add_verify_provider_parser(subparsers: Any) -> argparse.ArgumentParser:
     )
     drift.add_argument("--json", action="store_true", help="Print the report as JSON")
     drift.set_defaults(func=_cmd_drift)
+
+    changepoint = commands.add_parser(
+        "changepoint",
+        help=(
+            "Test whether each provider's pass count changed at some point "
+            "across earlier runs of the same providers file and matrix and "
+            f"this one; write {CHANGEPOINT_NAME}"
+        ),
+        allow_abbrev=False,
+    )
+    _add_common_arguments(changepoint)
+    changepoint.add_argument(
+        "--history-dir",
+        required=True,
+        help=(
+            "A directory holding one subdirectory per earlier run, each that "
+            "run's --output-dir"
+        ),
+    )
+    changepoint.add_argument(
+        "--alpha",
+        type=_fraction(0.0, 0.5, "--alpha"),
+        default=DEFAULT_ALPHA,
+        help=(
+            "Chance of a false alarm per check when no provider changed, "
+            f"across every provider and both directions; default {DEFAULT_ALPHA}"
+        ),
+    )
+    changepoint.add_argument(
+        "--alarm",
+        choices=[alarm.value for alarm in Alarm],
+        default=Alarm.ANY.value,
+        help="Exit 2 on a change in either direction (any) or only a drop (down)",
+    )
+    changepoint.add_argument(
+        "--seed",
+        type=_seed,
+        default=None,
+        help=(
+            "Seed for the random orders drawn when there are too many to "
+            "count; only to reproduce a report, which records the seed it "
+            "used (default: a fresh one each time)"
+        ),
+    )
+    changepoint.add_argument(
+        "--json", action="store_true", help="Print the report as JSON"
+    )
+    changepoint.set_defaults(func=_cmd_changepoint)
     return verify
+
+
+def _seed(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--seed must be an integer") from None
+    if not 0 <= value < 1 << 63:
+        raise argparse.ArgumentTypeError("--seed must be from 0 to 2**63 - 1")
+    return value
 
 
 def _selection(args: argparse.Namespace) -> RowSelection:
@@ -256,6 +322,11 @@ def _load(
             **(
                 {"--baseline-dir": str(args.baseline_dir)}
                 if getattr(args, "baseline_dir", None) is not None
+                else {}
+            ),
+            **(
+                {"--history-dir": str(args.history_dir)}
+                if getattr(args, "history_dir", None) is not None
                 else {}
             ),
         },
@@ -500,6 +571,53 @@ def _cmd_drift(args: argparse.Namespace) -> int:
         print(render_drift_text(report))
         print(f"\nwrote {path}")
     if report["drifted"]:
+        return 2
+    if report["incomplete"]:
+        print(
+            f"{_PROG}: error: cannot check "
+            + ", ".join(report["incomplete"])
+            + "; see the problems listed above",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _cmd_changepoint(args: argparse.Namespace) -> int:
+    loaded = _load(args)
+    if isinstance(loaded, int):
+        return loaded
+    config, manifest = loaded
+    matrix_path = Path(args.matrix)
+    output_dir = Path(args.output_dir)
+    try:
+        history = find_history(Path(args.history_dir), output_dir=output_dir)
+    except (ChangepointError, OSError) as exc:
+        return _fail(str(exc))
+    report = build_changepoint_report(
+        config,
+        manifest,
+        manifest_dir=matrix_path.parent,
+        matrix_path=matrix_path,
+        output_dir=output_dir,
+        history=history,
+        selection=_selection(args),
+        alpha=args.alpha,
+        alarm=Alarm(args.alarm),
+        seed=args.seed,
+    )
+    if report["rows_selected"] == 0:
+        return _fail("no autoregressive matrix rows matched the selection filters")
+    try:
+        path = write_changepoint_report(report, output_dir)
+    except OSError as exc:
+        return _fail(f"cannot write {CHANGEPOINT_NAME}: {exc}")
+    if args.json:
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        print(render_changepoint_text(report))
+        print(f"\nwrote {path}")
+    if report["changed"]:
         return 2
     if report["incomplete"]:
         print(

@@ -16,7 +16,7 @@ import statistics
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -120,6 +120,8 @@ class RowEvidence:
     stream_rules_tripped: tuple[str, ...]
     collected_at: datetime | None
     """When the collector sent the request, or None when unreadable."""
+    finished_at: datetime | None = None
+    """When the collector saw the request finish, or None when unreadable."""
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:
@@ -157,6 +159,25 @@ def _timestamp(data: Mapping[str, Any], key: str) -> datetime | None:
     except ValueError:
         return None
     return value if value.tzinfo is not None else None
+
+
+def _finished_at(
+    started: datetime | None, evidence: Mapping[str, Any]
+) -> datetime | None:
+    """The request's start plus the client's measured time to completion."""
+    timeline = evidence.get("timeline")
+    offset = timeline.get("completed_offset_ms") if isinstance(timeline, dict) else None
+    if (
+        started is None
+        or isinstance(offset, bool)
+        or not isinstance(offset, (int, float))
+        or not 0 <= offset < 1e12
+    ):
+        return None
+    try:
+        return started + timedelta(milliseconds=offset)
+    except OverflowError:
+        return None
 
 
 def _count(data: Mapping[str, Any], key: str) -> int | None:
@@ -227,6 +248,7 @@ def _row_evidence(
         conformance = stream_conformance_from_dict(evidence.get("stream_conformance"))
     except ValueError:
         conformance = None
+    collected_at = _timestamp(evidence, "collected_at")
 
     return RowEvidence(
         run_id=plan.entry.run_id,
@@ -253,7 +275,8 @@ def _row_evidence(
             else None
         ),
         stream_rules_tripped=() if conformance is None else conformance.tripped,
-        collected_at=_timestamp(evidence, "collected_at"),
+        collected_at=collected_at,
+        finished_at=_finished_at(collected_at, evidence),
     )
 
 

@@ -2052,10 +2052,13 @@ detects a change in behaviour; it never proves which model an endpoint serves.
 `verify-provider drift --baseline-dir output/verify` compares each provider
 with itself in an earlier run and exits 2 when its pass rate changed beyond
 the margin. As in `report`, an exact sign test must agree.
+`verify-provider changepoint --history-dir output/history` reads every earlier
+run too and exits 2 when a provider's pass count changed at some point across
+them, by a permutation test on the standardised CUSUM statistic.
 [`examples/workflows/verify-provider-drift.yml`](examples/workflows/verify-provider-drift.yml)
-runs it weekly and opens an issue on a change. See
+runs both weekly and opens an issue on a change. See
 [`docs/verify-provider.md`](docs/verify-provider.md) for the providers file,
-the statistics, resume and drift.
+the statistics, resume, drift and changepoint.
 
 ## Perf gate in CI
 
