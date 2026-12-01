@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import pytest
 
+from llmtracefx.optimizer.collectors._shared import config_hash
 from llmtracefx.optimizer.collectors.mlx import (
     MLXCollectionConfig,
     MLXCollectorError,
@@ -160,6 +161,9 @@ def test_collect_mlx_writes_normalized_record_and_response(tmp_path):
     assert record.tokens.generated_tokens == 2
     assert record.command.workload_hash.startswith("sha256:")
     assert record.command.config_hash.startswith("sha256:")
+    # The hashed settings are recorded, including defaults absent from argv.
+    assert config_hash(record.command.config) == record.command.config_hash
+    assert record.command.config["temperature"] == 0.0
     assert record.timing.prefill.provenance == MetricProvenance.MEASURED_WALL_CLOCK
     assert record.timing.decode.provenance == MetricProvenance.MEASURED_WALL_CLOCK
     assert record.memory.active.value == 1024

@@ -134,6 +134,8 @@ def test_experiment_record_rejects_non_object_nested_values(field: str) -> None:
         ("runtime", "name", {}),
         ("runtime", "backend", []),
         ("command", "config_hash", {}),
+        ("command", "config", []),
+        ("command", "config", "sha256:x"),
         ("speculative", "method", []),
         ("instruments", "tool", []),
         ("instruments", "tool_version", {}),

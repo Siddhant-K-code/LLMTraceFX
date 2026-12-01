@@ -2697,66 +2697,71 @@ def _normalized_query_identity(
 
 
 def _config_identity_hash(config: APICollectionConfig) -> str:
+    return config_hash(_config_identity_payload(config))
+
+
+def _config_identity_payload(config: APICollectionConfig) -> dict[str, Any]:
+    """Every setting that identifies the request, with no secret in it.
+
+    Endpoint query values appear only as the sha256 of the raw query, and
+    callers run ``assert_credential_not_embedded`` first, so a credential
+    never reaches this payload.
+    """
     parts = parse_endpoint(config.endpoint)
-    identity: str = config_hash(
-        {
-            "provider": config.provider,
-            "endpoint_origin": f"{parts.scheme}://{parts.netloc}",
-            "endpoint_path": parts.path,
-            "endpoint_query_pair_count": len(
-                parse_qsl(parts.query, keep_blank_values=True)
-            ),
-            "endpoint_query_identity": _normalized_query_identity(
-                parts.query,
-                delimiter_present="?" in config.endpoint,
-            ),
-            "model_id": config.model_id,
-            "model_revision": config.model_revision,
-            # The variable name is deployment plumbing, not request identity.
-            # Two runs differing only in which variable held the key issue
-            # byte-identical requests, and hashing a value that may be the
-            # credential itself would persist a derivation of a secret this
-            # collector promises never to hash.
-            "request_parameters": _core_request_parameters(config),
-            "provider_extensions": _extension_fields(config),
-            # Two runs that classify the same finish reason differently are
-            # not the same measurement configuration, even though they
-            # issue byte-identical requests. The difference is in what the
-            # response is taken to mean, which is exactly what a config
-            # identity is for.
-            "finish_reasons": config.finish_reasons.identity(),
-            "request_timeout_seconds": config.request_timeout_seconds,
-            # Two runs that kept different numbers of event rows did not
-            # produce the same evidence, even though they issued the same
-            # request, so they are not the same collector configuration.
-            "retained_event_limit": config.retained_event_limit,
-            "system_prompt_sha256": (
-                None
-                if config.system_prompt is None
-                else sha256_text(config.system_prompt)
-            ),
-            # Only written when set, so existing config hashes are unchanged.
-            **({"trtllm_return_metrics": True} if config.trtllm_return_metrics else {}),
-            **(
-                {}
-                if config.tools is None
-                else {"tools_sha256": _tools_sha256(config.tools)}
-            ),
-            # Header values and the salt value vary per session or per run
-            # and the salt is private, so only names and presence count.
-            **(
-                {
-                    "extra_header_names": sorted(
-                        name.lower() for name, _ in config.extra_headers
-                    )
-                }
-                if config.extra_headers
-                else {}
-            ),
-            **({"cache_salt_sent": True} if config.cache_salt is not None else {}),
-        }
-    )
-    return identity
+    return {
+        "provider": config.provider,
+        "endpoint_origin": f"{parts.scheme}://{parts.netloc}",
+        "endpoint_path": parts.path,
+        "endpoint_query_pair_count": len(
+            parse_qsl(parts.query, keep_blank_values=True)
+        ),
+        "endpoint_query_identity": _normalized_query_identity(
+            parts.query,
+            delimiter_present="?" in config.endpoint,
+        ),
+        "model_id": config.model_id,
+        "model_revision": config.model_revision,
+        # The variable name is deployment plumbing, not request identity.
+        # Two runs differing only in which variable held the key issue
+        # byte-identical requests, and hashing a value that may be the
+        # credential itself would persist a derivation of a secret this
+        # collector promises never to hash.
+        "request_parameters": _core_request_parameters(config),
+        "provider_extensions": _extension_fields(config),
+        # Two runs that classify the same finish reason differently are
+        # not the same measurement configuration, even though they
+        # issue byte-identical requests. The difference is in what the
+        # response is taken to mean, which is exactly what a config
+        # identity is for.
+        "finish_reasons": config.finish_reasons.identity(),
+        "request_timeout_seconds": config.request_timeout_seconds,
+        # Two runs that kept different numbers of event rows did not
+        # produce the same evidence, even though they issued the same
+        # request, so they are not the same collector configuration.
+        "retained_event_limit": config.retained_event_limit,
+        "system_prompt_sha256": (
+            None if config.system_prompt is None else sha256_text(config.system_prompt)
+        ),
+        # Only written when set, so existing config hashes are unchanged.
+        **({"trtllm_return_metrics": True} if config.trtllm_return_metrics else {}),
+        **(
+            {}
+            if config.tools is None
+            else {"tools_sha256": _tools_sha256(config.tools)}
+        ),
+        # Header values and the salt value vary per session or per run
+        # and the salt is private, so only names and presence count.
+        **(
+            {
+                "extra_header_names": sorted(
+                    name.lower() for name, _ in config.extra_headers
+                )
+            }
+            if config.extra_headers
+            else {}
+        ),
+        **({"cache_salt_sent": True} if config.cache_salt is not None else {}),
+    }
 
 
 def _request_headers(config: APICollectionConfig, credential: str) -> dict[str, str]:
@@ -5142,6 +5147,7 @@ def _build_record(
             argv=tuple(plan.command),
             config_hash=plan.config_hash,
             workload_hash=plan.workload_hash,
+            config=_config_identity_payload(config),
         ),
         repetition=RepetitionInfo(
             warmup_repetitions=0,

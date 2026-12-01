@@ -25,6 +25,7 @@ from urllib.parse import quote
 
 import pytest
 
+from llmtracefx.optimizer.collectors._shared import config_hash
 from llmtracefx.optimizer.collectors.openai_api import (
     _CREDENTIAL_QUERY_QUALIFIERS,
     _CREDENTIAL_QUERY_TERMS,
@@ -614,6 +615,11 @@ def test_successful_stream_produces_evidence_and_artifacts(tmp_path: Path) -> No
     # hardware.
     assert restored.runtime.backend is None
     assert restored.runtime.provider == "z.ai"
+    # The exact payload the plan hashed, so a reader can name which setting
+    # two differing hashes disagree on.
+    assert restored.command.config_hash == build_request_plan(config).config_hash
+    assert config_hash(restored.command.config) == restored.command.config_hash
+    assert restored.command.config["request_parameters"]["model"] == "glm-5.3"
 
 
 def test_time_to_first_token_ignores_empty_and_reasoning_only_chunks(

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from llmtracefx.optimizer.collectors._shared import config_hash
 from llmtracefx.optimizer.collectors.native_mtp import (
     MLX_LM_STRIPS_MTP_WEIGHTS_FAMILIES,
     MLX_VLM_EXPERIMENTAL_MTP_FAMILIES,
@@ -212,6 +213,8 @@ def test_collect_native_mtp_produces_explicit_unsupported_record(tmp_path):
 
     persisted = ExperimentRecord.read_json(tmp_path / "artifacts" / "record.json")
     assert persisted.outcome.success is False
+    assert config_hash(persisted.command.config) == persisted.command.config_hash
+    assert persisted.command.config["capability_supported"] is False
     capability_payload = json.loads(
         (tmp_path / "artifacts" / "capability_report.json").read_text()
     )
@@ -363,6 +366,9 @@ def test_capable_path_labels_native_mtp_and_records_only_exposed_fields(
     assert result.record.speculative.accepted_tokens == 2
     assert result.record.speculative.verification_time is None
     assert result.response_text == "hello world"
+    command = result.record.command
+    assert config_hash(command.config) == command.config_hash
+    assert command.config["capability_supported"] is True
 
 
 def test_capable_path_without_runtime_raises_clear_error(tmp_path, monkeypatch):

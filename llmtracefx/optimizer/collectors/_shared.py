@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..manifest import collect_environment_manifest
-from ..schema import Measurement, MetricProvenance, PlatformInfo
+from ..schema import CommandInfo, Measurement, MetricProvenance, PlatformInfo
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -107,3 +107,15 @@ def config_hash(payload: dict[str, Any]) -> str:
     import json
 
     return sha256_text(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
+def hashed_command(
+    *, argv: tuple[str, ...], config: dict[str, Any], workload_hash: str | None
+) -> CommandInfo:
+    """The run's command with ``config_hash`` and the exact payload it hashes."""
+    return CommandInfo(
+        argv=tuple(argv),
+        config_hash=config_hash(config),
+        workload_hash=workload_hash,
+        config=config,
+    )
