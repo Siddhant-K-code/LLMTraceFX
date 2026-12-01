@@ -6748,9 +6748,9 @@ def test_a_chunk_mixing_reasoning_and_answer_drops_the_section(
 def test_positions_past_the_cap_are_counted_not_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import llmtracefx.optimizer.collectors.openai_api as module
-
-    monkeypatch.setattr(module, "_MAX_LOGPROB_POSITIONS", 2)
+    monkeypatch.setattr(
+        "llmtracefx.optimizer.collectors.openai_api._MAX_LOGPROB_POSITIONS", 2
+    )
     config = make_config(tmp_path, top_logprobs=1)
     chunks = logprob_stream(
         logprob_chunk(lp("a", -0.1), lp("b", -0.2), lp("c", -0.3), lp("d", -0.4))
@@ -6795,8 +6795,6 @@ def test_logprobs_spelling_the_credential_are_withheld(
 def test_a_cut_or_capped_section_ending_inside_the_credential_is_withheld(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import llmtracefx.optimizer.collectors.openai_api as module
-
     prefix = API_KEY[: _MIN_LEAKED_PREFIX_CHARS + 2]
     entries = [lp("ok ", -0.1), *(lp(piece, -0.1) for piece in _spelled(prefix))]
 
@@ -6807,7 +6805,10 @@ def test_a_cut_or_capped_section_ending_inside_the_credential_is_withheld(
     for artifact in cut.output_dir.iterdir():
         assert prefix not in artifact.read_text(encoding="utf-8")
 
-    monkeypatch.setattr(module, "_MAX_LOGPROB_POSITIONS", len(entries))
+    monkeypatch.setattr(
+        "llmtracefx.optimizer.collectors.openai_api._MAX_LOGPROB_POSITIONS",
+        len(entries),
+    )
     capped = make_config(tmp_path / "capped", top_logprobs=1)
     rest = [lp(piece, -0.1) for piece in _spelled(API_KEY[len(prefix) :])]
     run(capped, logprob_stream(logprob_chunk(*entries, *rest, content="ok")))
@@ -6915,15 +6916,18 @@ def test_held_back_entries_after_the_reasoning_are_never_persisted(
 def test_held_back_entries_past_the_cap_keep_the_positions_a_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
 ) -> None:
-    import llmtracefx.optimizer.collectors.openai_api as module
-
     small = _logprob_cost(LogprobPosition(token="a", logprob=-0.1))
     if limit == "positions":
-        monkeypatch.setattr(module, "_MAX_LOGPROB_POSITIONS", 2)
+        monkeypatch.setattr(
+            "llmtracefx.optimizer.collectors.openai_api._MAX_LOGPROB_POSITIONS", 2
+        )
     else:
         # The long held entry overflows the budget, and the short one after
         # it would still fit, so only the cap keeps it out.
-        monkeypatch.setattr(module, "_MAX_LOGPROB_EVIDENCE_COST", 3 * small)
+        monkeypatch.setattr(
+            "llmtracefx.optimizer.collectors.openai_api._MAX_LOGPROB_EVIDENCE_COST",
+            3 * small,
+        )
     config = make_config(tmp_path, top_logprobs=1)
     chunks = logprob_stream(
         flush_chunk(lp("a", -0.1), lp("b", -0.2), lp("c" * 100, -0.3)),
