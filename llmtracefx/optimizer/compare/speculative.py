@@ -30,14 +30,12 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from ..collectors._shared import config_hash
 from ..verify_provider.stats import significant, two_sided_sign_test
+from .ab_result import MetricResult
 from .evidence import SystemRun
-
-if TYPE_CHECKING:
-    from .ab import MetricResult
 
 DEFAULT_MIN_SPEEDUP = 0.05
 FAMILY_SLOTS = 2
