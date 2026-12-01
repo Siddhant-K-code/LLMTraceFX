@@ -47,6 +47,7 @@ from ..replay.tokenizer import (
     _local_file,
     _version,
     fetch_optional_file,
+    list_optional_folder,
     load_tokenizer,
 )
 from ..workloads.api_verify import _resolve_path, _workload_tools
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
     from .report import ProviderEvidence
 
 CHAT_TEMPLATE_FILE = "chat_template.jinja"
+#: Named templates beside chat_template.jinja, one ``<name>.jinja`` each.
+CHAT_TEMPLATE_DIR = "additional_chat_templates"
 TOKENIZER_CONFIG_FILE = "tokenizer_config.json"
 SPECIAL_TOKENS_MAP_FILE = "special_tokens_map.json"
 MAX_TEMPLATE_FILE_BYTES = 16 * 1024 * 1024
@@ -85,9 +88,8 @@ COUNTED = (
 
 @dataclass(frozen=True)
 class ChatTemplate:
-    file: str
-    """The file the template came from."""
-    file_sha256: str
+    files: Mapping[str, str]
+    """The sha256 of each file the templates came from, by repo path."""
     sources: Mapping[str, str]
     """Template text by name; a single template is named ``default``."""
     special_tokens: Mapping[str, str]
@@ -106,11 +108,15 @@ class ChatTokenizer:
         tools: Sequence[Mapping[str, Any]] | None,
     ) -> str:
         # transformers picks the tool_use template whenever tools are passed.
-        name = (
-            TOOL_TEMPLATE
-            if tools is not None and TOOL_TEMPLATE in self.compiled
-            else DEFAULT_TEMPLATE
-        )
+        if tools is not None and TOOL_TEMPLATE in self.compiled:
+            name = TOOL_TEMPLATE
+        elif DEFAULT_TEMPLATE in self.compiled:
+            name = DEFAULT_TEMPLATE
+        else:
+            raise TokenizerError(
+                f"no chat template is named '{DEFAULT_TEMPLATE}'"
+                + ("" if tools is None else f" or '{TOOL_TEMPLATE}'")
+            )
         # A JSON round trip hands the template plain data and nothing else.
         rendered: str = self.compiled[name].render(
             messages=json.loads(json.dumps(list(messages))),
@@ -134,8 +140,10 @@ class ChatTokenizer:
         identity.update(
             special_tokens="only those the chat template writes",
             chat_template={
-                "file": self.template.file,
-                "file_sha256": self.template.file_sha256,
+                "files": [
+                    {"file": file, "sha256": digest}
+                    for file, digest in self.template.files.items()
+                ],
                 "templates": sorted(self.template.sources),
                 "renderer": "jinja2",
                 "renderer_version": self.renderer_version,
@@ -283,10 +291,14 @@ def _special_tokens(config: Mapping[str, Any]) -> dict[str, str]:
     return tokens
 
 
-def _chat_template(name: str, find: Callable[[str], Path | None]) -> ChatTemplate:
-    """Read the template the way transformers does.
+def _chat_template(
+    name: str, find: Callable[[str], Path | None], listing: Callable[[], list[str]]
+) -> ChatTemplate:
+    """Read the templates the way transformers does.
 
-    ``chat_template.jinja`` takes priority over a ``chat_template`` in
+    ``chat_template.jinja`` is the ``default`` template and each
+    ``additional_chat_templates/<name>.jinja`` a named one; when any of
+    these files exists, they replace the ``chat_template`` in
     ``tokenizer_config.json``. The named special tokens come from the
     config, overridden by ``special_tokens_map.json`` for a config
     without ``added_tokens_decoder``.
@@ -294,27 +306,34 @@ def _chat_template(name: str, find: Callable[[str], Path | None]) -> ChatTemplat
     config_path = find(TOKENIZER_CONFIG_FILE)
     config_bytes = b"" if config_path is None else _read_bytes(config_path)
     config = {} if config_path is None else _read_object(config_path, config_bytes)
-    jinja_path = find(CHAT_TEMPLATE_FILE)
-    if jinja_path is not None:
-        data = _read_bytes(jinja_path)
+    sources: dict[str, str] = {}
+    files: dict[str, str] = {}
+    jinja_files = [(CHAT_TEMPLATE_FILE, DEFAULT_TEMPLATE)] + [
+        (f"{CHAT_TEMPLATE_DIR}/{filename}", filename.removesuffix(".jinja"))
+        for filename in listing()
+        if filename.endswith(".jinja")
+    ]
+    for file, template_name in jinja_files:
+        path = find(file)
+        if path is None:
+            if file == CHAT_TEMPLATE_FILE:
+                continue
+            raise TokenizerError(f"{name} lists {file} but it could not be read")
+        data = _read_bytes(path)
         try:
-            sources = {DEFAULT_TEMPLATE: data.decode("utf-8")}
+            sources[template_name] = data.decode("utf-8")
         except UnicodeError as exc:
-            raise TokenizerError(f"{CHAT_TEMPLATE_FILE} is not UTF-8: {exc}") from exc
-        file, digest = CHAT_TEMPLATE_FILE, hashlib.sha256(data).hexdigest()
-    elif config.get("chat_template") is not None:
+            raise TokenizerError(f"{file} is not UTF-8: {exc}") from exc
+        files[file] = hashlib.sha256(data).hexdigest()
+    if not sources:
+        if config.get("chat_template") is None:
+            raise TokenizerError(
+                f"{name} has no chat template: no {CHAT_TEMPLATE_FILE}, no "
+                f"{CHAT_TEMPLATE_DIR}/ and no chat_template in "
+                f"{TOKENIZER_CONFIG_FILE}"
+            )
         sources = _sources(config["chat_template"])
-        file = TOKENIZER_CONFIG_FILE
-        digest = hashlib.sha256(config_bytes).hexdigest()
-    else:
-        raise TokenizerError(
-            f"{name} has no chat template: no {CHAT_TEMPLATE_FILE} and no "
-            f"chat_template in {TOKENIZER_CONFIG_FILE}"
-        )
-    if DEFAULT_TEMPLATE not in sources:
-        raise TokenizerError(
-            f"{name} has named chat templates but none named '{DEFAULT_TEMPLATE}'"
-        )
+        files[TOKENIZER_CONFIG_FILE] = hashlib.sha256(config_bytes).hexdigest()
     special = _special_tokens(config)
     if "added_tokens_decoder" not in config:
         map_path = find(SPECIAL_TOKENS_MAP_FILE)
@@ -322,9 +341,7 @@ def _chat_template(name: str, find: Callable[[str], Path | None]) -> ChatTemplat
             special.update(
                 _special_tokens(_read_object(map_path, _read_bytes(map_path)))
             )
-    return ChatTemplate(
-        file=file, file_sha256=digest, sources=sources, special_tokens=special
-    )
+    return ChatTemplate(files=files, sources=sources, special_tokens=special)
 
 
 def load_chat_tokenizer(spec: str, revision: str | None = None) -> ChatTokenizer:
@@ -338,6 +355,7 @@ def load_chat_tokenizer(spec: str, revision: str | None = None) -> ChatTokenizer
     tokenizer = load_tokenizer(spec, revision)
     local = _local_file(spec)
     find: Callable[[str], Path | None]
+    listing: Callable[[], list[str]]
     if local is not None:
         folder = local.parent
 
@@ -345,13 +363,25 @@ def load_chat_tokenizer(spec: str, revision: str | None = None) -> ChatTokenizer
             path = folder / filename
             return path if path.is_file() else None
 
+        def listing() -> list[str]:
+            path = folder / CHAT_TEMPLATE_DIR
+            try:
+                return sorted(p.name for p in path.iterdir()) if path.is_dir() else []
+            except OSError as exc:
+                raise TokenizerError(
+                    f"could not list {CHAT_TEMPLATE_DIR}/: {exc}"
+                ) from exc
+
     else:
         pinned = tokenizer.identity.commit or revision
 
         def find(filename: str) -> Path | None:
             return fetch_optional_file(spec, filename, pinned)
 
-    template = _chat_template(tokenizer.identity.name, find)
+        def listing() -> list[str]:
+            return list_optional_folder(spec, CHAT_TEMPLATE_DIR, pinned)
+
+    template = _chat_template(tokenizer.identity.name, find, listing)
     try:
         compiled = {
             name: environment.from_string(source)
@@ -510,7 +540,10 @@ def render_lines(
     lines = [
         "",
         f"  prompt tokens against {name}, chat template from "
-        f"{identity['chat_template']['file']}:",
+        + ", ".join(
+            printable(item["file"]) for item in identity["chat_template"]["files"]
+        )
+        + ":",
     ]
     for provider in section["providers"]:
         compared = provider["compared"]

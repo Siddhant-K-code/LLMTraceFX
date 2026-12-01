@@ -106,7 +106,13 @@ class CharTokenizer:
 def hub(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Fake ``tokenizers`` and ``huggingface_hub``; jinja2 stays real."""
     fake = SimpleNamespace(
-        files={}, downloads=[], cached=None, error=None, try_to_load_from_cache=None
+        files={},
+        downloads=[],
+        error=None,
+        tree=RemoteEntryNotFoundError("404 Client Error: Entry Not Found"),
+        listed=[],
+        cache={},
+        cached=None,
     )
 
     def hf_hub_download(**kwargs: Any) -> str:
@@ -115,14 +121,23 @@ def hub(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             raise fake.error
         return str(fake.files[kwargs["filename"]])
 
-    fake.try_to_load_from_cache = lambda *args, **kwargs: fake.cached
+    def list_repo_tree(**kwargs: Any) -> Iterator[Any]:
+        fake.listed.append((kwargs["path_in_repo"], kwargs["revision"]))
+        if isinstance(fake.tree, Exception):
+            raise fake.tree
+        return iter(SimpleNamespace(path=path) for path in fake.tree)
+
+    def try_to_load_from_cache(repo_id: str, filename: str, revision: Any) -> Any:
+        return fake.cache.get(filename, fake.cached)
+
     modules = {
         "tokenizers": SimpleNamespace(
             Tokenizer=SimpleNamespace(from_str=lambda text: CharTokenizer())
         ),
         "huggingface_hub": SimpleNamespace(
             hf_hub_download=hf_hub_download,
-            try_to_load_from_cache=lambda *a, **k: fake.try_to_load_from_cache(*a, **k),
+            HfApi=lambda: SimpleNamespace(list_repo_tree=list_repo_tree),
+            try_to_load_from_cache=try_to_load_from_cache,
         ),
     }
     monkeypatch.setattr(
@@ -171,7 +186,9 @@ def test_a_template_renders_as_transformers_renders_it(hub, tmp_path):
     )
     identity = chat.to_dict()
     assert identity["special_tokens"] == "only those the chat template writes"
-    assert identity["chat_template"]["file"] == "tokenizer_config.json"
+    assert [item["file"] for item in identity["chat_template"]["files"]] == [
+        "tokenizer_config.json"
+    ]
     assert identity["chat_template"]["templates"] == ["default"]
     assert identity["name"] == "tokenizer.json"
     assert "private-folder" not in json.dumps(identity)
@@ -206,7 +223,7 @@ def test_the_template_and_special_tokens_come_from_where_transformers_reads_them
     )
     chat = load_chat_tokenizer(str(folder))
     assert chat.render(messages(None, "Hi"), None) == "<B>file"
-    assert chat.template.file == "chat_template.jinja"
+    assert list(chat.template.files) == ["chat_template.jinja"]
 
     # With added_tokens_decoder, transformers leaves special_tokens_map.json alone.
     config = {"chat_template": "x", "bos_token": "<s>", "added_tokens_decoder": {}}
@@ -228,15 +245,40 @@ def test_named_templates_use_tool_use_whenever_tools_are_sent(hub, tmp_path):
     assert chat.to_dict()["chat_template"]["templates"] == ["default", "tool_use"]
 
 
+def test_named_template_files_replace_the_templates_in_the_config(hub, tmp_path):
+    folder = tokenizer_dir(
+        tmp_path / "tok",
+        {"chat_template": "config", **SPECIAL},
+        chat_template__jinja="plain",
+    )
+    named = folder / "additional_chat_templates"
+    named.mkdir()
+    (named / "tool_use.jinja").write_text("{{ bos_token }}{{ tools | length }} tools")
+    (named / "notes.txt").write_text("not a template")
+
+    chat = load_chat_tokenizer(str(folder))
+
+    assert chat.render(messages(None, "Hi"), None) == "plain"
+    assert chat.render(messages(None, "Hi"), TOOLS) == "<s>1 tools"
+    assert [item["file"] for item in chat.to_dict()["chat_template"]["files"]] == [
+        "chat_template.jinja",
+        "additional_chat_templates/tool_use.jinja",
+    ]
+
+    # Without chat_template.jinja there is no default, as in transformers:
+    # tool rows still render, the others cannot.
+    (folder / "chat_template.jinja").unlink()
+    chat = load_chat_tokenizer(str(folder))
+    assert chat.render(messages(None, "Hi"), TOOLS) == "<s>1 tools"
+    with pytest.raises(TokenizerError, match="no chat template is named 'default'"):
+        chat.render(messages(None, "Hi"), None)
+
+
 @pytest.mark.parametrize(
     ("config", "error"),
     [
         ({"bos_token": "<s>"}, "tokenizer.json has no chat template"),
         ({"chat_template": 7}, "neither a string nor a list"),
-        (
-            {"chat_template": [{"name": "tool_use", "template": "x"}]},
-            "none named 'default'",
-        ),
         ({"chat_template": "{% if %}"}, "chat template of tokenizer.json does not"),
         ("not json", "tokenizer_config.json is not valid JSON"),
     ],
@@ -272,6 +314,10 @@ class LocalEntryNotFoundError(FileNotFoundError):
     """Named as huggingface_hub names a file offline mode never cached."""
 
 
+class OfflineModeIsEnabled(ConnectionError):
+    """Named as huggingface_hub names any request made with HF_HUB_OFFLINE."""
+
+
 def test_a_repo_reads_every_file_from_the_tokenizers_commit(hub, tmp_path):
     snapshot = tokenizer_dir(tmp_path / "snapshots" / COMMIT)
     hub.files = {
@@ -282,6 +328,7 @@ def test_a_repo_reads_every_file_from_the_tokenizers_commit(hub, tmp_path):
     chat = load_chat_tokenizer("org/model", "v1")
 
     assert chat.render(messages(None, "Hi"), None).startswith("<s><user>Hi")
+    assert hub.listed == [("additional_chat_templates", COMMIT)]
     assert hub.downloads == [
         ("tokenizer.json", "v1"),
         ("tokenizer_config.json", COMMIT),
@@ -304,7 +351,8 @@ def test_offline_a_file_is_absent_only_when_the_cache_recorded_a_404(hub, tmp_pa
     hub.error = LocalEntryNotFoundError("cannot find the requested files")
 
     hub.cached = object()  # huggingface_hub's marker for a cached 404
-    assert load_chat_tokenizer("org/model").template.file == "tokenizer_config.json"
+    chat = load_chat_tokenizer("org/model")
+    assert list(chat.template.files) == ["tokenizer_config.json"]
 
     hub.cached = None
     with pytest.raises(
@@ -314,6 +362,43 @@ def test_offline_a_file_is_absent_only_when_the_cache_recorded_a_404(hub, tmp_pa
 
     hub.error = RuntimeError("503 Service Unavailable")
     with pytest.raises(TokenizerError, match="503 Service Unavailable"):
+        load_chat_tokenizer("org/model")
+
+
+def test_a_repo_reads_the_named_template_files_at_the_tokenizers_commit(hub, tmp_path):
+    snapshot = tokenizer_dir(tmp_path / "snapshots" / COMMIT)
+    (snapshot / "additional_chat_templates").mkdir()
+    tool_use = "additional_chat_templates/tool_use.jinja"
+    (snapshot / tool_use).write_text("{{ tools | length }} tools")
+    hub.files = {
+        name: snapshot / name
+        for name in ("tokenizer.json", "tokenizer_config.json", tool_use)
+    }
+    hub.error = RemoteEntryNotFoundError("404 Client Error: Entry Not Found")
+    hub.tree = [tool_use]
+
+    chat = load_chat_tokenizer("org/model")
+    assert chat.render(messages(None, "Hi"), TOOLS) == "1 tools"
+    assert (tool_use, COMMIT) in hub.downloads
+
+    # Offline, the cached snapshot's folder is listed, as transformers lists it.
+    hub.tree = OfflineModeIsEnabled("Cannot reach https://huggingface.co")
+    hub.error = LocalEntryNotFoundError("cannot find the requested files")
+    hub.cached = object()
+    hub.cache = {"tokenizer.json": str(snapshot / "tokenizer.json")}
+    chat = load_chat_tokenizer("org/model")
+    assert chat.render(messages(None, "Hi"), TOOLS) == "1 tools"
+
+    # Any other failure to list is refused rather than read as no files.
+    hub.tree = RuntimeError("502 Bad Gateway")
+    with pytest.raises(
+        TokenizerError,
+        match="could not list additional_chat_templates/ in org/model@a+: 502",
+    ):
+        load_chat_tokenizer("org/model")
+
+    hub.tree = [tool_use, "additional_chat_templates/gone.jinja"]
+    with pytest.raises(TokenizerError, match="lists additional_chat_templates/gone"):
         load_chat_tokenizer("org/model")
 
 
@@ -403,7 +488,9 @@ def test_each_providers_prompt_tokens_are_set_beside_the_local_count(
     document = report(config, bundle, output_dir, tokenizer=chat)
 
     section = document["tokenizer_reconciliation"]
-    assert section["tokenizer"]["chat_template"]["file"] == "tokenizer_config.json"
+    assert section["tokenizer"]["chat_template"]["files"][0]["file"] == (
+        "tokenizer_config.json"
+    )
     assert section["first_problem"] is None
     providers = {item["label"]: item for item in section["providers"]}
     assert providers["ref"] == {

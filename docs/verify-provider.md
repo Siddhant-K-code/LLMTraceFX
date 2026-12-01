@@ -213,9 +213,11 @@ fetched through the Hugging Face cache, and every file comes from the commit
 `tokenizer.json` came from; a gated repo needs `hf auth login`, and
 `HF_HUB_OFFLINE=1` reads only the cache.
 
-The template is read where transformers reads it: `chat_template.jinja`
-first, else the `chat_template` in `tokenizer_config.json`, whose
-`tool_use` template is used for rows that offer tools. Each row's messages,
+The templates are read where transformers reads them: `chat_template.jinja`
+as the default and each `additional_chat_templates/<name>.jinja` under its
+name, else the `chat_template` in `tokenizer_config.json`. Rows that offer
+tools use the template named `tool_use` when there is one, and the others
+use the default. Each row's messages,
 the providers file's `system_prompt` and the row's tools are rendered with
 the generation prompt, and the text is encoded without adding special tokens,
 as vLLM and SGLang count it; the template writes the BOS token when the model
@@ -240,7 +242,7 @@ cannot render are not counted, and the report names the first. Nothing here
 changes a verdict or the exit code; it is evidence for reading one.
 `verify_report.json` carries the section as `tokenizer_reconciliation`: the
 tokenizer's name, revision, commit and `tokenizer.json` sha256, the template
-file and its sha256, the jinja2 version, and per provider the rows compared,
+files and their sha256, the jinja2 version, and per provider the rows compared,
 `exact`, `pattern` (`matches`, `constant_offset` or `varies`), the median,
 minimum and maximum difference, and the most common differences.
 

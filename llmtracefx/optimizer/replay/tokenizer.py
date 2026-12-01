@@ -32,7 +32,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
 from ...extras import extra_install_hint
@@ -209,6 +209,49 @@ def fetch_optional_file(
                 return None
         raise TokenizerError(
             f"could not fetch {filename} from {repo_id}"
+            f"{'' if revision is None else '@' + revision}: {_first_line(exc)}"
+        ) from exc
+
+
+def list_optional_folder(repo_id: str, folder: str, revision: str | None) -> list[str]:
+    """The names of the files in one folder of a repo; [] when it has none.
+
+    With ``HF_HUB_OFFLINE`` the cached snapshot's folder is listed instead,
+    as transformers lists it. Any other failure is refused, since a folder
+    read as empty would change what the caller loads.
+    """
+    hub = _import("huggingface_hub")
+    try:
+        return sorted(
+            PurePosixPath(entry.path).name
+            for entry in hub.HfApi().list_repo_tree(
+                repo_id=repo_id,
+                path_in_repo=folder,
+                revision=revision,
+                recursive=False,
+            )
+        )
+    except Exception as exc:  # the hub raises many exception types
+        names = {cls.__name__ for cls in type(exc).__mro__}
+        if "LocalEntryNotFoundError" not in names and names & {
+            "EntryNotFoundError",
+            "RemoteEntryNotFoundError",
+        }:
+            return []
+        if "OfflineModeIsEnabled" in names:
+            cached = hub.try_to_load_from_cache(
+                repo_id, TOKENIZER_FILE, revision=revision
+            )
+            if isinstance(cached, str):
+                path = Path(cached).parent / folder
+                if not path.is_dir():
+                    return []
+                try:
+                    return sorted(p.name for p in path.iterdir() if p.is_file())
+                except OSError:
+                    pass
+        raise TokenizerError(
+            f"could not list {folder}/ in {repo_id}"
             f"{'' if revision is None else '@' + revision}: {_first_line(exc)}"
         ) from exc
 
