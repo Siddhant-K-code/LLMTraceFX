@@ -52,7 +52,12 @@ def read_bounded_regular_bytes(path: str | Path, max_bytes: int) -> bytes:
     if artifact_path.is_symlink():
         raise ArtifactReadError(f"{artifact_path} must not be a symlink")
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         descriptor = os.open(artifact_path, flags)
     except (ValueError, UnicodeError) as exc:

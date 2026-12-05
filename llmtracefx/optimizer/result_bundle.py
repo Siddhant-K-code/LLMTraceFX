@@ -5,7 +5,9 @@ artifact, an environment manifest and, optionally, the benchmark command into
 a directory or a deterministic ``.tar.gz``. ``manifest.json`` lists the size
 and sha256 of every other file, and the bundle's identity is the sha256 of
 ``manifest.json``, so the same files give the same identity as a directory or
-a tarball.
+a tarball. ``verify bundle`` accepts only the exact tar stream ``export``
+writes and refuses JSON that repeats a key, so every reader of a verified
+bundle sees the same files and values.
 
 ``verify bundle`` re-checks every hash offline, re-imports the bundled source
 with the installed LLMTraceFX and refuses unless the result equals the
@@ -89,6 +91,7 @@ _MAX_COMMAND_BYTES = 16 * 1024
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _BUNDLE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+_VERSION = re.compile(r"[0-9][0-9A-Za-z.!+-]{0,63}")
 _IMPORT_COMMANDS = {
     VLLM_BENCH_TOOL: "vllm-bench",
     AIPERF_TOOL: "aiperf",
@@ -175,7 +178,17 @@ class BundleResult:
                 "  benchmark command (as supplied, not checked): "
                 + shlex.join(self.benchmark_command)
             )
-        return lines
+        return [_printable(line) for line in lines]
+
+
+def _printable(text: str) -> str:
+    """Escape control and format characters a bundle could use to forge output."""
+    if text.isprintable():
+        return text
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode()
+        for char in text
+    )
 
 
 def bundle_id_of(manifest: bytes) -> str:
@@ -382,9 +395,9 @@ def verify_result_bundle(
         if exporter_version is not None and exporter_version != local_version:
             message += (
                 f". The bundle was exported with llmtracefx {exporter_version}; "
-                f"check it with that version: uvx --from "
-                f"'llmtracefx=={exporter_version}' llmtracefx-optimizer verify "
-                f"bundle {shlex.quote(str(path))}"
+                "check it with that version: uvx --from "
+                f"{shlex.quote(f'llmtracefx=={exporter_version}')} "
+                f"llmtracefx-optimizer verify bundle {shlex.quote(str(path))}"
             )
         raise BundleError(message)
     return BundleResult(
@@ -416,7 +429,7 @@ def _decode(raw: bytes, label: str) -> Any:
     except UnicodeDecodeError as exc:
         raise BundleError(f"{label} is not UTF-8 text: {exc}") from exc
     try:
-        return parse_json_document(text, label)
+        return parse_json_document(text, label, reject_duplicate_keys=True)
     except BenchmarkImportError as exc:
         raise BundleError(str(exc)) from exc
 
@@ -526,8 +539,13 @@ def _check_descriptor(
         )
     exporter = data.get("exporter")
     version = exporter.get("version") if isinstance(exporter, dict) else None
-    if version is not None and not isinstance(version, str):
-        raise BundleError(f"{DESCRIPTOR_PATH} exporter.version must be a string")
+    if version is not None and (
+        not isinstance(version, str) or not _VERSION.fullmatch(version)
+    ):
+        raise BundleError(
+            f"{DESCRIPTOR_PATH} exporter.version {str(version)[:40]!r} is not a "
+            "version number"
+        )
     environment = data.get("environment")
     origin = environment.get("origin") if isinstance(environment, dict) else None
     if origin not in (ENVIRONMENT_SUPPLIED, ENVIRONMENT_EXPORT_HOST):
@@ -782,6 +800,14 @@ def _load_tarball(data: bytes, label: str) -> dict[str, bytes]:
                 _add(files, member.name, extracted.read())
     except (tarfile.TarError, EOFError, UnicodeError) as exc:
         raise BundleError(f"{label} is not a readable tar archive: {exc}") from exc
+    # tarfile stops quietly at a bad header, where tar tools skip it and unpack
+    # what follows, so only the exact stream export writes is accepted.
+    if _tar_bytes(files) != data:
+        raise BundleError(
+            f"{label} is not the tarball export bundle writes for its files "
+            "(other headers, order or data after the last file), so a tar tool "
+            "could unpack files this check did not see"
+        )
     return files
 
 
@@ -789,23 +815,27 @@ def _is_tarball(path: Path) -> bool:
     return path.name.endswith((".tar.gz", ".tgz"))
 
 
+def _tar_bytes(files: Mapping[str, bytes]) -> bytes:
+    """A tar stream that depends only on the files: sorted, no times or owners."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name in sorted(files):
+            info = tarfile.TarInfo(name)
+            info.size = len(files[name])
+            info.mtime = 0
+            info.mode = 0o644
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            tar.addfile(info, io.BytesIO(files[name]))
+    return buffer.getvalue()
+
+
 def _tarball(files: Mapping[str, bytes]) -> bytes:
-    """A gzip tar that depends only on the files: sorted, no times or owners."""
     buffer = io.BytesIO()
     with gzip.GzipFile(
         filename="", mode="wb", fileobj=buffer, compresslevel=9, mtime=0
     ) as compressed:
-        with tarfile.open(
-            fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
-        ) as archive:
-            for name in sorted(files):
-                info = tarfile.TarInfo(name)
-                info.size = len(files[name])
-                info.mtime = 0
-                info.mode = 0o644
-                info.uid = info.gid = 0
-                info.uname = info.gname = ""
-                archive.addfile(info, io.BytesIO(files[name]))
+        compressed.write(_tar_bytes(files))
     return buffer.getvalue()
 
 
@@ -847,10 +877,10 @@ def _cmd_export_bundle(args: argparse.Namespace) -> int:
             benchmark_command=command,
         )
     except BundleError as exc:
-        print(f"export bundle: {exc}", file=sys.stderr)
+        print(f"export bundle: {_printable(str(exc))}", file=sys.stderr)
         return 2
     except OSError as exc:
-        print(f"export bundle: {exc}", file=sys.stderr)
+        print(f"export bundle: {_printable(str(exc))}", file=sys.stderr)
         return 1
     print(f"bundle {result.bundle_id} ({result.file_count} files)")
     print("\n".join(result.summary_lines()))
@@ -862,10 +892,10 @@ def _cmd_verify_bundle(args: argparse.Namespace) -> int:
     try:
         result = verify_result_bundle(args.bundle, expect=args.expect)
     except BundleError as exc:
-        print(f"verify bundle: refused: {exc}", file=sys.stderr)
+        print(f"verify bundle: refused: {_printable(str(exc))}", file=sys.stderr)
         return 2
     except OSError as exc:
-        print(f"verify bundle: refused: {exc}", file=sys.stderr)
+        print(f"verify bundle: refused: {_printable(str(exc))}", file=sys.stderr)
         return 2
     print(f"verified bundle {result.bundle_id} ({result.file_count} files)")
     print("\n".join(result.summary_lines()))
@@ -910,7 +940,8 @@ def add_export_bundle_parser(export_subparsers: Any) -> None:
         help=(
             "Environment manifest from `llmtracefx-optimizer manifest` on the "
             "benchmark host (default: collect one on this machine, labelled "
-            "as the exporting machine)"
+            "as the exporting machine; it records when it was collected, so "
+            "each export then gets a new bundle id)"
         ),
     )
     parser.add_argument(

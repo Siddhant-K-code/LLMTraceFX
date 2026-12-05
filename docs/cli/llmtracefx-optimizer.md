@@ -829,7 +829,7 @@ llmtracefx-optimizer export bundle --imported IMPORTED --source SOURCE --output 
 | `--imported` | `IMPORTED` | required | Artifact written by `import vllm-bench` or `import aiperf` |
 | `--source` | `SOURCE` | required | The file that was imported (the AIPerf summary for a --records import), byte for byte |
 | `--records` | `PROFILE_EXPORT_JSONL` |  | The --records file of an `import aiperf --records` artifact |
-| `--environment` | `MANIFEST_JSON` |  | Environment manifest from `llmtracefx-optimizer manifest` on the benchmark host (default: collect one on this machine, labelled as the exporting machine) |
+| `--environment` | `MANIFEST_JSON` |  | Environment manifest from `llmtracefx-optimizer manifest` on the benchmark host (default: collect one on this machine, labelled as the exporting machine; it records when it was collected, so each export then gets a new bundle id) |
 | `--output` | `OUTPUT` | required | New directory, or a file ending in .tar.gz or .tgz for a deterministic tarball; never overwritten |
 
 ## `replay`

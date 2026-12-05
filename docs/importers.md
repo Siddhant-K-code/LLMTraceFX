@@ -343,8 +343,11 @@ directory. Neither is ever overwritten. A bundle holds:
 
 The bundle id is `sha256:` over the bytes of `manifest.json`, which is
 written in one canonical form, so a directory and a tarball of the same run
-share an id. Nothing in it records when it was exported: the same files and
-environment manifest give the same id.
+share an id. The id depends only on the bundled files, so the same import
+exported with the same `--environment` file gets the same id. Without
+`--environment`, `export bundle` collects an environment manifest on the
+exporting machine, which records when it was collected, so each export gets
+a new id.
 
 `export bundle` refuses unless each input is the file `imported.json`
 records by sha256, and unless importing the inputs again with the installed
@@ -353,6 +356,10 @@ LLMTraceFX gives `imported.json` exactly, apart from the importer version.
 
 - a file missing, unlisted, of another size or hash, a symlink, or outside
   the paths above, or a `manifest.json` not in canonical form
+- a tarball that is not the exact tar stream `export bundle` writes for its
+  files, such as one with data after the last file, which tar tools may
+  unpack although Python's reader stops before it
+- a JSON file that repeats a key, which parsers resolve differently
 - an input that is not the file `imported.json` records
 - a `bundle.json` that does not describe `imported.json`
 - an `imported.json` that importing the inputs again does not reproduce,
@@ -364,7 +371,9 @@ LLMTraceFX gives `imported.json` exactly, apart from the importer version.
 When the import mapping changed between the exporting version and the
 installed one, the refusal names the exporting version and the command that
 checks the bundle with it, for example
-`uvx --from 'llmtracefx==1.66.0' llmtracefx-optimizer verify bundle run.tar.gz`.
+`uvx --from llmtracefx==1.66.0 llmtracefx-optimizer verify bundle run.tar.gz`.
+The version must be a plain version number, and every string printed from a
+bundle has its control characters escaped.
 
 A bundle shows that its files are intact and that `imported.json` is what
 the inputs give. It is not signed, so it does not show who made it or that

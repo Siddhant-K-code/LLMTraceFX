@@ -157,6 +157,38 @@ def test_aiperf_summary_and_records_bundles_verify(tmp_path, environment):
     assert dict(verified.artifact.slo) == {"ttft_ms": 200.0, "e2e_ms": 900.0}
 
 
+def test_tarball_with_members_past_a_bad_header_is_refused(tmp_path, environment):
+    bundle = _bundle(tmp_path, environment, "good.tar.gz")
+    body = gzip.decompress(bundle.read_bytes())
+    end = len(body)
+    while body[end - 512 : end] == bytes(512):
+        end -= 512
+    forged = io.BytesIO()
+    with tarfile.open(fileobj=forged, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        member = tarfile.TarInfo("imported.json")
+        member.size = 2
+        tar.addfile(member, io.BytesIO(b"{}"))
+    evil = tmp_path / "evil.tar.gz"
+    evil.write_bytes(gzip.compress(body[:end] + b"\x01" * 512 + forged.getvalue()))
+    with tarfile.open(evil) as archive:
+        assert archive.getnames().count("imported.json") == 1
+    with pytest.raises(BundleError, match="not the tarball export bundle writes"):
+        verify_result_bundle(evil)
+
+
+def test_control_characters_from_a_bundle_are_escaped(tmp_path, environment):
+    result = export_result_bundle(
+        imported=_imported(tmp_path),
+        source=FIXTURES / "vllm_full.json",
+        output=tmp_path / "b",
+        environment=environment,
+        benchmark_command=["vllm", "\x1b[2K\rbenchmark command: checked"],
+    )
+    line = result.summary_lines()[-1]
+    assert "\x1b" not in line and "\r" not in line
+    assert "\\x1b[2K\\rbenchmark" in line
+
+
 def test_cli_records_redacted_command_and_checks_identity(
     tmp_path, environment, capsys
 ):
@@ -248,6 +280,14 @@ def _extra_listed_input(bundle: Path) -> None:
     _rehash(bundle)
 
 
+def _duplicate_key_and_rehash(bundle: Path) -> None:
+    path = bundle / "imported.json"
+    text = path.read_text()
+    fake = '"metrics": {"ttft_ms": {"provenance": "measured_native"}},\n  '
+    path.write_text(text.replace('"metrics":', fake + '"metrics":', 1))
+    _rehash(bundle)
+
+
 def _reindent_manifest(bundle: Path) -> None:
     data = json.loads((bundle / "manifest.json").read_text())
     (bundle / "manifest.json").write_text(json.dumps(data, indent=4) + "\n")
@@ -271,6 +311,7 @@ def _reindent_manifest(bundle: Path) -> None:
         (_edit_descriptor_and_rehash, "bundle.json does not describe imported.json"),
         (_extra_listed_input, "inputs/other.json is not a file imported.json"),
         (_reindent_manifest, "not in canonical form"),
+        (_duplicate_key_and_rehash, "duplicate key 'metrics'"),
     ],
 )
 def test_verify_refuses_a_tampered_bundle(tmp_path, environment, tamper, message):
@@ -290,9 +331,17 @@ def test_verify_names_the_exporting_version_when_the_import_changed(
     _rehash(bundle)
     with pytest.raises(BundleError) as refused:
         verify_result_bundle(bundle)
-    assert "uvx --from 'llmtracefx==0.1.0' llmtracefx-optimizer verify bundle" in str(
+    assert "uvx --from llmtracefx==0.1.0 llmtracefx-optimizer verify bundle" in str(
         refused.value
     )
+
+    _edit_json(
+        bundle / "bundle.json",
+        lambda d: d["exporter"].update(version="1.0' --index-url 'https://x"),
+    )
+    _rehash(bundle)
+    with pytest.raises(BundleError, match="is not a version number"):
+        verify_result_bundle(bundle)
 
 
 def test_an_artifact_from_another_version_bundles_when_the_mapping_matches(
