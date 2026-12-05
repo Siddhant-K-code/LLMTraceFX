@@ -7488,7 +7488,14 @@ def _supervise_replicates(
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="llmtracefx-real-mlx-cache-audit")
+    parser = argparse.ArgumentParser(
+        prog="llmtracefx-real-mlx-cache-audit",
+        description=(
+            "Private, fail-closed runner for the real Apple Silicon MLX cache"
+            " experiment: compile exact tokens, calibrate output, run isolated"
+            " replicates and assemble the evidence."
+        ),
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     compile_parser = commands.add_parser("compile")
     compile_parser.add_argument("--model-dir", type=Path, required=True)
