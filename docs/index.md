@@ -81,6 +81,6 @@ describes the brand and report styling.
   does not measure or claim.
 - [Ecosystem gap analysis](ecosystem-gap-analysis.md): what other tools do and
   the roadmap that follows from it.
-- [Releasing](releasing.md): how a version is cut and published.
+- [Releasing](releasing.md): the release cadence, and how a version is cut and published.
 - [Issues](https://github.com/Siddhant-K-code/LLMTraceFX/issues) for bug
   reports and feature requests.

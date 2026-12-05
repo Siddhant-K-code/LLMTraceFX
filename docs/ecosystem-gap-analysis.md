@@ -1404,7 +1404,7 @@ Three structural problems held adoption back:
 | N2 | Workload packs: `workloads generate-matrix --workload-pack` with content-bound versions, embedded in the manifest | M | **Built** for `structured_json`, `prose_reasoning`, `needle_at_depth`, `json_schema` and `tool_call` |
 | N3 | A Quickstart that runs against a local Ollama, llama.cpp or mlx-lm server and ends in a real verdict | S | **Built**: tested with Ollama and `mlx_lm.server`, and a test runs the README commands against a fake server |
 | N4 | A docs site with a generated CLI reference, so the README can be short | S to M | **Built**: the [CLI reference](cli/index.md) is generated from the parsers and checked by a test, the [docs site](https://siddhant-k-code.github.io/LLMTraceFX/) is built with Zensical, deployed to GitHub Pages from main, and fails CI on a broken link or anchor, and the README keeps the pitch, install, Quickstart and a capability table that links each guide, [#219](https://github.com/Siddhant-K-code/LLMTraceFX/issues/219) |
-| N5 | Batched releases on a weekly or milestone cadence | S | Planned, [#216](https://github.com/Siddhant-K-code/LLMTraceFX/issues/216) |
+| N5 | Batched releases on a weekly or milestone cadence | S | **Built**: [releasing.md](releasing.md#cadence) sets a weekly or milestone cadence with patch releases only for regressions and security fixes, and `scripts/release_notes.py` drafts notes grouped by area, [#216](https://github.com/Siddhant-K-code/LLMTraceFX/issues/216) |
 
 Workload pack graders: `needle_at_depth`, a `json_schema` subset and
 `tool_call` are built
