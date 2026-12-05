@@ -477,7 +477,7 @@ holds Benchmark Reports is refused, so points from two sweeps never mix.
 ## Stream conformance
 
 Each streamed request is checked with the same rules `collect-api` applies
-(see [Stream conformance](https://github.com/Siddhant-K-code/LLMTraceFX/blob/main/README.md#stream-conformance) in the README).
+(see [Stream conformance](measure.md#stream-conformance)).
 The row's `stream_rules_tripped` lists the rules its stream tripped; it is
 empty when none did and null when no rule applied (the request failed or the
 answer was empty). A tripped rule does not fail the request, but it withholds

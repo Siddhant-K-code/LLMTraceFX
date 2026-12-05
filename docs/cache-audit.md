@@ -35,6 +35,37 @@ interior and boundary mutation, same-length/different-ID, suffix, namespace, and
 controlled capacity-eviction cases. Block fields are not applicable because the
 reference cache is token-granular. Timing and runtime-memory fields are null.
 
+Representative rows of the table it prints:
+
+| case | input | expected tokens/blocks | attested tokens/blocks | observed prompt work | verdict | output identity | evaluator | output/performance/quality eligibility |
+|---|---:|---:|---:|---:|---|---|---|---|
+| exact-duplicate | 9 | 8/n/a | 8/n/a | 1 | `verified_hit` | yes | yes | eligible/ineligible/not_applicable |
+| interior-mutation | 9 | 3/n/a | 3/n/a | 6 | `partial_reuse` | yes | yes | eligible/ineligible/not_applicable |
+| boundary-mutation | 9 | 4/n/a | 4/n/a | 5 | `partial_reuse` | yes | yes | eligible/ineligible/not_applicable |
+| same-length-different-ids | 9 | 0/n/a | 0/n/a | 9 | `verified_miss` | yes | yes | eligible/ineligible/not_applicable |
+| suffix-change | 9 | 8/n/a | 8/n/a | 1 | `partial_reuse` | yes | yes | eligible/ineligible/not_applicable |
+| namespace-isolation | 9 | 0/n/a | 0/n/a | 9 | `verified_miss` | yes | yes | eligible/ineligible/not_applicable |
+| capacity-revisit | 4 | 0/n/a | 0/n/a | 4 | `evicted` | yes | yes | eligible/ineligible/not_applicable |
+
+The demo invents no benchmark measurements. The seed, cold, and
+capacity-pressure rows are retained in `truth-table.json` because they are
+part of the independently verified state transition proof.
+
+Verify the generated bundle without trusting the installed entry point:
+
+```console
+uv run --offline --no-sync python -I \
+  build/kv-cache-truth-demo/bundle/evidence_bundle.py verify \
+  --public-dir build/kv-cache-truth-demo/bundle \
+  --package-root .
+```
+
+This proves the auditor, independent oracle, synthetic attestation, output
+evaluator, schemas, claim matrix, privacy checks, hashes, and verifier behavior.
+It does **not** prove MLX or vLLM speedup, production cache correctness,
+provider identity, GPU performance, latency improvement, or runtime memory
+savings.
+
 To exercise the lower-level workflow directly:
 
 ```console
