@@ -1787,12 +1787,7 @@ def build_result_bundle(execution_workspace: Path, output_dir: Path) -> dict[str
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="llmtracefx-modal-l4-crossover-evidence",
-        description=(
-            "Build and verify the offline Modal L4 crossover protocol bundle"
-            " and its completed-result bundle."
-        ),
-        allow_abbrev=False,
+        prog="llmtracefx-modal-l4-crossover-evidence", allow_abbrev=False
     )
     subparsers = parser.add_subparsers(dest="action", required=True)
     build = subparsers.add_parser("build", allow_abbrev=False)

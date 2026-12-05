@@ -43,6 +43,18 @@ HEADER = (
 WRAP = 78
 # Actions every parser has, or that are documented elsewhere on the page.
 _SKIPPED_ACTIONS = (argparse._HelpAction, argparse._SubParsersAction)
+# These modules' bytes are bound into committed evidence bundles, so their
+# parsers cannot gain a description without rebinding that evidence.
+FALLBACK_DESCRIPTIONS = {
+    "llmtracefx-vllm-crossover-results": (
+        "Build and verify completed vLLM crossover result evidence from sealed"
+        " local artifacts. No provider, network, Docker or GPU operations."
+    ),
+    "llmtracefx-modal-l4-crossover-evidence": (
+        "Build and verify the offline Modal L4 crossover protocol bundle and"
+        " its completed-result bundle."
+    ),
+}
 _DEFAULT_GROUP_TITLES = {
     "positional arguments": "Arguments",
     "options": "Options",
@@ -88,6 +100,8 @@ def load_parser(script: Script) -> argparse.ArgumentParser:
         if callable(builder):
             parser = builder()
             if isinstance(parser, argparse.ArgumentParser):
+                if parser.description is None:
+                    parser.description = FALLBACK_DESCRIPTIONS.get(script.name)
                 return parser
     raise GenerationError(
         f"{script.name}: {script.module} exposes none of"
