@@ -374,10 +374,15 @@ anchor. A push to main deploys it to GitHub Pages.
 
 ## Releasing
 
+Releases are batched: `main` ships once a week, or sooner when a roadmap
+milestone lands, with notes grouped by area. A release outside that cadence is
+only for a regression in the latest release or a security fix, and bumps the
+patch version. See [the cadence](docs/releasing.md#cadence).
+
 Publishing a GitHub release for a tag `vX.Y.Z` uploads the package to PyPI,
 moves the `v1` tag for the Action, and deploys the evidence viewer Space.
-[docs/releasing.md](docs/releasing.md) has the one-time PyPI and Hugging Face
-setup.
+[docs/releasing.md](docs/releasing.md) has the release steps and the one-time
+PyPI and Hugging Face setup.
 
 ## License
 
