@@ -2491,9 +2491,11 @@ cache is judged by the client's time to first token. Each claim is
 `observed`, `not_observed`, `inconclusive` or `unsupported`, with a remedy
 where one exists; the command exits 2 when any claim was `not_observed`. On
 Ollama 0.35.1, a prompt longer than `num_ctx` is cut to about half the
-context with HTTP 200 unless the request sends `truncate: false`. Ollama is
-supported now. See [`docs/engine-audit.md`](docs/engine-audit.md) for the
-probes, thresholds and report.
+context with HTTP 200 unless the request sends `truncate: false`.
+`--engine` also takes `mlx-lm`, which has no context limit, so only its
+prompt cache is audited, and `lmstudio`, where `--num-ctx` is the context
+the model was loaded with. See [`docs/engine-audit.md`](docs/engine-audit.md)
+for the engines, probes, thresholds and report.
 
 ## Perf gate in CI
 

@@ -496,7 +496,9 @@ def classify_context_fit(sample: Sample, *, context: int) -> ProbeResult:
     )
 
 
-def classify_overflow(sample: Sample, *, context: int) -> ProbeResult:
+def classify_overflow(
+    sample: Sample, *, context: int, finish_field: str = "done_reason"
+) -> ProbeResult:
     evidence: dict[str, Any] = {"context": context, "request": sample.to_dict()}
     sent = _sent(sample, context)
 
@@ -526,7 +528,7 @@ def classify_overflow(sample: Sample, *, context: int) -> ProbeResult:
         return result(
             NOT_OBSERVED,
             "silently_truncated",
-            f"{evaluated} and answered HTTP {sample.http_status} with done_reason "
+            f"{evaluated} and answered HTTP {sample.http_status} with {finish_field} "
             f"{sample.done_reason!r}, without flagging the cut" + _needle_note(sample),
         )
     if share >= WHOLE_SHARE:
