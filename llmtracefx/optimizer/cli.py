@@ -186,6 +186,7 @@ from .optimize_summary import (
 )
 from .parsers.llama_cpp import LlamaCppParseError, build_experiment_record
 from .replay.cli import add_replay_parser
+from .result_bundle import add_export_bundle_parser, add_verify_parser
 from .runner import ExperimentRunner, RunnerConfig, RunnerConfigError
 from .schema import (
     CommandInfo,
@@ -4020,9 +4021,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Export one ExperimentRecord as OTLP/JSON spans or a Chrome/"
             "Perfetto trace, one record or a load sweep as a Perfetto "
-            "protobuf trace, many records as OTLP/JSON GenAI histograms, or "
-            "a load sweep as llm-d Benchmark Report v0.2. Deterministic: IDs "
-            "derive from the input."
+            "protobuf trace, many records as OTLP/JSON GenAI histograms, a "
+            "load sweep as llm-d Benchmark Report v0.2, or an imported run as "
+            "a hash-bound result bundle. Deterministic: IDs derive from the "
+            "input."
         ),
     )
     export_subparsers = export_parser.add_subparsers(
@@ -4148,8 +4150,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory for benchmark_report_v0_2_pNN.json files",
     )
     export_report_parser.set_defaults(func=_cmd_export_benchmark_report)
+    add_export_bundle_parser(export_subparsers)
 
     add_replay_parser(subparsers)
+    add_verify_parser(subparsers)
     add_verify_provider_parser(subparsers)
     add_audit_engine_parser(subparsers)
 

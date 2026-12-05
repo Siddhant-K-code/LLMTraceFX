@@ -24,8 +24,9 @@ llmtracefx-optimizer COMMAND ...
 | [`server-metrics`](#server-metrics) | Snapshot a Prometheus /metrics endpoint and diff two snapshots into window evidence with an attribution check |
 | [`gate`](#gate) | CI performance gate: compare candidate records with baseline records of the same workload and platform, or imported vLLM bench or AIPerf artifacts with imported artifacts. Exit 0 pass, 1 regression, 2 inconclusive (too few runs, not comparable, or within noise). |
 | [`import`](#import) | Convert a saved vLLM bench serve, AIPerf, GuideLLM, SGLang bench_serving, trtllm-bench or llama-bench result, or the request spans an engine wrote to its OTLP trace, into an imported benchmark artifact that `gate` accepts. Values keep the source tool's provenance; nothing is measured or guessed. |
-| [`export`](#export) | Export one ExperimentRecord as OTLP/JSON spans or a Chrome/Perfetto trace, one record or a load sweep as a Perfetto protobuf trace, many records as OTLP/JSON GenAI histograms, or a load sweep as llm-d Benchmark Report v0.2. Deterministic: IDs derive from the input. |
+| [`export`](#export) | Export one ExperimentRecord as OTLP/JSON spans or a Chrome/Perfetto trace, one record or a load sweep as a Perfetto protobuf trace, many records as OTLP/JSON GenAI histograms, a load sweep as llm-d Benchmark Report v0.2, or an imported run as a hash-bound result bundle. Deterministic: IDs derive from the input. |
 | [`replay`](#replay) | Replay Mooncake, BurstGPT, AIPerf single_turn and multi_turn, Weka and OTel GenAI arrival traces |
+| [`verify`](#verify) | Re-check a result bundle offline, refusing on any mismatch |
 | [`verify-provider`](#verify-provider) | Send the same matrix rows to several endpoints serving one model and report, with paired intervals, whether a candidate answers worse than the reference |
 | [`audit-engine`](#audit-engine) | Check whether a local engine honors the requested context, reuses its prompt cache and refuses an over-long prompt instead of silently cutting it |
 | [`native-mtp`](#native-mtp) | Native Qwen MTP capability report / evidence collection |
@@ -682,8 +683,8 @@ llmtracefx-optimizer import trtllm-otlp --model MODEL [options] source
 
 Export one ExperimentRecord as OTLP/JSON spans or a Chrome/Perfetto trace, one
 record or a load sweep as a Perfetto protobuf trace, many records as OTLP/JSON
-GenAI histograms, or a load sweep as llm-d Benchmark Report v0.2.
-Deterministic: IDs derive from the input.
+GenAI histograms, a load sweep as llm-d Benchmark Report v0.2, or an imported
+run as a hash-bound result bundle. Deterministic: IDs derive from the input.
 
 ```text
 llmtracefx-optimizer export COMMAND ...
@@ -698,6 +699,7 @@ llmtracefx-optimizer export COMMAND ...
 | [`export perfetto-proto`](#export-perfetto-proto) | Native Perfetto protobuf (.pftrace): one run, or a load sweep with every request, dispatch lag flows, in-flight and GPU power counters |
 | [`export otlp-metrics`](#export-otlp-metrics) | Aggregate API runs into OTLP/JSON GenAI histograms (duration, time to first chunk, tokens, server TTFT and TPOT) |
 | [`export benchmark-report`](#export-benchmark-report) | Write a load sweep as llm-d Benchmark Report v0.2 JSON, one file per point, leaving out fields the sweep did not measure |
+| [`export bundle`](#export-bundle) | Pack an imported vllm-bench or aiperf run with its source file, an environment manifest and the benchmark command into a hash-bound result bundle that `verify bundle` re-checks offline. Exit 0 written, 2 refused, 1 write error. |
 
 ### `export otlp`
 
@@ -803,6 +805,32 @@ llmtracefx-optimizer export benchmark-report --output-dir OUTPUT_DIR sweep
 | Option | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--output-dir` | `OUTPUT_DIR` | required | Directory for benchmark_report_v0_2_pNN.json files |
+
+### `export bundle`
+
+Pack an imported vllm-bench or aiperf run with its source file, an environment
+manifest and the benchmark command into a hash-bound result bundle that
+`verify bundle` re-checks offline. Exit 0 written, 2 refused, 1 write error.
+
+```text
+llmtracefx-optimizer export bundle --imported IMPORTED --source SOURCE --output OUTPUT [options] ...
+```
+
+**Arguments**
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `benchmark_command` | `...` |  | -- followed by the benchmark command, recorded as supplied with credential values redacted; not checked |
+
+**Options**
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--imported` | `IMPORTED` | required | Artifact written by `import vllm-bench` or `import aiperf` |
+| `--source` | `SOURCE` | required | The file that was imported (the AIPerf summary for a --records import), byte for byte |
+| `--records` | `PROFILE_EXPORT_JSONL` |  | The --records file of an `import aiperf --records` artifact |
+| `--environment` | `MANIFEST_JSON` |  | Environment manifest from `llmtracefx-optimizer manifest` on the benchmark host (default: collect one on this machine, labelled as the exporting machine) |
+| `--output` | `OUTPUT` | required | New directory, or a file ending in .tar.gz or .tgz for a deterministic tarball; never overwritten |
 
 ## `replay`
 
@@ -956,6 +984,41 @@ llmtracefx-optimizer replay run --format {mooncake,burstgpt,burstgpt-sessions,ai
 | `--server-metrics-runtime` | `{auto,vllm,sglang,llamacpp,tgi,trtllm,dynamo,generic}` | `auto` | Metric profile (default: auto, detected from the metric names). tgi is legacy: TGI is archived upstream. |
 | `--server-metrics-assume-isolated` |  |  |  |
 | `--server-metrics-settle-timeout` | `SERVER_METRICS_SETTLE_TIMEOUT` | `2.0` |  |
+
+## `verify`
+
+Re-check a result bundle offline, refusing on any mismatch
+
+```text
+llmtracefx-optimizer verify COMMAND ...
+```
+
+**Subcommands**
+
+| Subcommand | Description |
+| --- | --- |
+| [`verify bundle`](#verify-bundle) | Check every file against manifest.json, import the bundled source again and refuse unless it gives the bundled artifact. Exit 0 verified, 2 refused. |
+
+### `verify bundle`
+
+Check every file against manifest.json, import the bundled source again and
+refuse unless it gives the bundled artifact. Exit 0 verified, 2 refused.
+
+```text
+llmtracefx-optimizer verify bundle [options] bundle
+```
+
+**Arguments**
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `bundle` | `bundle` | required | Bundle directory or .tar.gz |
+
+**Options**
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--expect` | `SHA256:HEX` |  | Refuse unless the bundle identity (sha256 of manifest.json) is this |
 
 ## `verify-provider`
 
