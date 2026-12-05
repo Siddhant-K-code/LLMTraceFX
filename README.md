@@ -10,6 +10,8 @@
 </p>
 
 <p align="center">
+  <a href="https://siddhant-k-code.github.io/LLMTraceFX/">Docs</a>
+  ·
   <a href="#quickstart">Quickstart</a>
   ·
   <a href="#current-capabilities">Capabilities</a>
@@ -2606,8 +2608,9 @@ silently changes.
 
 Every current script, subcommand and flag is listed in the
 [CLI reference](docs/cli/index.md), which is generated from the argparse
-parsers; a test fails when it goes stale. `uv run <script> --help` prints the
-same information for one command.
+parsers; a test fails when it goes stale. It is also on the
+[docs site](https://siddhant-k-code.github.io/LLMTraceFX/cli/).
+`uv run <script> --help` prints the same information for one command.
 The legacy scripts are listed for package inventory only. They need the
 `legacy` extra and exit with status 2 and an install hint without it. Do not
 assume they implement a side-effect-free `--help` path.
@@ -2701,6 +2704,12 @@ make lint-changed
 The project supports Python 3.11 through 3.13. The `mlx` extra is installed
 only on macOS arm64, and the `modal` extra is optional. Without the `legacy`
 extra, pytest skips the four legacy test modules and says so in its header.
+
+The [docs site](https://siddhant-k-code.github.io/LLMTraceFX/) is built
+from `docs/` and `zensical.toml` with [Zensical](https://zensical.org/),
+pinned in the `docs` extra. `make docs-serve` previews it, and `make docs`
+runs the same strict build as CI, which fails on a link to a missing page or
+anchor. A push to main deploys it to GitHub Pages.
 
 ## Releasing
 

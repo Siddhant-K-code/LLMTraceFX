@@ -1,0 +1,31 @@
+/* Brand tokens from DESIGN.md and llmtracefx/brand.py: ink on a bone sheet,
+   with the signal red as the single accent. The header stays on the sheet so
+   the mark keeps its ink traces and red pad. */
+:root > * {
+  --md-primary-fg-color: #fbfaf7;
+  --md-primary-fg-color--light: #fbfaf7;
+  --md-primary-fg-color--dark: #f4f1ea;
+  --md-primary-bg-color: #16181a;
+  --md-primary-bg-color--light: #5b6167;
+  --md-accent-fg-color: #c23d16;
+  --md-accent-fg-color--transparent: #c23d1612;
+  --md-default-fg-color: #16181a;
+  --md-default-fg-color--light: #5b6167;
+  --md-default-bg-color: #fbfaf7;
+  --md-typeset-a-color: #c23d16;
+  --md-text-font-family: -apple-system, BlinkMacSystemFont,
+    "Segoe UI Variable Text", "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    sans-serif;
+  --md-code-font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo,
+    Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace;
+}
+
+.md-header {
+  border-bottom: 1px solid #16181a26;
+}
+
+/* Option names and metavars in the CLI reference tables stay on one line;
+   a narrow table scrolls instead of breaking `--model-id` mid-word. */
+.md-typeset td:nth-child(-n + 2) code {
+  white-space: nowrap;
+}

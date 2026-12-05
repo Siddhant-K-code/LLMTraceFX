@@ -1307,7 +1307,7 @@ Ranked by value to the evidence model against cost:
 6. **AIPerf `profile_export.jsonl` import (M). Built.**
     `import aiperf --records` lets `gate` use LLMTraceFX's own percentiles,
     intervals and goodput instead of `imported_derived` ones. See
-    [`import vllm-bench` and `import aiperf`](#import-vllm-bench-and-import-aiperf).
+    [`import vllm-bench` and `import aiperf`](#import-vllm-bench-import-aiperf-and-import-guidellm).
 7. **Re-pins and the Collector receiver rename (S). Built.** Re-pin vLLM,
     SGLang, llama.cpp and the GenAI conventions to the commits above, and
     document `otlp_json_file` with `start_at: beginning`. See "Built from
@@ -1403,7 +1403,7 @@ Three structural problems held adoption back:
 | N1 | Slim install: the base package has no dependencies; the legacy scripts need the `legacy` extra and exit 2 with an install hint without it | S | **Built** |
 | N2 | Workload packs: `workloads generate-matrix --workload-pack` with content-bound versions, embedded in the manifest | M | **Built** for `structured_json`, `prose_reasoning`, `needle_at_depth`, `json_schema` and `tool_call` |
 | N3 | A Quickstart that runs against a local Ollama, llama.cpp or mlx-lm server and ends in a real verdict | S | **Built**: tested with Ollama and `mlx_lm.server`, and a test runs the README commands against a fake server |
-| N4 | A docs site with a generated CLI reference, so the README can be short | S to M | Part 1 **built**: the [CLI reference](cli/index.md) is generated from the parsers and checked by a test. The site and a shorter README are planned, [#219](https://github.com/Siddhant-K-code/LLMTraceFX/issues/219) |
+| N4 | A docs site with a generated CLI reference, so the README can be short | S to M | Parts 1 and 2 **built**: the [CLI reference](cli/index.md) is generated from the parsers and checked by a test, and the [docs site](https://siddhant-k-code.github.io/LLMTraceFX/) is built with Zensical, deployed to GitHub Pages from main, and fails CI on a broken link or anchor. A shorter README is planned, [#219](https://github.com/Siddhant-K-code/LLMTraceFX/issues/219) |
 | N5 | Batched releases on a weekly or milestone cadence | S | Planned, [#216](https://github.com/Siddhant-K-code/LLMTraceFX/issues/216) |
 
 Workload pack graders: `needle_at_depth`, a `json_schema` subset and
@@ -1434,7 +1434,7 @@ run code stay out of packs.
 | L1 | Apple `powermetrics` prefill and decode energy, thermal state per run (`inconclusive` when it changes), and mlx-lm server support | S to M | [#228](https://github.com/Siddhant-K-code/LLMTraceFX/issues/228) |
 | L2 | Hash-bound result bundle export from `import vllm-bench` and `import aiperf`, for the BYOG RFC | M | [#225](https://github.com/Siddhant-K-code/LLMTraceFX/issues/225) |
 | L3 | Ollama Prometheus or OTLP exporter sidecar | S | [#227](https://github.com/Siddhant-K-code/LLMTraceFX/issues/227) |
-| L4 | Scheduled drift runner on top of X1, with change-point detection and multiple-comparison correction. **Built**, see [`docs/verify-provider.md`](verify-provider.md#drift): `verify-provider drift` compares each provider with itself in a baseline run and calls a change only when the interval clears the margin and an exact sign test agrees, with alpha split across directions and providers; `verify-provider changepoint` tests the pass counts of every run since for one lasting change, by a permutation test on the standardised CUSUM statistic; [`examples/workflows/verify-provider-drift.yml`](../examples/workflows/verify-provider-drift.yml) runs both weekly under a cost cap and opens an issue | M | [#226](https://github.com/Siddhant-K-code/LLMTraceFX/issues/226) |
+| L4 | Scheduled drift runner on top of X1, with change-point detection and multiple-comparison correction. **Built**, see [`docs/verify-provider.md`](verify-provider.md#drift): `verify-provider drift` compares each provider with itself in a baseline run and calls a change only when the interval clears the margin and an exact sign test agrees, with alpha split across directions and providers; `verify-provider changepoint` tests the pass counts of every run since for one lasting change, by a permutation test on the standardised CUSUM statistic; [`examples/workflows/verify-provider-drift.yml`](https://github.com/Siddhant-K-code/LLMTraceFX/blob/main/examples/workflows/verify-provider-drift.yml) runs both weekly under a cost cap and opens an issue | M | [#226](https://github.com/Siddhant-K-code/LLMTraceFX/issues/226) |
 | L5 | Importers for the vendor verifier outputs above, labelled imported | S each | [#230](https://github.com/Siddhant-K-code/LLMTraceFX/issues/230) |
 
 ### Consolidation
