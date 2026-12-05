@@ -2604,9 +2604,10 @@ Under `llmtracefx-optimizer`, the per-backend collectors are `collect-mlx`,
 providers that serve one model, and `audit-engine` checks what a local engine
 silently changes.
 
-Use `uv run llmtracefx-optimizer --help`,
-`uv run llmtracefx-cache-audit --help`, and
-`uv run llmtracefx-deploy --help` as the source of truth for current flags.
+Every current script, subcommand and flag is listed in the
+[CLI reference](docs/cli/index.md), which is generated from the argparse
+parsers; a test fails when it goes stale. `uv run <script> --help` prints the
+same information for one command.
 The legacy scripts are listed for package inventory only. They need the
 `legacy` extra and exit with status 2 and an install hint without it. Do not
 assume they implement a side-effect-free `--help` path.

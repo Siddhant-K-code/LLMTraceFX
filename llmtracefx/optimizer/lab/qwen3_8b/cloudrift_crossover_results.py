@@ -3428,7 +3428,13 @@ def verify_bundle(bundle_dir: Path) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="cloudrift-crossover-results", allow_abbrev=False
+        prog="llmtracefx-vllm-crossover-results",
+        description=(
+            "Build and verify completed vLLM crossover result evidence from"
+            " sealed local artifacts. No provider, network, Docker or GPU"
+            " operations."
+        ),
+        allow_abbrev=False,
     )
     subparsers = parser.add_subparsers(dest="action", required=True)
     build = subparsers.add_parser("build", allow_abbrev=False)
