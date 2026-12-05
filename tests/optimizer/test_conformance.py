@@ -67,12 +67,12 @@ def test_every_tripping_case_cites_the_rule_reference():
             assert case.get("reference") == RULES[rule].reference
 
 
-def test_readme_lists_every_rule():
-    readme = (ROOT / "README.md").read_text()
+def test_importer_guide_lists_every_rule():
+    guide = (ROOT / "docs" / "importers.md").read_text()
     for rule in RULES.values():
-        assert f"`{rule.id}`" in readme
+        assert f"`{rule.id}`" in guide
         if rule.reference:
-            assert rule.reference in readme
+            assert rule.reference in guide
 
 
 def test_findings_name_the_numbers():

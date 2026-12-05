@@ -17,12 +17,28 @@ extra_css = ["stylesheets/extra.css"]
 
 nav = [
   { "Home" = "index.md" },
-  { "Guides" = [
-    "verify-provider.md",
+  { "Measure" = [
+    "evidence.md",
+    "measure.md",
+    "trace-replay.md",
+    "hardware-evidence.md",
     "load-sweeps.md",
+    "importers.md",
+  ] },
+  { "Verify and compare" = [
+    "workloads.md",
+    "compare.md",
+    "verify-provider.md",
     "engine-audit.md",
+    "perf-gate.md",
+  ] },
+  { "KV-cache truth" = [
     "cache-audit.md",
     "VLLM_KV_TRUTH_RUNBOOK.md",
+  ] },
+  { "Research protocols" = [
+    "crossover-protocols.md",
+    "modal-deployment.md",
   ] },
   { "CLI reference" = [
     "cli/index.md",
@@ -43,6 +59,7 @@ nav = [
     "cli/llmtracefx-real-mlx-cache-audit.md",
   ] },
   { "Project" = [
+    "limitations.md",
     "ecosystem-gap-analysis.md",
     "releasing.md",
   ] },
