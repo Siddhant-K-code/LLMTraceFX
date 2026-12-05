@@ -1,4 +1,4 @@
-"""``audit-engine`` against a simulated Ollama. Nothing is sent."""
+"""``audit-engine`` against simulated engines. Nothing is sent."""
 
 from __future__ import annotations
 
@@ -17,6 +17,15 @@ from llmtracefx.optimizer.collectors.openai_api import (
     TransportConnectionError,
 )
 from llmtracefx.optimizer.engine_audit import cli as audit_cli
+from llmtracefx.optimizer.engine_audit.lmstudio import (
+    LmStudioAuditConfig,
+    run_lmstudio_audit,
+)
+from llmtracefx.optimizer.engine_audit.mlx_lm import (
+    MlxLmAuditConfig,
+    parse_fingerprint,
+    run_mlx_lm_audit,
+)
 from llmtracefx.optimizer.engine_audit.ollama import (
     OllamaAuditConfig,
     run_ollama_audit,
@@ -502,3 +511,372 @@ def test_cli_writes_the_report(
     assert exited.value.code == 1
     assert "--pairs must be from 1 to 10" in capsys.readouterr().err
     assert not (tmp_path / "bad").exists()
+
+
+MLX_ROOT = "http://127.0.0.1:8080"
+MLX_MODEL = "mlx-community/Qwen2.5-0.5B-Instruct-4bit"
+MLX_FINGERPRINT = "0.32.2-0.32.5-macOS-15.5-arm64-arm-64bit-applegpu_g15s"
+LMS_ROOT = "http://localhost:1234"
+LMS_MODEL = "qwen2.5-0.5b-instruct"
+LMS_RUNTIME = "llama.cpp-mac-arm64-apple-metal-advsimd"
+LMS_REFUSAL = (
+    "Trying to keep the first {tokens} tokens when context the overflows. "
+    "However, the model is loaded with context length of only {context} "
+    "tokens, which is not enough. Try to load the model with a larger "
+    "context length, or provide a shorter input"
+)
+
+
+@dataclass
+class FakeCompat:
+    """Enough of mlx_lm.server, or of LM Studio when ``lmstudio`` is set.
+
+    mlx_lm.server evaluates every prompt whole and reports cached tokens.
+    LM Studio has a loaded ``context`` and no cached tokens; over it,
+    ``overflow`` decides: ``refuse`` answers HTTP 400 as LM Studio does and
+    ``truncate`` keeps the last half. ``models_api`` picks which of LM
+    Studio's model lists answer: ``v1`` (both), ``v0`` or ``none``.
+    """
+
+    clock: Clock
+    lmstudio: bool = False
+    context: int = 4096
+    trained: int = 32768
+    overflow: str = "refuse"
+    cache: str = "reuse"
+    report_usage: bool = True
+    send_done: bool = True
+    listed: tuple[str, ...] = (MLX_MODEL,)
+    models_api: str = "v1"
+    instances: int = 1
+    up: bool = True
+    chat_status: int = 200
+    intercept: int = 30
+    per_record: int = 18
+    ms_per_token: float = 0.05
+    seen: set[str] = field(default_factory=set)
+    requests: list[HTTPRequest] = field(default_factory=list)
+    chat_bodies: list[dict[str, Any]] = field(default_factory=list)
+
+    def open_stream(self, request: HTTPRequest) -> FakeResponse:
+        self.requests.append(request)
+        if not self.up:
+            raise TransportConnectionError("refused")
+        path = request.url.removeprefix(LMS_ROOT if self.lmstudio else MLX_ROOT)
+        if path == "/v1/chat/completions":
+            body = json.loads(request.body)
+            self.chat_bodies.append(body)
+            if self.chat_status != 200:
+                return self._json({"error": {"message": "no model"}}, self.chat_status)
+            return self._chat(body)
+        if not self.lmstudio:
+            assert path == "/v1/models", path
+            data = [{"id": name, "object": "model"} for name in self.listed]
+            return self._json({"object": "list", "data": data})
+        if path == "/api/v0/chat/completions":
+            return self._json(
+                {
+                    "choices": [
+                        {"message": {"content": "OK"}, "finish_reason": "stop"}
+                    ],
+                    "model_info": {"format": "gguf", "context_length": self.context},
+                    "runtime": {"name": LMS_RUNTIME, "version": "1.52.1"},
+                }
+            )
+        if path == "/api/v1/models" and self.models_api == "v1":
+            loaded = [
+                {
+                    "id": LMS_MODEL if n == 0 else f"{LMS_MODEL}:{n + 1}",
+                    "config": {"context_length": self.context * (n + 1)},
+                }
+                for n in range(self.instances)
+            ]
+            entry = {
+                "type": "llm",
+                "key": LMS_MODEL,
+                "format": "gguf",
+                "max_context_length": self.trained,
+                "loaded_instances": loaded,
+            }
+            return self._json({"models": [entry]})
+        if path == "/api/v0/models" and self.models_api != "none":
+            entry = {
+                "id": LMS_MODEL,
+                "state": "loaded",
+                "max_context_length": self.trained,
+                "loaded_context_length": self.context,
+            }
+            return self._json({"object": "list", "data": [entry]})
+        return self._json({"error": "Unexpected endpoint or method."}, 404)
+
+    def _json(self, payload: Any, status: int = 200) -> FakeResponse:
+        return FakeResponse(status, [json.dumps(payload).encode()])
+
+    def _chat(self, body: dict[str, Any]) -> FakeResponse:
+        prompt = body["messages"][-1]["content"]
+        tokens = self.intercept + self.per_record * prompt.count("Record ")
+        cut = self.lmstudio and tokens > self.context
+        if cut and self.overflow == "refuse":
+            refusal = LMS_REFUSAL.format(tokens=tokens, context=self.context)
+            return self._json({"error": refusal}, 400)
+        evaluated = self.context // 2 if cut else tokens
+        warm = prompt in self.seen
+        self.seen.add(prompt)
+        prefill = 1 if warm and self.cache == "reuse" else evaluated
+        self.clock.advance(prefill * self.ms_per_token)
+        match = CODE.search(prompt)
+        answer = "unknown" if cut or match is None else match.group(1)
+        usage: dict[str, Any] = {"prompt_tokens": evaluated, "completion_tokens": 3}
+        if not self.lmstudio:
+            cached = evaluated - 1 if warm and self.cache == "reuse" else 0
+            usage["prompt_tokens_details"] = {"cached_tokens": cached}
+        head = {
+            "id": "chatcmpl-1",
+            "model": body["model"],
+            "system_fingerprint": LMS_MODEL if self.lmstudio else MLX_FINGERPRINT,
+        }
+        if not body["stream"]:
+            message = {"role": "assistant", "content": answer}
+            payload = {
+                **head,
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            }
+            if self.report_usage:
+                payload["usage"] = usage
+            return self._json(payload)
+        delta = {"role": "assistant", "content": answer}
+        events: list[dict[str, Any]] = [
+            {**head, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+            {**head, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ]
+        if self.report_usage and body["stream_options"]["include_usage"]:
+            events.append({**head, "choices": [], "usage": usage})
+        lines = [f"data: {json.dumps(event)}\n\n" for event in events]
+        if self.send_done:
+            lines.append("data: [DONE]\n\n")
+        return FakeResponse(200, [line.encode() for line in lines])
+
+
+def audit_mlx(engine: FakeCompat, **overrides: Any) -> Any:
+    values: dict[str, Any] = {"model": MLX_MODEL, "base_url": MLX_ROOT}
+    values.update(overrides)
+    return run_mlx_lm_audit(
+        MlxLmAuditConfig(**values), transport=engine, clock=engine.clock
+    )
+
+
+def lmstudio(**fields: Any) -> FakeCompat:
+    return FakeCompat(Clock(), lmstudio=True, **fields)
+
+
+def audit_lms(engine: FakeCompat, **overrides: Any) -> Any:
+    values: dict[str, Any] = {"model": LMS_MODEL, "base_url": LMS_ROOT, "num_ctx": 4096}
+    values.update(overrides)
+    return run_lmstudio_audit(
+        LmStudioAuditConfig(**values), transport=engine, clock=engine.clock
+    )
+
+
+def test_mlx_lm_audits_the_prompt_cache_only() -> None:
+    engine = FakeCompat(Clock())
+    report = audit_mlx(engine)
+    result = outcomes(report)
+    assert result[CONFIG_ECHO] == (UNSUPPORTED, "no_context_setting")
+    assert result[CONTEXT_FIT] == result[OVERFLOW] == (UNSUPPORTED, "no_context_limit")
+    assert result[PREFIX_CACHE] == (OBSERVED, "reused")
+    prefix = report.probes[1]
+    assert prefix.evidence["warm_cached_share"] > 0.9
+    assert report.exit_code == 0
+    assert report.engine.version == "0.32.2 (mlx 0.32.5)"
+    assert report.model.effective_context is None
+    assert report.settings["api"] == f"POST {MLX_ROOT}/v1/chat/completions"
+    # The model list is checked first; only timed requests stream.
+    assert engine.requests[0].url == f"{MLX_ROOT}/v1/models"
+    streamed = [body for body in engine.chat_bodies if body["stream"]]
+    assert len(streamed) == 6
+    assert all(body["stream_options"] == {"include_usage": True} for body in streamed)
+    assert all(body["max_tokens"] == 16 for body in engine.chat_bodies)
+
+    report = audit_mlx(FakeCompat(Clock(), cache="recompute"))
+    assert outcomes(report)[PREFIX_CACHE] == (NOT_OBSERVED, "recomputed")
+    assert report.exit_code == 2
+
+
+def test_mlx_lm_stream_without_done_is_a_failed_request() -> None:
+    report = audit_mlx(FakeCompat(Clock(), send_done=False))
+    outcome, reason = outcomes(report)[PREFIX_CACHE]
+    assert (outcome, reason) == (INCONCLUSIVE, "request_failed")
+    assert "before [DONE]" in report.probes[1].detail
+
+
+def test_mlx_lm_refuses_a_model_the_server_would_download() -> None:
+    engine = FakeCompat(Clock(), listed=("mlx-community/other",))
+    with pytest.raises(EngineAuditError, match="does not list"):
+        audit_mlx(engine)
+    assert not engine.chat_bodies
+
+    engine = FakeCompat(Clock(), listed=())
+    report = audit_mlx(engine, model="default_model")
+    assert outcomes(report)[PREFIX_CACHE] == (OBSERVED, "reused")
+    assert all(not r.url.endswith("/v1/models") for r in engine.requests)
+
+    with pytest.raises(EngineAuditError, match="is mlx_lm.server running"):
+        audit_mlx(FakeCompat(Clock(), up=False))
+    with pytest.raises(EngineAuditError, match="answers 404"):
+        audit_mlx(FakeCompat(Clock(), chat_status=404))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"num_ctx": 2048}, "does not apply to mlx-lm"),
+        ({"base_url": f"{MLX_ROOT}/v1"}, "not an API path"),
+        ({"base_url": "http://example.com:8080"}, "https"),
+        ({"model": " padded"}, "surrounding spaces"),
+    ],
+)
+def test_mlx_lm_config_rejects_bad_settings(
+    overrides: dict[str, Any], message: str
+) -> None:
+    values: dict[str, Any] = {"model": MLX_MODEL, **overrides}
+    with pytest.raises(EngineAuditError, match=message):
+        MlxLmAuditConfig(**values)
+
+
+def test_mlx_lm_version_comes_from_the_fingerprint() -> None:
+    assert parse_fingerprint(MLX_FINGERPRINT).version == "0.32.2 (mlx 0.32.5)"
+    missing = parse_fingerprint(None)
+    assert missing.version is None and "no system_fingerprint" in str(missing.error)
+    odd = parse_fingerprint("qwen2.5")
+    assert odd.version is None and "is not <mlx-lm>" in str(odd.error)
+
+
+def test_lmstudio_audits_all_four_claims() -> None:
+    engine = lmstudio()
+    report = audit_lms(engine)
+    assert outcomes(report) == {
+        CONFIG_ECHO: (OBSERVED, "matches_request"),
+        PREFIX_CACHE: (OBSERVED, "reused"),
+        CONTEXT_FIT: (OBSERVED, "evaluated_whole"),
+        OVERFLOW: (OBSERVED, "refused"),
+    }
+    assert report.exit_code == 0
+    assert report.engine.version == f"{LMS_RUNTIME} 1.52.1"
+    assert report.engine.version_source == "runtime of POST /api/v0/chat/completions"
+    assert report.model.effective_context_source == "GET /api/v1/models"
+    assert report.model.trained_context == 32768
+    # LM Studio reports no cached tokens, so timing alone decides.
+    assert report.probes[1].evidence["warm_cached_share"] is None
+    # The overflow prompt is sent whole, where LM Studio answers 400.
+    assert not engine.chat_bodies[-1]["stream"]
+
+
+def test_lmstudio_silent_truncation_names_finish_reason() -> None:
+    report = audit_lms(lmstudio(overflow="truncate"))
+    probe = report.probes[-1]
+    assert (probe.outcome, probe.reason) == (NOT_OBSERVED, "silently_truncated")
+    assert "finish_reason 'stop'" in probe.detail
+    assert probe.remedy is not None and "lms load" in probe.remedy
+    assert report.exit_code == 2
+
+
+def test_lmstudio_config_echo_compares_the_loaded_context() -> None:
+    report = audit_lms(lmstudio(), num_ctx=8192, probes=(CONFIG_ECHO,))
+    probe = report.probes[0]
+    assert (probe.outcome, probe.reason) == (NOT_OBSERVED, "changed")
+    assert probe.remedy is not None
+    assert f"lms load {LMS_MODEL} --context-length 8192" in probe.remedy
+    assert "#2318" in probe.remedy
+
+    report = audit_lms(lmstudio(trained=4096), num_ctx=8192, probes=(CONFIG_ECHO,))
+    assert report.probes[0].remedy == (
+        "load it with a context of 4096 or less, its trained maximum"
+    )
+
+
+def test_lmstudio_context_falls_back_through_its_apis() -> None:
+    report = audit_lms(lmstudio(models_api="v0"), probes=(CONFIG_ECHO,))
+    assert report.model.effective_context == 4096
+    assert report.model.effective_context_source == "GET /api/v0/models"
+    assert report.model.notes == ()
+
+    report = audit_lms(lmstudio(models_api="none"), probes=(CONFIG_ECHO,))
+    assert report.model.effective_context == 4096
+    assert report.model.effective_context_source == (
+        "model_info of POST /api/v0/chat/completions"
+    )
+    assert report.model.trained_context is None
+
+
+def test_lmstudio_needs_one_loaded_instance() -> None:
+    report = audit_lms(lmstudio(instances=2), num_ctx=None)
+    assert report.model.effective_context is None
+    assert any("2 loaded instances" in note for note in report.model.notes)
+    assert outcomes(report)[CONFIG_ECHO] == (UNSUPPORTED, "no_effective_context")
+    assert outcomes(report)[OVERFLOW] == (UNSUPPORTED, "no_context_length")
+
+    report = audit_lms(
+        lmstudio(instances=2),
+        model=f"{LMS_MODEL}:2",
+        num_ctx=8192,
+        probes=(CONFIG_ECHO,),
+    )
+    assert report.model.effective_context == 8192
+    assert outcomes(report)[CONFIG_ECHO] == (OBSERVED, "matches_request")
+
+
+def test_lmstudio_without_usage_cannot_size_prompts() -> None:
+    report = audit_lms(lmstudio(report_usage=False))
+    assert {probe: outcomes(report)[probe] for probe in PROBES[1:]} == dict.fromkeys(
+        PROBES[1:], (UNSUPPORTED, "no_prompt_count")
+    )
+    assert "usage.prompt_tokens" in report.probes[1].detail
+    with pytest.raises(EngineAuditError, match="lms server start"):
+        audit_lms(lmstudio(up=False))
+
+
+@pytest.mark.parametrize(
+    ("engine", "fake", "argv", "line"),
+    [
+        (
+            "mlx-lm",
+            lambda: FakeCompat(Clock()),
+            ["--model", MLX_MODEL],
+            "overflow      unsupported",
+        ),
+        (
+            "lmstudio",
+            lambda: FakeCompat(Clock(), lmstudio=True, overflow="truncate"),
+            ["--model", LMS_MODEL, "--num-ctx", "4096"],
+            "overflow      NOT OBSERVED",
+        ),
+    ],
+)
+def test_cli_runs_the_openai_compatible_engines(
+    engine: str,
+    fake: Any,
+    argv: list[str],
+    line: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(audit_cli, "UrllibStreamingTransport", fake)
+    with pytest.raises(SystemExit) as exited:
+        main(["audit-engine", "--engine", engine, *argv, "--output-dir", str(tmp_path)])
+    payload = json.loads((tmp_path / "engine_audit.json").read_text())
+    assert payload["engine"]["name"] == engine
+    assert payload["engine"]["endpoint"] == audit_cli.DEFAULT_ENDPOINTS[engine]
+    assert exited.value.code == payload["exit_code"]
+    assert line in capsys.readouterr().out
+
+
+def test_cli_rejects_num_ctx_for_mlx_lm(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["audit-engine", "--engine", "mlx-lm", "--model", MLX_MODEL]
+    with pytest.raises(SystemExit) as exited:
+        main([*argv, "--num-ctx", "2048", "--output-dir", str(tmp_path / "out")])
+    assert exited.value.code == 1
+    assert "does not apply to mlx-lm" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()

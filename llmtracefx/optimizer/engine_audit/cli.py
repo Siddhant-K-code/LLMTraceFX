@@ -5,19 +5,36 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from ..collectors._shared import atomic_write_text
 from ..collectors.ollama import DEFAULT_BASE_URL as OLLAMA_BASE_URL
-from ..collectors.openai_api import UrllibStreamingTransport
+from ..collectors.openai_api import StreamingTransport, UrllibStreamingTransport
+from .lmstudio import DEFAULT_BASE_URL as LMSTUDIO_BASE_URL
+from .lmstudio import ENGINE as LMSTUDIO
+from .lmstudio import LmStudioAuditConfig, LmStudioEngine
+from .mlx_lm import DEFAULT_BASE_URL as MLX_LM_BASE_URL
+from .mlx_lm import ENGINE as MLX_LM
+from .mlx_lm import MlxLmAuditConfig, MlxLmEngine
 from .ollama import ENGINE as OLLAMA
-from .ollama import OllamaAuditConfig, run_ollama_audit
+from .ollama import OllamaAuditConfig, OllamaEngine
 from .probes import DEFAULT_MAX_WARM_RATIO, PROBES, EngineAuditError
-from .report import REPORT_FILE_NAME, render_text
+from .report import REPORT_FILE_NAME, EngineAuditReport, render_text
+from .runner import AuditConfig, EngineAdapter, run_audit
 
-ENGINES: tuple[str, ...] = (OLLAMA,)
-DEFAULT_ENDPOINTS = {OLLAMA: OLLAMA_BASE_URL}
+ENGINES: tuple[str, ...] = (OLLAMA, MLX_LM, LMSTUDIO)
+DEFAULT_ENDPOINTS = {
+    OLLAMA: OLLAMA_BASE_URL,
+    MLX_LM: MLX_LM_BASE_URL,
+    LMSTUDIO: LMSTUDIO_BASE_URL,
+}
+_CONFIGS: dict[str, type[AuditConfig]] = {
+    OLLAMA: OllamaAuditConfig,
+    MLX_LM: MlxLmAuditConfig,
+    LMSTUDIO: LmStudioAuditConfig,
+}
 
 
 def add_audit_engine_parser(subparsers: Any) -> argparse.ArgumentParser:
@@ -34,7 +51,10 @@ def add_audit_engine_parser(subparsers: Any) -> argparse.ArgumentParser:
     parser.add_argument(
         "--endpoint",
         default=None,
-        help=f"Engine root URL (Ollama default {OLLAMA_BASE_URL})",
+        help=(
+            f"Engine root URL (defaults: ollama {OLLAMA_BASE_URL}, mlx-lm "
+            f"{MLX_LM_BASE_URL}, lmstudio {LMSTUDIO_BASE_URL})"
+        ),
     )
     parser.add_argument("--model", required=True, help="Model name on the engine")
     parser.add_argument(
@@ -42,8 +62,10 @@ def add_audit_engine_parser(subparsers: Any) -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Context length to request. Unset audits the engine's default; a "
-            "small value such as 2048 keeps the overflow probe short"
+            "Context length: requested per request on Ollama, the length the "
+            "model was loaded with on LM Studio, not accepted for mlx-lm. "
+            "Unset audits the engine's default; a small value such as 2048 "
+            "keeps the overflow probe short"
         ),
     )
     parser.add_argument(
@@ -89,8 +111,8 @@ def add_audit_engine_parser(subparsers: Any) -> argparse.ArgumentParser:
     return parser
 
 
-def _config(args: argparse.Namespace) -> OllamaAuditConfig:
-    return OllamaAuditConfig(
+def _config(args: argparse.Namespace) -> AuditConfig:
+    return _CONFIGS[args.engine](
         model=args.model,
         base_url=args.endpoint or DEFAULT_ENDPOINTS[args.engine],
         num_ctx=args.num_ctx,
@@ -103,6 +125,21 @@ def _config(args: argparse.Namespace) -> OllamaAuditConfig:
     )
 
 
+def _engine(config: AuditConfig, transport: StreamingTransport) -> EngineAdapter:
+    clock = time.perf_counter
+    if isinstance(config, OllamaAuditConfig):
+        return OllamaEngine(config, transport=transport, clock=clock)
+    if isinstance(config, MlxLmAuditConfig):
+        return MlxLmEngine(config, transport=transport, clock=clock)
+    if isinstance(config, LmStudioAuditConfig):
+        return LmStudioEngine(config, transport=transport, clock=clock)
+    raise EngineAuditError(f"no engine for {type(config).__name__}")
+
+
+def _run(config: AuditConfig) -> EngineAuditReport:
+    return run_audit(config, _engine(config, UrllibStreamingTransport()))
+
+
 def cmd_audit_engine(args: argparse.Namespace) -> int:
     try:
         config = _config(args)
@@ -110,7 +147,7 @@ def cmd_audit_engine(args: argparse.Namespace) -> int:
         print(f"Failed to configure the engine audit: {exc}", file=sys.stderr)
         return 1
     try:
-        report = run_ollama_audit(config, transport=UrllibStreamingTransport())
+        report = _run(config)
     except EngineAuditError as exc:
         print(f"Engine audit failed: {exc}", file=sys.stderr)
         return 1
