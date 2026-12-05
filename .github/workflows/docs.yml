@@ -1,0 +1,78 @@
+# Builds the docs site from docs/ and zensical.toml, and deploys it to GitHub
+# Pages from main.
+#
+# The build is strict: a link to a missing page or a missing anchor fails it,
+# so a broken docs link fails the pull request that introduces it. The CLI
+# reference pages under docs/cli/ are checked against the parsers by
+# tests/test_cli_reference.py in ci.yml, not here.
+#
+# Zensical is pinned in the `docs` extra and locked in uv.lock. Only this
+# workflow and `make docs` install it, so the package itself gains no
+# dependency.
+
+name: Docs
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A pull request only needs its latest build. A deploy from main is left to
+  # finish, so the site never stops halfway between two commits.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FORCE_COLOR: "1"
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: "3.13"
+
+      - name: Install Zensical
+        run: uv sync --locked --no-install-project --extra docs
+
+      - name: Build site (strict)
+        run: uv run --no-sync zensical build --strict --clean
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy:
+    name: deploy
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

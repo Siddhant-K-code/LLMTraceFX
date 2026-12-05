@@ -1,0 +1,68 @@
+# Docs site for https://siddhant-k-code.github.io/LLMTraceFX/.
+# Preview it with `make docs-serve`; `make docs` runs the same strict build as
+# CI, which fails on a broken link or anchor.
+
+[project]
+site_name = "LLMTraceFX"
+site_description = "Evidence-first inference toolkit: measure what happened, verify that it was correct, optimize only what the evidence supports."
+site_author = "Siddhant Khare"
+site_url = "https://siddhant-k-code.github.io/LLMTraceFX/"
+repo_url = "https://github.com/Siddhant-K-code/LLMTraceFX"
+repo_name = "Siddhant-K-code/LLMTraceFX"
+edit_uri = "edit/main/docs/"
+copyright = "Copyright Siddhant Khare. Licensed under Apache-2.0."
+docs_dir = "docs"
+site_dir = "site"
+extra_css = ["stylesheets/extra.css"]
+
+nav = [
+  { "Home" = "index.md" },
+  { "Guides" = [
+    "verify-provider.md",
+    "load-sweeps.md",
+    "engine-audit.md",
+    "cache-audit.md",
+    "VLLM_KV_TRUTH_RUNBOOK.md",
+  ] },
+  { "CLI reference" = [
+    "cli/index.md",
+    "cli/llmtracefx-optimizer.md",
+    "cli/llmtracefx-deploy.md",
+    "cli/llmtracefx-cloudrift.md",
+    "cli/llmtracefx-vllm-kv-truth.md",
+    "cli/llmtracefx-m5-lab.md",
+    "cli/llmtracefx-m5-frontier.md",
+    "cli/llmtracefx-m5-control.md",
+    "cli/llmtracefx-vllm-crossover.md",
+    "cli/llmtracefx-vllm-crossover-results.md",
+    "cli/llmtracefx-modal-l4-crossover.md",
+    "cli/llmtracefx-modal-l4-crossover-evidence.md",
+    "cli/llmtracefx-modal-l4-execute.md",
+    "cli/llmtracefx-evidence.md",
+    "cli/llmtracefx-cache-audit.md",
+    "cli/llmtracefx-real-mlx-cache-audit.md",
+  ] },
+  { "Project" = [
+    "ecosystem-gap-analysis.md",
+    "releasing.md",
+  ] },
+]
+
+[project.theme]
+logo = "assets/llmtracefx-mark.svg"
+favicon = "assets/llmtracefx-icon.svg"
+# The brand uses system fonts only; see DESIGN.md.
+font = false
+features = [
+  "content.action.edit",
+  "content.code.copy",
+  "navigation.indexes",
+  "navigation.sections",
+  "navigation.top",
+  "search.highlight",
+]
+
+[project.theme.palette]
+scheme = "default"
+primary = "custom"
+accent = "custom"

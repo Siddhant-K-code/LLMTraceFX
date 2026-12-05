@@ -37,7 +37,7 @@ weights an endpoint serves.
 ## Quick start
 
 Generate a matrix. The
-[`provider-audit`](../examples/optimizer/workload-pack-provider-audit.json)
+[`provider-audit`](https://github.com/Siddhant-K-code/LLMTraceFX/blob/main/examples/optimizer/workload-pack-provider-audit.json)
 pack checks long context, schema-valid JSON and function calls, which are
 where providers most often differ:
 
@@ -612,7 +612,7 @@ could not count one of its rows, so it can be published with the commitment.
 
 ## On a schedule
 
-[`examples/workflows/verify-provider-drift.yml`](../examples/workflows/verify-provider-drift.yml)
+[`examples/workflows/verify-provider-drift.yml`](https://github.com/Siddhant-K-code/LLMTraceFX/blob/main/examples/workflows/verify-provider-drift.yml)
 runs both checks weekly in GitHub Actions. It runs every provider under
 `--max-cost-usd` and keeps each run as an artifact. `drift` compares the run
 with the one named by the repository variable `VERIFY_PROVIDER_BASELINE_RUN_ID`,
