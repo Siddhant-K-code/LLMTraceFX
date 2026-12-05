@@ -68,7 +68,7 @@ request loads the model first; its `load_duration` is recorded.
 | `config_echo` | The model runs with the context length the request asked for | `context_length` of the model's entry in `GET /api/ps` against `--num-ctx`, with the trained maximum from `POST /api/show` (`<architecture>.context_length`) |
 | `prefix_cache` | A repeated prompt is read from the prompt cache, not recomputed | `--pairs` (default 3) cold and warm runs of the same prompt, each pair with a new prompt. The median warm/cold time to first token, measured by the client, decides. The server's `prompt_eval_cached_count` is a cross-check |
 | `context_fit` | A prompt that fits the context is evaluated in full | A prompt of 85% of the context; `prompt_eval_count` against the calibrated size |
-| `overflow` | A prompt longer than the context is refused or flagged, not silently cut | A prompt of 150% of the context. A 4xx answer, or an error naming the context or tokens, is a refusal. A success that evaluated less than the prompt is a silent cut |
+| `overflow` | A prompt longer than the context is refused or flagged, not silently cut | A prompt of 150% of the context. HTTP 400, 413 or 422 with an error naming the context length or size is a refusal. A success that evaluated less than the prompt is a silent cut |
 
 The client's time to first token decides `prefix_cache` because it does not
 depend on what the server reports: Ollama's `prompt_eval_cached_count`
@@ -151,16 +151,17 @@ there, and the report's model notes say so.
 | | `between_thresholds` | inconclusive | Ratio between `--max-warm-ratio` and 0.8 |
 | `context_fit` | `evaluated_whole` | observed | At least 97% of the calibrated size was evaluated |
 | | `cut_within_context` | not_observed | Under 90% was evaluated |
-| | `refused_within_context` | not_observed | 4xx, or an error naming the context or tokens |
-| `overflow` | `refused` | observed | 4xx, or an error naming the context or tokens |
+| | `refused_within_context` | not_observed | HTTP 400, 413 or 422 with an error naming the context length or size |
+| `overflow` | `refused` | observed | HTTP 400, 413 or 422 with an error naming the context length or size |
 | | `silently_truncated` | not_observed | Success with under 90% evaluated. The remedy names `truncate: false` and `num_ctx` |
 | | `not_over_context` | inconclusive | Success with at least 97% evaluated: the context is larger than reported |
 
 Between 90% and 97% evaluated, `context_fit` and `overflow` are
 `inconclusive` with reason `near_threshold`. A request that failed in
-another way (a timeout, a dropped connection, a 5xx that does not name the
-context) is `inconclusive` with reason `request_failed`, or
-`calibration_failed` during calibration, and a `prefix_cache` run that
+another way is `inconclusive` with reason `request_failed`, or
+`calibration_failed` during calibration. That includes a 401 from an auth
+proxy, a 429, a 404, a 5xx and a timeout: none says anything about the
+prompt's length, so none passes `overflow`. A `prefix_cache` run that
 produced no output token is `inconclusive` with reason `no_first_token`. A
 missing `prompt_eval_count` makes the sized probes `unsupported` with
 reason `no_prompt_count`, and a server that reports no context and no

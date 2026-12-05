@@ -76,7 +76,8 @@ class FakeOllama:
 
     A prompt costs ``intercept + per_record * records`` tokens. Over the
     context, ``overflow`` decides: ``truncate`` keeps the last half like
-    Ollama does, ``refuse`` answers HTTP 400. ``cache`` decides what a
+    Ollama does, ``refuse`` answers HTTP 400, and ``unauthorized`` and
+    ``rate_limited`` answer 401 and 429 as a proxy might. ``cache`` decides what a
     repeated prompt costs: ``reuse`` skips its prefill, ``recompute`` does
     not, and ``claim`` recomputes while reporting it cached.
     """
@@ -135,6 +136,10 @@ class FakeOllama:
             return self._json(
                 {"error": "the input length exceeds the context length"}, 400
             )
+        if cut and self.overflow == "unauthorized":
+            return self._json({"error": "invalid token"}, 401)
+        if cut and self.overflow == "rate_limited":
+            return self._json({"error": "too many tokens per minute"}, 429)
         evaluated = self.context // 2 + 2 if cut and self.context else tokens
         warm = prompt in self.seen
         self.seen.add(prompt)
@@ -259,9 +264,19 @@ def test_prefix_cache_rules(
         (500, 200, None, (NOT_OBSERVED, "cut_within_context"), (NOT_OBSERVED, "silently_truncated")),
         (930, 200, None, (INCONCLUSIVE, "near_threshold"), (INCONCLUSIVE, "near_threshold")),
         (None, 200, None, (UNSUPPORTED, "no_prompt_count"), (UNSUPPORTED, "no_prompt_count")),
-        (None, 400, "HTTP 400: too long", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
+        (None, 400, "HTTP 400: request (5630 tokens) exceeds the available context size (2048 tokens)", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
+        (None, 400, "HTTP 400: prompt too long", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
+        (None, 422, "HTTP 422: input length is over the maximum", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
+        (None, 400, "HTTP 400: n_keep: 8485 >= n_ctx: 8192", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
+        (None, 400, "HTTP 400: invalid content-length", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
+        (None, 400, "HTTP 400: context canceled", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
+        (None, 401, "HTTP 401: invalid token", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
+        (None, 403, "HTTP 403: context access denied", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
+        (None, 404, "HTTP 404: model not found", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
+        (None, 429, "HTTP 429: too many tokens per minute", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
         (None, 500, "HTTP 500: boom", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
-        (None, 500, "HTTP 500: input exceeds the context", (NOT_OBSERVED, "refused_within_context"), (OBSERVED, "refused")),
+        (None, 500, "HTTP 500: input exceeds the context", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
+        (None, None, "context deadline exceeded", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
         (None, None, "timed out", (INCONCLUSIVE, "request_failed"), (INCONCLUSIVE, "request_failed")),
     ],
 )  # fmt: skip
@@ -362,6 +377,13 @@ def test_refused_overflow_and_recomputed_cache() -> None:
         "reported_reuse_without_speedup",
     )
     assert audit(FakeOllama(Clock(), overflow="refuse")).exit_code == 0
+
+
+@pytest.mark.parametrize("overflow", ["unauthorized", "rate_limited"])
+def test_overflow_failing_for_another_reason_is_not_a_refusal(overflow: str) -> None:
+    report = audit(FakeOllama(Clock(), overflow=overflow))
+    assert outcomes(report)[OVERFLOW] == (INCONCLUSIVE, "request_failed")
+    assert outcomes(report)[CONTEXT_FIT] == (OBSERVED, "evaluated_whole")
 
 
 def test_clamped_context_names_the_cap() -> None:

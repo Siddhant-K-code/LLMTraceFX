@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import secrets
 import statistics
 from collections.abc import Mapping, Sequence
@@ -427,15 +428,27 @@ def _evaluated_share(sample: Sample) -> float | None:
     return sample.prompt_tokens / sample.predicted_tokens
 
 
-def _mentions_context(error: str | None) -> bool:
-    text = (error or "").casefold()
-    return "context" in text or "token" in text
+REFUSAL_STATUSES: frozenset[int] = frozenset({400, 413, 422})
+"""The statuses an engine answers an over-long prompt with. Ollama and
+LM Studio send 400."""
+# "context" alone is not enough: Go servers report "context canceled".
+_CONTEXT_ERROR = re.compile(
+    r"context[ _-]?(?:length|size|window|limit)|\bn_ctx\b|too long|too many tokens"
+    r"|(?<!content-)\blength\b",
+    re.IGNORECASE,
+)
 
 
 def _refused(sample: Sample) -> bool:
-    status = sample.http_status
-    return (status is not None and 400 <= status < 500) or _mentions_context(
-        sample.error
+    """A refusal of the prompt's length, not any failed request.
+
+    An auth proxy's 401, a 429 or a 404 says nothing about the context, so
+    only a refusal status whose error names the context counts. A bare
+    "token" is not enough: "invalid token" is an auth error.
+    """
+    return (
+        sample.http_status in REFUSAL_STATUSES
+        and _CONTEXT_ERROR.search(sample.error or "") is not None
     )
 
 
