@@ -630,6 +630,87 @@ showing until the baseline variable moves past it, and moving the variable
 restarts the window, so move it once you have dealt with the change. Before
 the baseline's artifact expires, point the variable at a newer run.
 
+## Imported vendor verifier results
+
+Some model vendors publish their own provider verifier. `import
+k2-vendor-verifier` reads the output of MoonshotAI's
+[K2-Vendor-Verifier](https://github.com/MoonshotAI/K2-Vendor-Verifier) (K2VV)
+tool-call check, and `report --imported` prints it below the report:
+
+```bash
+uv run llmtracefx-optimizer import k2-vendor-verifier results.jsonl \
+  --provider acme \
+  --summary summary.json \
+  --reference official_results.jsonl \
+  --output output/acme-k2vv.json
+
+uv run llmtracefx-optimizer verify-provider report \
+  --config providers.json \
+  --matrix output/verify-matrix/manifest.json \
+  --output-dir output/verify \
+  --imported output/acme-k2vv.json
+```
+
+LLMTraceFX did not send these requests or grade the answers. The artifact's
+kind is `llmtracefx.imported_provider_check`, so `gate` refuses it, and
+`report` prints it under its own heading. It is not paired with the report's
+rows or tested, and it never changes a verdict or the exit code.
+`verify_report.json` holds it under `imported_provider_checks`, with the
+artifact's file name and sha256.
+
+The importer reads the files `tool_calls_eval.py` writes, from its first
+version (`6c803a0`) to `8f2ec3b`, the latest change to it at the time of
+writing. It refuses a record or summary with keys outside those versions. K2VV
+does not record which provider it tested, so `--provider` names it. The import
+is refused if:
+
+- a record's `hash` is not the md5 K2VV takes of its request, or its
+  `finish_reason` is not the one in its response, because the record was
+  edited;
+- the records are not sorted by `data_index` with one per index. K2VV rewrites
+  the file that way when a run finishes, so this run did not finish. Rerun K2VV
+  with `--incremental` to finish it;
+- the file mixes models, or chat requests with `--use_raw_completions`
+  prompts;
+- `--summary` disagrees with the records on any count or on token usage, or
+  has no `eval_finished_at`. K2VV writes the summary when a run starts and
+  again when it finishes, and an `--incremental` rerun with nothing left to
+  send leaves the start-of-run summary.
+
+LLMTraceFX recounts everything from the records, following K2VV's
+`compute_summary`, so the counts are `derived`. Each answer's status, finish
+reason and schema check are K2VV's (`imported_reported`). `schema_accuracy` is
+`successful_tool_call_count / finish_tool_calls`. Only `--summary` shows that
+no request is missing, so `completeness` says whether it was checked.
+
+`--reference` takes the results of a second run of the same samples, usually
+against the vendor's own API, and adds K2VV's tool-call trigger similarity.
+Rows are paired by `data_index` and must have sent the same messages, tools
+or prompt; the model, `temperature`, `max_tokens` and `stream_options` may
+differ, because K2VV sets them per run.
+
+| Provider | Reference | Counted as |
+| --- | --- | --- |
+| `tool_calls` | `tool_calls` | true positive |
+| `tool_calls` | anything else | false positive |
+| anything else | `tool_calls` | false negative |
+| anything else | anything else | true negative |
+
+Precision is `tp / (tp + fp)`, recall `tp / (tp + fn)`, and F1
+`2 tp / (2 tp + fp + fn)`, the harmonic mean of the two wherever that is
+defined. K2VV publishes no script for this comparison, so how to count a
+failed request is LLMTraceFX's choice: a pair where either run has no finish
+reason is left out of the table and counted beside it, so a provider that
+fails the requests it would answer differently shows up there. Rows only one
+run has are counted too.
+
+The README's thresholds (an F1 of at least 73% for `kimi-k2-thinking` and 80%
+for `kimi-k2-0905-preview`) are not applied, and no interval is given: two runs
+against the same API can answer differently when they sample, so F1 carries
+run-to-run noise that one pair of runs cannot measure. Read it beside the
+vendor's published numbers for the same model. K2VV has no license file, so the tests use synthetic records in its
+format.
+
 ## Exit codes
 
 | Command | 0 | 1 | 2 |

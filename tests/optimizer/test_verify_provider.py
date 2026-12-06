@@ -21,6 +21,8 @@ from statistics import NormalDist
 from typing import Any
 
 import pytest
+from _k2vv_fixtures import record as k2vv_record
+from _k2vv_fixtures import write_results as write_k2vv_results
 from _load_fakes import API_KEY as SERVER_KEY
 from _load_fakes import API_KEY_ENV as SERVER_KEY_ENV
 from _load_fakes import fake_openai_server
@@ -848,6 +850,52 @@ def test_cli_run_then_report_flags_the_degraded_candidate(
     document = json.loads(capsys.readouterr().out)
     assert document["comparisons"][0]["verdict"] == Verdict.DEGRADED.value
     assert SERVER_KEY not in (output_dir / "verify_report.json").read_text()
+
+
+def test_cli_report_prints_imported_checks_without_using_them(
+    tmp_path, nine_rows, servers, capsys
+):
+    config = write_config(tmp_path, servers)
+    output_dir = tmp_path / "out"
+    assert invoke("run", config, nine_rows, output_dir) == 0
+    results = write_k2vv_results(
+        tmp_path / "results.jsonl",
+        [k2vv_record(1, "tool_calls", valid=True), k2vv_record(2, "stop")],
+    )
+    check = tmp_path / "acme.json"
+    with pytest.raises(SystemExit):
+        cli.main(
+            [
+                "import",
+                "k2-vendor-verifier",
+                str(results),
+                "--provider",
+                "acme",
+                "--output",
+                str(check),
+            ]
+        )
+    capsys.readouterr()
+
+    imported = ("--imported", str(check))
+    assert invoke("report", config, nine_rows, output_dir, *imported) == 2
+    out = capsys.readouterr().out
+    assert "imported vendor verifier results (not measured" in out
+    assert "acme, kimi-k2-0905 (k2-vendor-verifier, acme.json" in out
+    assert "2 requests, 0 failed; 1 tool-call answers" in out
+
+    assert invoke("report", config, nine_rows, output_dir, "--json", *imported) == 2
+    document = json.loads(capsys.readouterr().out)
+    assert document["comparisons"][0]["verdict"] == Verdict.DEGRADED.value
+    [entry] = document["imported_provider_checks"]
+    assert entry["artifact"]["filename"] == "acme.json"
+    assert entry["check"]["provider"] == "acme"
+
+    edited = json.loads(check.read_text())
+    edited["counts"]["requests"]["value"] = 3
+    check.write_text(json.dumps(edited))
+    assert invoke("report", config, nine_rows, output_dir, *imported) == 1
+    assert "--imported" in capsys.readouterr().err
 
 
 def test_cli_dry_run_writes_the_plan_and_names_a_missing_key(

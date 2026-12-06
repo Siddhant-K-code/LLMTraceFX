@@ -313,6 +313,15 @@ imports and `--records` imports count as different tools. See
 [`docs/ecosystem-gap-analysis.md`](ecosystem-gap-analysis.md) for the
 full mapping and refusal rules.
 
+## Vendor verifier results
+
+`import k2-vendor-verifier` reads the `results.jsonl` (and optionally
+`summary.json`) MoonshotAI's K2-Vendor-Verifier writes, into an
+`llmtracefx.imported_provider_check` artifact. `gate` refuses it, because
+LLMTraceFX did not measure it; `verify-provider report --imported` prints it
+beside a report. See
+[Imported vendor verifier results](verify-provider.md#imported-vendor-verifier-results).
+
 ## Result bundles
 
 `export bundle` packs a `vllm-bench` or `aiperf` import with the files it was

@@ -23,7 +23,7 @@ llmtracefx-optimizer COMMAND ...
 | [`sweep-ollama`](#sweep-ollama) | Run a load sweep against Ollama's native /api/chat or /api/generate, recording its server timers per request |
 | [`server-metrics`](#server-metrics) | Snapshot a Prometheus /metrics endpoint and diff two snapshots into window evidence with an attribution check |
 | [`gate`](#gate) | CI performance gate: compare candidate records with baseline records of the same workload and platform, or imported vLLM bench or AIPerf artifacts with imported artifacts. Exit 0 pass, 1 regression, 2 inconclusive (too few runs, not comparable, or within noise). |
-| [`import`](#import) | Convert a saved vLLM bench serve, AIPerf, GuideLLM, SGLang bench_serving, trtllm-bench or llama-bench result, or the request spans an engine wrote to its OTLP trace, into an imported benchmark artifact that `gate` accepts. Values keep the source tool's provenance; nothing is measured or guessed. |
+| [`import`](#import) | Convert a saved vLLM bench serve, AIPerf, GuideLLM, SGLang bench_serving, trtllm-bench or llama-bench result, or the request spans an engine wrote to its OTLP trace, into an imported benchmark artifact that `gate` accepts; or a vendor verifier's results into an imported provider check. Values keep the source tool's provenance; nothing is measured or guessed. |
 | [`export`](#export) | Export one ExperimentRecord as OTLP/JSON spans or a Chrome/Perfetto trace, one record or a load sweep as a Perfetto protobuf trace, many records as OTLP/JSON GenAI histograms, a load sweep as llm-d Benchmark Report v0.2, or an imported run as a hash-bound result bundle. Deterministic: IDs derive from the input. |
 | [`replay`](#replay) | Replay Mooncake, BurstGPT, AIPerf single_turn and multi_turn, Weka and OTel GenAI arrival traces |
 | [`verify`](#verify) | Re-check a result bundle offline, refusing on any mismatch |
@@ -458,8 +458,9 @@ llmtracefx-optimizer gate --baseline BASELINE [BASELINE ...] --candidate CANDIDA
 
 Convert a saved vLLM bench serve, AIPerf, GuideLLM, SGLang bench_serving,
 trtllm-bench or llama-bench result, or the request spans an engine wrote to
-its OTLP trace, into an imported benchmark artifact that `gate` accepts.
-Values keep the source tool's provenance; nothing is measured or guessed.
+its OTLP trace, into an imported benchmark artifact that `gate` accepts; or a
+vendor verifier's results into an imported provider check. Values keep the
+source tool's provenance; nothing is measured or guessed.
 
 ```text
 llmtracefx-optimizer import COMMAND ...
@@ -478,6 +479,7 @@ llmtracefx-optimizer import COMMAND ...
 | [`import vllm-otlp`](#import-vllm-otlp) | Import an OTLP/JSON trace file (Collector file exporter) holding vLLM llm_request spans. Exit 0 imported, 2 refused, 1 write error. |
 | [`import sglang-otlp`](#import-sglang-otlp) | Import an OTLP/JSON trace file (Collector file exporter) holding SGLang request root spans. Exit 0 imported, 2 refused, 1 write error. |
 | [`import trtllm-otlp`](#import-trtllm-otlp) | Import an OTLP/JSON trace file (Collector file exporter) holding TensorRT-LLM llm_request spans. Exit 0 imported, 2 refused, 1 write error. |
+| [`import k2-vendor-verifier`](#import-k2-vendor-verifier) | a MoonshotAI K2-Vendor-Verifier results.jsonl, into an imported provider check that `verify-provider report --imported` prints and `gate` refuses |
 
 ### `import vllm-bench`
 
@@ -679,6 +681,30 @@ llmtracefx-optimizer import trtllm-otlp --model MODEL [options] source
 | --- | --- | --- | --- |
 | `--output` | `OUTPUT` |  | Write the artifact here instead of stdout |
 | `--model` | `MODEL` | required | Served model id; TensorRT-LLM's llm_request span does not name it |
+
+### `import k2-vendor-verifier`
+
+a MoonshotAI K2-Vendor-Verifier results.jsonl, into an imported provider check
+that `verify-provider report --imported` prints and `gate` refuses
+
+```text
+llmtracefx-optimizer import k2-vendor-verifier --provider PROVIDER [options] source
+```
+
+**Arguments**
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `source` | `source` | required | results.jsonl from tool_calls_eval.py --output |
+
+**Options**
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--provider` | `PROVIDER` | required | Label for the provider the run tested (lowercase letters, digits, '.', '_', '-'); K2VV does not record it |
+| `--summary` | `SUMMARY` |  | The run's summary.json; every count must match the records, which shows that no request is missing |
+| `--reference` | `REFERENCE` |  | results.jsonl from a reference run of the same samples, usually the vendor's own API; adds tool-call precision, recall and F1 |
+| `--output` | `OUTPUT` |  | Write JSON here instead of stdout |
 
 ## `export`
 
@@ -1087,6 +1113,7 @@ llmtracefx-optimizer verify-provider report --config CONFIG --matrix MATRIX --ou
 | `--tokenizer-revision` | `TOKENIZER_REVISION` |  | Branch, tag or commit for a --tokenizer repo id. The resolved commit and the file hashes are recorded either way. |
 | `--salt-file` | `SALT_FILE` |  | The salt `commit` wrote for this run's commitment.json: also test whether each candidate did better, against the reference, on the public workloads than on the private ones |
 | `--seed` | `SEED` |  | Seed for the random splits drawn when a private share has too many workloads to count every split; only to reproduce a report, which records the seed it used (default: a fresh one each time) |
+| `--imported` | `FILE`, repeatable |  | An imported provider check (`import k2-vendor-verifier`) to print beside the report; repeatable. It is not paired with the rows, tested, or counted in a verdict or the exit code. |
 | `--json` |  |  | Print the report as JSON |
 
 ### `verify-provider commit`
