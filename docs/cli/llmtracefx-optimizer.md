@@ -29,6 +29,7 @@ llmtracefx-optimizer COMMAND ...
 | [`verify`](#verify) | Re-check a result bundle offline, refusing on any mismatch |
 | [`verify-provider`](#verify-provider) | Send the same matrix rows to several endpoints serving one model and report, with paired intervals, whether a candidate answers worse than the reference |
 | [`audit-engine`](#audit-engine) | Check whether a local engine honors the requested context, reuses its prompt cache and refuses an over-long prompt instead of silently cutting it |
+| [`ollama-exporter`](#ollama-exporter) | Proxy an Ollama server and serve its native timings as Prometheus metrics, optionally pushed as OTLP |
 | [`native-mtp`](#native-mtp) | Native Qwen MTP capability report / evidence collection |
 | [`gpu-energy`](#gpu-energy) | GPU energy and power through NVML, dcgm-exporter or AMD SMI: capability report and a measured window around one command |
 | [`instruments`](#instruments) | Apple Instruments (xctrace) capability report, dry-run plan, Metal trace recording, and trace import |
@@ -1181,6 +1182,31 @@ llmtracefx-optimizer audit-engine --engine {ollama,mlx-lm,lmstudio} --model MODE
 | `--max-prompt-tokens` | `MAX_PROMPT_TOKENS` | `65536` | Largest prompt any probe may send; a probe that needs more is reported inconclusive (default 65536) |
 | `--request-timeout` | `REQUEST_TIMEOUT` | `300.0` |  |
 | `--output-dir` | `OUTPUT_DIR` | required |  |
+
+## `ollama-exporter`
+
+Forward every request to one Ollama server unchanged and read the done chunk
+of each /api/chat and /api/generate response as it passes. Ollama's own timers
+and token counts are served at the metrics path, labelled provider_reported,
+next to the proxy's time to first chunk, labelled measured_wall_clock. Only
+requests sent through the proxy are counted.
+
+```text
+llmtracefx-optimizer ollama-exporter [options]
+```
+
+**Options**
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--upstream` | `URL` | `http://127.0.0.1:11434` | Ollama server root (default: http://127.0.0.1:11434) |
+| `--host` | `HOST` | `127.0.0.1` | Address to listen on (default: 127.0.0.1); a non-loopback address needs --allow-remote |
+| `--port` | `PORT` | `11435` | Port to listen on (default: 11435; 0 picks a free port) |
+| `--allow-remote` |  |  | Listen on a non-loopback address. Ollama has no authentication, so anyone who can reach the port can use it |
+| `--metrics-path` | `METRICS_PATH` | `/metrics` | Path that serves Prometheus text instead of forwarding (default: /metrics; not under /api or /v1) |
+| `--timeout` | `SECONDS` | `600.0` | Seconds a connection to Ollama or from a client may stay silent before it is dropped (default: 600) |
+| `--otlp-endpoint` | `URL` |  | Also POST the metrics as OTLP/HTTP JSON to this full URL, like http://127.0.0.1:4318/v1/metrics; no authentication headers are sent |
+| `--otlp-interval` | `SECONDS` | `60.0` | Seconds between OTLP pushes, plus one at shutdown (default: 60) |
 
 ## `native-mtp`
 

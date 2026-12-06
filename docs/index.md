@@ -42,6 +42,7 @@ inspectable API request plan from a clone of the repository.
 | [Trace replay](trace-replay.md) | How does an endpoint behave under a published arrival trace such as Mooncake, BurstGPT or AIPerf? |
 | [Instruments and GPU energy](hardware-evidence.md) | What do Apple Instruments, NVML and amdsmi record for a run? |
 | [Load sweeps, goodput and scheduling diagnostics](load-sweeps.md) | How do latency and goodput change with concurrency, and what does the server report while it is loaded? |
+| [Ollama metrics exporter](ollama-exporter.md) | How do you get Prometheus or OTLP metrics from Ollama, which serves none, from Ollama's own timers? |
 | [Import results from other benchmark tools](importers.md) | Can results from vLLM bench, AIPerf, GuideLLM, SGLang, trtllm-bench or llama-bench be checked and compared without rerunning them? |
 
 ### Verify and compare

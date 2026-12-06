@@ -23,6 +23,7 @@ nav = [
     "trace-replay.md",
     "hardware-evidence.md",
     "load-sweeps.md",
+    "ollama-exporter.md",
     "importers.md",
   ] },
   { "Verify and compare" = [

@@ -343,4 +343,6 @@ labelled `provider_reported`. `ollama_evidence.json` keeps the raw
 nanosecond fields and the client TTFT. Add `--dry-run` to write the request
 plan without sending anything. See
 [`docs/load-sweeps.md`](load-sweeps.md#sweep-ollama) for the field
-mapping and `sweep-ollama`.
+mapping and `sweep-ollama`. To watch the same timers in Prometheus for
+every request sent through a proxy, run the
+[Ollama metrics exporter](ollama-exporter.md).
