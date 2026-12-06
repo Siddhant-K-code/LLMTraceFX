@@ -83,6 +83,11 @@ ROUTES: Mapping[str, str] = {path: api for api, path in API_PATHS.items()}
 DONE_REASONS = frozenset({"stop", "length", "load", "unload"})
 """``done_reason`` values kept as labels; any other is counted as ``other``."""
 UNKNOWN_MODEL = "unknown"
+OTHER_MODEL = "other"
+MAX_MODEL_LABELS = 100
+"""Distinct ``model`` values kept; later ones are counted as ``other``."""
+_DEFAULT_HOST = "registry.ollama.ai/"
+_DEFAULT_NAMESPACE = "library/"
 
 WALL_CLOCK = MetricProvenance.MEASURED_WALL_CLOCK.value
 PROXY_SOURCE = "ollama_exporter_clock"
@@ -484,6 +489,44 @@ def llmtracefx_version() -> str:
         return "unknown"
 
 
+def canonical_model(value: Any) -> str | None:
+    """One spelling per model, as Ollama resolves names.
+
+    Ollama echoes the request's model name, matches it case-insensitively and
+    fills in the default host, the ``library`` namespace and the ``latest``
+    tag, so ``Llama3.2``, ``llama3.2:latest`` and
+    ``registry.ollama.ai/library/llama3.2`` all run ``llama3.2:latest``.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    name = value[:512].lower()
+    name = name.removeprefix(_DEFAULT_HOST)
+    if name.startswith(_DEFAULT_NAMESPACE) and name.count("/") == 1:
+        name = name.removeprefix(_DEFAULT_NAMESPACE)
+    if ":" not in name.rsplit("/", 1)[-1]:
+        name += ":latest"
+    return _label(name)
+
+
+def _escapes_prefix(path: str) -> bool:
+    """Whether ``path`` has a dot segment or an encoded or back slash.
+
+    Ollama's API never uses them, and a gateway behind ``--upstream
+    http://host/prefix`` could resolve them out of ``prefix``.
+    """
+    decoded = path
+    while True:
+        lowered = decoded.lower()
+        if "\\" in decoded or "%2f" in lowered or "%5c" in lowered:
+            return True
+        if any(segment in (".", "..") for segment in decoded.split("/")):
+            return True
+        unquoted = unquote(decoded)
+        if unquoted == decoded:
+            return False
+        decoded = unquoted
+
+
 class MetricsRegistry:
     """Every series the proxy has seen, guarded by one lock."""
 
@@ -492,6 +535,7 @@ class MetricsRegistry:
         self._series: dict[str, _Series] = {spec.prometheus_name: {} for spec in SPECS}
         self.start_time_ns = clock_ns()
         self._clock_ns = clock_ns
+        self._models: set[str] = set()
         self.upstream = upstream
         self._series[EXPORTER_INFO.prometheus_name][
             (llmtracefx_version(), upstream)
@@ -537,11 +581,24 @@ class MetricsRegistry:
                 for name, series in self._series.items()
             }
 
+    def model_label(self, value: Any) -> str:
+        """``value`` as a canonical model name, within the label budget."""
+        model = canonical_model(value)
+        if model is None:
+            return UNKNOWN_MODEL
+        with self._lock:
+            if model in self._models:
+                return model
+            if len(self._models) >= MAX_MODEL_LABELS:
+                return OTHER_MODEL
+            self._models.add(model)
+            return model
+
     def record_done(
         self, route: str, final: Mapping[str, Any], first_chunk_seconds: float | None
     ) -> None:
         """Record one done chunk, and the proxy's first-chunk time if any."""
-        model = _label(final.get("model")) or UNKNOWN_MODEL
+        model = self.model_label(final.get("model"))
         reason = final.get("done_reason")
         done_reason = (
             reason if isinstance(reason, str) and reason in DONE_REASONS else "other"
@@ -877,6 +934,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
             return
         path = target.split("?", 1)[0]
+        if _escapes_prefix(path):
+            self._reply_local(
+                400, "the path must not hold dot segments or encoded slashes"
+            )
+            return
         try:
             framing = self._framing()
         except _BadRequest as exc:

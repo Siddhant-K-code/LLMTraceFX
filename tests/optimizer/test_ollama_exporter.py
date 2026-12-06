@@ -18,8 +18,10 @@ import pytest
 
 from llmtracefx.optimizer import cli
 from llmtracefx.optimizer.ollama_exporter import (
+    MAX_MODEL_LABELS,
     ExporterError,
     ExporterSettings,
+    MetricsRegistry,
     RunningExporter,
     start_exporter,
 )
@@ -333,7 +335,7 @@ def test_absent_fields_add_nothing_and_malformed_ones_are_counted(
     call(proxy, "POST", "/api/chat", b"{}")
 
     found = samples(proxy)
-    labels = native("chat", reason="other", model=model)
+    labels = native("chat", reason="other", model=model + ":latest")
     assert value(found, "llmtracefx_ollama_generations_total", **labels) == 1
     assert value(found, "llmtracefx_ollama_eval_duration_seconds_sum", **labels) == 1
     for name in ("load_duration", "total_duration", "prompt_eval_duration"):
@@ -349,6 +351,47 @@ def test_absent_fields_add_nothing_and_malformed_ones_are_counted(
             )
             == 1
         )
+
+
+def test_spellings_ollama_resolves_to_one_model_share_one_series(
+    upstream: FakeOllama, proxy: RunningExporter
+) -> None:
+    def echo(handler: _Upstream, seen: Seen) -> None:
+        handler.json(200, {**DONE, "model": json.loads(seen.body)["model"]})
+
+    upstream.script = echo
+    spellings = (
+        "llama3.2",
+        "Llama3.2:Latest",
+        "registry.ollama.ai/library/llama3.2",
+        "library/LLAMA3.2",
+    )
+    for spelling in spellings:
+        call(proxy, "POST", "/api/generate", json.dumps({"model": spelling}).encode())
+    call(proxy, "POST", "/api/generate", b'{"model":"someone/llama3.2"}')
+
+    found = samples(proxy)
+    generations = {
+        dict(labels)["model"]: count
+        for (name, labels), count in found.items()
+        if name == "llmtracefx_ollama_generations_total"
+    }
+    assert generations == {"llama3.2:latest": 4, "someone/llama3.2:latest": 1}
+
+
+def test_model_labels_past_the_budget_are_counted_as_other() -> None:
+    registry = MetricsRegistry(upstream="http://ollama:11434")
+    for index in range(MAX_MODEL_LABELS + 3):
+        registry.record_done("chat", {"model": f"m{index}", "done": True}, None)
+    registry.record_done("chat", {"model": "M0:LATEST", "done": True}, None)
+    registry.record_done("chat", {"done": True}, None)
+
+    series = registry.snapshot()["llmtracefx_ollama_generations_total"]
+    models = {key[1]: count for key, count in series.items()}
+    assert len(models) == MAX_MODEL_LABELS + 2
+    assert models["m0:latest"] == 2
+    assert models["other"] == 3
+    assert models["unknown"] == 1
 
 
 @pytest.mark.parametrize(
@@ -530,6 +573,12 @@ def test_request_headers_and_bodies_are_forwarded_without_hop_by_hop_fields(
     ("request_bytes", "status"),
     [
         (b"GET http://169.254.169.254/ HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
+        (b"GET /../admin HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
+        (b"GET /api/./../../admin HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
+        (b"GET /%2E%2e/admin HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
+        (b"GET /%252e%252e/admin HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
+        (b"GET /api%2F..%2fadmin HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
+        (b"GET /api\\..\\admin HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
         (
             b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n"
             b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",

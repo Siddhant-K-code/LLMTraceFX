@@ -48,15 +48,15 @@ printed (bucket, count and in-flight lines left out):
 $ curl -s http://127.0.0.1:11435/metrics | grep 'route="generate"' \
     | grep -v -e _bucket -e _count -e in_flight
 llmtracefx_ollama_proxy_requests_total{route="generate",code="200"} 1
-llmtracefx_ollama_generations_total{route="generate",model="qwen2.5:0.5b-instruct-q4_K_M",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 1
-llmtracefx_ollama_total_duration_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_K_M",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0.575055958
-llmtracefx_ollama_load_duration_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_K_M",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0.524430208
-llmtracefx_ollama_prompt_eval_duration_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_K_M",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0.023527
-llmtracefx_ollama_eval_duration_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_K_M",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0.025007
-llmtracefx_ollama_prompt_tokens_total{route="generate",model="qwen2.5:0.5b-instruct-q4_K_M",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 35
-llmtracefx_ollama_prompt_cached_tokens_total{route="generate",model="qwen2.5:0.5b-instruct-q4_K_M",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0
-llmtracefx_ollama_generated_tokens_total{route="generate",model="qwen2.5:0.5b-instruct-q4_K_M",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 8
-llmtracefx_ollama_proxy_time_to_first_chunk_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_K_M",provenance="measured_wall_clock",source="ollama_exporter_clock"} 0.5502409170148894
+llmtracefx_ollama_generations_total{route="generate",model="qwen2.5:0.5b-instruct-q4_k_m",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 1
+llmtracefx_ollama_total_duration_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_k_m",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0.575055958
+llmtracefx_ollama_load_duration_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_k_m",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0.524430208
+llmtracefx_ollama_prompt_eval_duration_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_k_m",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0.023527
+llmtracefx_ollama_eval_duration_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_k_m",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0.025007
+llmtracefx_ollama_prompt_tokens_total{route="generate",model="qwen2.5:0.5b-instruct-q4_k_m",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 35
+llmtracefx_ollama_prompt_cached_tokens_total{route="generate",model="qwen2.5:0.5b-instruct-q4_k_m",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 0
+llmtracefx_ollama_generated_tokens_total{route="generate",model="qwen2.5:0.5b-instruct-q4_k_m",done_reason="stop",provenance="provider_reported",source="ollama_metrics"} 8
+llmtracefx_ollama_proxy_time_to_first_chunk_seconds_sum{route="generate",model="qwen2.5:0.5b-instruct-q4_k_m",provenance="measured_wall_clock",source="ollama_exporter_clock"} 0.5502409170148894
 ```
 
 The 0.52 s model load is in Ollama's `load_duration` and in the proxy's
@@ -120,9 +120,14 @@ Every name starts with `llmtracefx_ollama_`. Durations are in seconds.
 | `otlp_push_failures_total` | counter | `reason` | Failed OTLP pushes: `unreachable` or `http_status` |
 
 The native labels are `route`, `model`, `done_reason`, `provenance` and
-`source`. `model` is the name Ollama returned. `done_reason` is `stop`,
-`length`, `load` or `unload`, and anything else is `other`, so a new value
-cannot grow the label set.
+`source`. `model` is the name Ollama returned, in the form Ollama resolves
+it to: lowercase, with a `:latest` tag when none is given, and without the
+default `registry.ollama.ai/library/` prefix. So `Llama3.2`,
+`llama3.2:latest` and `registry.ollama.ai/library/llama3.2` are all
+`llama3.2:latest`. After 100 distinct models, any new one is counted as
+`other`, and a done chunk without a model as `unknown`. `done_reason` is
+`stop`, `length`, `load` or `unload`, and anything else is `other`, so a
+new value cannot grow the label set.
 
 The first-chunk time is recorded only for streams that reached their done
 chunk, and includes any model load and queueing, as a client would see it.
@@ -216,8 +221,12 @@ any `Authorization`, except the connection-specific ones RFC 9110 lists and
 any named in `Connection`. It refuses an absolute-form request target, a
 request with both `Content-Length` and `Transfer-Encoding`, and a transfer
 coding other than `chunked`, so it cannot be used to reach another host or
-to smuggle a second request. Plain `http` is allowed for `--upstream` and
-`--otlp-endpoint` on any host, because Ollama serves only plain HTTP.
+to smuggle a second request. It also refuses a path with a `.` or `..`
+segment, a backslash, or a slash or backslash that is percent-encoded once
+or more, so a gateway behind `--upstream http://host/prefix` cannot
+resolve a request out of `prefix`. Ollama's API uses none of them. Plain
+`http` is allowed for `--upstream` and `--otlp-endpoint` on any host,
+because Ollama serves only plain HTTP.
 
 ## Limits
 
@@ -226,4 +235,5 @@ to smuggle a second request. Plain `http` is allowed for `--upstream` and
   front for remote clients.
 - The histogram buckets are fixed, from 5 ms to 500 s.
 - No per-request log. For one request's full record use `collect-ollama`.
-- The model label has one value per model served, which is usually small.
+- The model label keeps at most 100 distinct models; later ones share
+  `other`. Restart the proxy to reset it.
