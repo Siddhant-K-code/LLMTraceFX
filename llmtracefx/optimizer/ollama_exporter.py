@@ -906,6 +906,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 self.wfile.write(body)
         except OSError:
+            # The client hung up; the connection is closed either way.
             pass
 
     def _serve_metrics(self, framing: _Framing) -> None:

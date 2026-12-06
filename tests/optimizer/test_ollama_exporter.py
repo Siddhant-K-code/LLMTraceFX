@@ -199,7 +199,23 @@ def raw(running: RunningExporter, request: bytes) -> bytes:
         return received
 
 
+def settle(running: RunningExporter) -> None:
+    """Wait for every forwarded request to be recorded.
+
+    A handler records the done chunk after the client has the whole response,
+    and leaves the in-flight gauge only after that.
+    """
+    wait_for(
+        lambda: not any(
+            running.registry.snapshot()[
+                "llmtracefx_ollama_proxy_in_flight_requests"
+            ].values()
+        )
+    )
+
+
 def samples(running: RunningExporter) -> dict[tuple[str, frozenset[Any]], float]:
+    settle(running)
     status, headers, body = call(running, "GET", "/metrics")
     assert status == 200
     assert headers["Content-Type"].startswith("text/plain; version=0.0.4")
@@ -675,6 +691,7 @@ def test_otlp_push_carries_the_same_numbers_and_their_provenance(
     running = start_exporter(settings, err=err)
     try:
         call(running, "POST", "/api/chat", b"{}")
+        settle(running)
         assert running.pusher is not None
         assert running.pusher.push()
         collector.status = 503
