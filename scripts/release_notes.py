@@ -12,6 +12,9 @@ A commit's area is the one whose source files it changes the most lines in.
 Docs pages, tests, CI and lockfile changes only decide the area when no
 source file changed, so a feature with its docs and tests still lands under
 the feature. The docs generator and site config count as source for Docs.
+A Python module in the package that no area lists counts toward Other, and
+a script toward tooling, so a new module or script outvotes the nav line
+its docs page adds to zensical.toml.
 
 Usage:
     uv run python scripts/release_notes.py                  # since the last tag
@@ -46,6 +49,7 @@ SCORED_AREAS: dict[str, tuple[str, ...]] = {
         f"{OPT}instruments/",
         f"{OPT}gpu_energy/",
         f"{OPT}load/",
+        f"{OPT}ollama_exporter.py",
         f"{OPT}schema.py",
         f"{OPT}manifest.py",
         f"{OPT}_artifact_io.py",
@@ -58,6 +62,7 @@ SCORED_AREAS: dict[str, tuple[str, ...]] = {
         f"{OPT}parsers/",
         f"{OPT}replay/",
         f"{OPT}export/",
+        f"{OPT}result_bundle.py",
     ),
     "Workloads": (f"{OPT}workloads/",),
     "Compare, tune and gate": (
@@ -78,10 +83,14 @@ SCORED_AREAS: dict[str, tuple[str, ...]] = {
         f"{OPT}lab/",
         "llmtracefx/modal_app.py",
         "containers/",
+        "spaces/",
+        "scripts/deploy_space.py",
     ),
     DOCS: ("scripts/generate_cli_reference.py", "zensical.toml"),
 }
 AREA_ORDER = (*SCORED_AREAS, TOOLING, OTHER)
+# Shared entry points every feature touches a little; they never score.
+UNSCORED_SOURCE = (f"{OPT}cli.py", f"{OPT}__init__.py")
 
 TOOLING_PREFIXES = (".github/", "scripts/", "tests/", "Makefile")
 DEPENDENCY_FILES = ("pyproject.toml", "uv.lock", "llmtracefx/requirements.txt")
@@ -139,7 +148,17 @@ def scored_area(path: str) -> str | None:
         for prefix in prefixes:
             if path.startswith(prefix) and (best is None or len(prefix) > best[0]):
                 best = (len(prefix), area)
-    return best[1] if best else None
+    if best:
+        return best[1]
+    if path.startswith("scripts/"):
+        return TOOLING
+    if (
+        path.startswith("llmtracefx/")
+        and path.endswith(".py")
+        and path not in UNSCORED_SOURCE
+    ):
+        return OTHER
+    return None
 
 
 def is_dependency_bump(commit: Commit) -> bool:
@@ -158,7 +177,7 @@ def classify(commit: Commit) -> str:
         if area:
             scores[area] = scores.get(area, 0) + count
     if scores:
-        return max(SCORED_AREAS, key=lambda area: scores.get(area, -1))
+        return max(AREA_ORDER, key=lambda area: scores.get(area, -1))
     paths = commit.lines.keys()
     if any(
         p.startswith("docs/") or ("/" not in p and p.endswith(".md")) for p in paths
