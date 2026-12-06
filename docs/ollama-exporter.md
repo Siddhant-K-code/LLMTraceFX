@@ -121,8 +121,8 @@ Every name starts with `llmtracefx_ollama_`. Durations are in seconds.
 
 The native labels are `route`, `model`, `done_reason`, `provenance` and
 `source`. `model` is the name Ollama returned, in the form Ollama resolves
-it to: lowercase, with a `:latest` tag when none is given, and without the
-default `registry.ollama.ai/library/` prefix. So `Llama3.2`,
+it to: lowercase, with a `:latest` tag when none is given, and without a
+`scheme://` or the default `registry.ollama.ai/library/` prefix. So `Llama3.2`,
 `llama3.2:latest` and `registry.ollama.ai/library/llama3.2` are all
 `llama3.2:latest`. After 100 distinct models, any new one is counted as
 `other`, and a done chunk without a model as `unknown`. `done_reason` is
@@ -222,11 +222,12 @@ any named in `Connection`. It refuses an absolute-form request target, a
 request with both `Content-Length` and `Transfer-Encoding`, and a transfer
 coding other than `chunked`, so it cannot be used to reach another host or
 to smuggle a second request. It also refuses a path with a `.` or `..`
-segment, a backslash, or a slash or backslash that is percent-encoded once
-or more, so a gateway behind `--upstream http://host/prefix` cannot
-resolve a request out of `prefix`. Ollama's API uses none of them. Plain
-`http` is allowed for `--upstream` and `--otlp-endpoint` on any host,
-because Ollama serves only plain HTTP.
+segment, a `;`, a backslash, a percent-encoded slash or backslash, or a
+`%` left after decoding once, so a gateway behind `--upstream
+http://host/prefix` cannot resolve a request out of `prefix`, even by
+decoding twice. Ollama's API uses none of them. Plain `http` is allowed
+for `--upstream` and `--otlp-endpoint` on any host, because Ollama serves
+only plain HTTP.
 
 ## Limits
 

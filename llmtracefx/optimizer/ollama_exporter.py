@@ -492,14 +492,18 @@ def llmtracefx_version() -> str:
 def canonical_model(value: Any) -> str | None:
     """One spelling per model, as Ollama resolves names.
 
-    Ollama echoes the request's model name, matches it case-insensitively and
-    fills in the default host, the ``library`` namespace and the ``latest``
-    tag, so ``Llama3.2``, ``llama3.2:latest`` and
-    ``registry.ollama.ai/library/llama3.2`` all run ``llama3.2:latest``.
+    Ollama echoes the request's model name, matches it case-insensitively,
+    ignores any ``scheme://`` and fills in the default host, the ``library``
+    namespace and the ``latest`` tag, so ``Llama3.2``, ``llama3.2:latest``
+    and ``https://registry.ollama.ai/library/llama3.2`` all run
+    ``llama3.2:latest``.
     """
     if not isinstance(value, str) or not value:
         return None
     name = value[:512].lower()
+    scheme, separator, rest = name.partition("://")
+    if separator and "/" not in scheme:
+        name = rest
     name = name.removeprefix(_DEFAULT_HOST)
     if name.startswith(_DEFAULT_NAMESPACE) and name.count("/") == 1:
         name = name.removeprefix(_DEFAULT_NAMESPACE)
@@ -509,22 +513,20 @@ def canonical_model(value: Any) -> str | None:
 
 
 def _escapes_prefix(path: str) -> bool:
-    """Whether ``path`` has a dot segment or an encoded or back slash.
+    """Whether a gateway could resolve ``path`` above its first segment.
 
-    Ollama's API never uses them, and a gateway behind ``--upstream
-    http://host/prefix`` could resolve them out of ``prefix``.
+    Refuses dot segments (and Tomcat's ``..;``), backslashes, and slashes or
+    backslashes that are percent-encoded. Decodes once, in linear time, and
+    refuses any ``%`` left over, so a second decoding cannot change the path.
+    Ollama's API uses none of these.
     """
-    decoded = path
-    while True:
-        lowered = decoded.lower()
-        if "\\" in decoded or "%2f" in lowered or "%5c" in lowered:
-            return True
-        if any(segment in (".", "..") for segment in decoded.split("/")):
-            return True
-        unquoted = unquote(decoded)
-        if unquoted == decoded:
-            return False
-        decoded = unquoted
+    lowered = path.lower()
+    if "%2f" in lowered or "%5c" in lowered:
+        return True
+    decoded = unquote(path)
+    if "%" in decoded or "\\" in decoded or ";" in decoded:
+        return True
+    return any(segment in (".", "..") for segment in decoded.split("/"))
 
 
 class MetricsRegistry:
