@@ -583,9 +583,18 @@ def is_imported_benchmark(data: Any) -> bool:
     return isinstance(data, dict) and data.get("kind") == IMPORTED_BENCHMARK_KIND
 
 
-def parse_json_document(text: str, label: str) -> Any:
-    """Parse exactly one strict JSON document, refusing NaN and concatenations."""
-    decoder = json.JSONDecoder(parse_constant=reject_non_finite_json_constant)
+def parse_json_document(
+    text: str, label: str, *, reject_duplicate_keys: bool = False
+) -> Any:
+    """Parse exactly one strict JSON document, refusing NaN and concatenations.
+
+    ``reject_duplicate_keys`` also refuses an object that repeats a key, which
+    JSON parsers resolve differently (Python keeps the last value).
+    """
+    decoder = json.JSONDecoder(
+        parse_constant=reject_non_finite_json_constant,
+        object_pairs_hook=_no_duplicate_keys if reject_duplicate_keys else None,
+    )
     stripped = text.lstrip()
     try:
         value, end = decoder.raw_decode(stripped)
@@ -600,6 +609,15 @@ def parse_json_document(text: str, label: str) -> Any:
             "runs are not mixed, so split it into one file per run"
         )
     return value
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(f"duplicate key {key[:80]!r}")
+        data[key] = value
+    return data
 
 
 def read_imported_benchmark(path: str | Path) -> ImportedBenchmark:

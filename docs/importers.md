@@ -312,3 +312,77 @@ results), mixed with LLMTraceFX records, or gated across tools. AIPerf summary
 imports and `--records` imports count as different tools. See
 [`docs/ecosystem-gap-analysis.md`](ecosystem-gap-analysis.md) for the
 full mapping and refusal rules.
+
+## Result bundles
+
+`export bundle` packs a `vllm-bench` or `aiperf` import with the files it was
+imported from, so a reviewer can check a number in a pull request offline,
+without rerunning the benchmark. `verify bundle` re-checks it:
+
+```bash
+uv run llmtracefx-optimizer manifest --output env.json   # on the benchmark host
+uv run llmtracefx-optimizer import vllm-bench vllm-result.json --output run.json
+uv run llmtracefx-optimizer export bundle --imported run.json \
+  --source vllm-result.json --environment env.json --output run.tar.gz \
+  -- vllm bench serve --model Qwen/Qwen3-8B --num-prompts 200 --save-result
+uv run llmtracefx-optimizer verify bundle run.tar.gz --expect sha256:<id>
+```
+
+For an AIPerf `--records` import pass the summary as `--source` and the
+records file as `--records`. An output ending in `.tar.gz` or `.tgz` is
+written as one deterministic tarball; any other path is written as a
+directory. Neither is ever overwritten. A bundle holds:
+
+| Path | Holds |
+| --- | --- |
+| `manifest.json` | path, size and sha256 of every other file |
+| `bundle.json` | the exporting version, the input hashes, the `import` command that rebuilds `imported.json`, where `environment.json` came from, and the benchmark command if given |
+| `imported.json` | the imported artifact, byte for byte |
+| `environment.json` | an environment manifest |
+| `inputs/` | the source file (for `--records` imports, the summary and the records) |
+
+The bundle id is `sha256:` over the bytes of `manifest.json`, which is
+written in one canonical form, so a directory and a tarball of the same run
+share an id. The id depends only on the bundled files, so the same import
+exported with the same `--environment` file gets the same id. Without
+`--environment`, `export bundle` collects an environment manifest on the
+exporting machine, which records when it was collected, so each export gets
+a new id.
+
+`export bundle` refuses unless each input is the file `imported.json`
+records by sha256, and unless importing the inputs again with the installed
+LLMTraceFX gives `imported.json` exactly, apart from the importer version.
+`verify bundle` refuses, with exit code 2, on any of:
+
+- a file missing, unlisted, of another size or hash, a symlink, or outside
+  the paths above, or a `manifest.json` not in canonical form
+- a tarball that is not the exact tar stream `export bundle` writes for its
+  files, such as one with data after the last file, which tar tools may
+  unpack although Python's reader stops before it
+- a JSON file that repeats a key, which parsers resolve differently
+- an input that is not the file `imported.json` records
+- a `bundle.json` that does not describe `imported.json`
+- an `imported.json` that importing the inputs again does not reproduce,
+  naming the first field that differs. Provenance labels are part of the
+  comparison, so a statistic relabelled from `imported_derived` to
+  `measured_native` is refused
+- an id other than `--expect`
+
+When the import mapping changed between the exporting version and the
+installed one, the refusal names the exporting version and the command that
+checks the bundle with it, for example
+`uvx --from llmtracefx==1.66.0 llmtracefx-optimizer verify bundle run.tar.gz`.
+The version must be a plain version number, and every string printed from a
+bundle has its control characters escaped.
+
+A bundle shows that its files are intact and that `imported.json` is what
+the inputs give. It is not signed, so it does not show who made it or that
+the benchmark ran: anyone can build a consistent bundle around any file.
+Publish the id where the reader trusts the author, such as the pull request,
+and check it with `--expect`. Nor does it check the environment or the
+command. `environment.json` is labelled `supplied` when given with
+`--environment`, or `export_host` when `export bundle` collected it from the
+exporting machine, which need not be the benchmark host. The benchmark
+command is whatever follows `--`, labelled `user_supplied` and not checked;
+values of flags such as `--api-key` are redacted. Put it after `--`: before
+it, the optimizer refuses a credential flag outright.
