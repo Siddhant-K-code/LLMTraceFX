@@ -155,3 +155,58 @@ def test_unknown_revision_exits_1(
 def test_entry_text(subject: str, body: str, expected: str) -> None:
     commit = notes.Commit("abcdef1234", "Dev", subject, body, {"docs/a.md": 1})
     assert notes.entry(commit) == expected
+
+
+OPT = "llmtracefx/optimizer"
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        (  # #298: a new module, its tests and docs page, and its nav line
+            {
+                f"{OPT}/ollama_exporter.py": 1603,
+                f"{OPT}/cli.py": 2,
+                "tests/optimizer/test_ollama_exporter.py": 794,
+                "docs/ollama-exporter.md": 240,
+                "zensical.toml": 1,
+            },
+            "Collect and measure",
+        ),
+        (
+            {
+                "llmtracefx/profiler/new_tracer.py": 300,
+                "docs/profiler.md": 200,
+                "zensical.toml": 1,
+            },
+            notes.OTHER,
+        ),
+        (  # #296: a new script with its docs page
+            {
+                "scripts/release_notes.py": 242,
+                "tests/test_release_notes.py": 150,
+                "docs/releasing.md": 120,
+                "zensical.toml": 1,
+            },
+            notes.TOOLING,
+        ),
+        ({"zensical.toml": 20, f"{OPT}/cli.py": 40}, notes.DOCS),
+        ({"llmtracefx/requirements.txt": 2, "uv.lock": 9}, "Dependencies"),
+    ],
+)
+def test_source_outvotes_the_nav_line_its_docs_page_adds(
+    lines: dict[str, int], expected: str
+) -> None:
+    commit = notes.Commit("abcdef1234", "Dev", "Change (#1)", "", lines)
+    assert notes.classify(commit) == expected
+
+
+def test_every_optimizer_module_has_an_area() -> None:
+    unmapped = [
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / OPT).rglob("*.py")
+        if notes.scored_area(path.relative_to(ROOT).as_posix())
+        not in notes.SCORED_AREAS
+        and path.relative_to(ROOT).as_posix() not in notes.UNSCORED_SOURCE
+    ]
+    assert unmapped == [], "add these to SCORED_AREAS in scripts/release_notes.py"
