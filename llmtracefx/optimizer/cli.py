@@ -173,6 +173,7 @@ from .load.cli import (
     server_reported_extra_body,
 )
 from .manifest import collect_environment_manifest
+from .ollama_exporter import add_ollama_exporter_parser
 from .optimize_summary import (
     OPTIMIZE_SUMMARY_SCHEMA_VERSION,
     OptimizeSummary,
@@ -4156,6 +4157,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_verify_parser(subparsers)
     add_verify_provider_parser(subparsers)
     add_audit_engine_parser(subparsers)
+    add_ollama_exporter_parser(subparsers)
 
     native_mtp_parser = subparsers.add_parser(
         "native-mtp",
