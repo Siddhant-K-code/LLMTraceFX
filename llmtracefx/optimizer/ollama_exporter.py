@@ -501,9 +501,7 @@ def canonical_model(value: Any) -> str | None:
     if not isinstance(value, str) or not value:
         return None
     name = value[:512].lower()
-    scheme, separator, rest = name.partition("://")
-    if separator and "/" not in scheme:
-        name = rest
+    name = name.partition("://")[2] or name
     name = name.removeprefix(_DEFAULT_HOST)
     if name.startswith(_DEFAULT_NAMESPACE) and name.count("/") == 1:
         name = name.removeprefix(_DEFAULT_NAMESPACE)
@@ -512,14 +510,18 @@ def canonical_model(value: Any) -> str | None:
     return _label(name)
 
 
-def _escapes_prefix(path: str) -> bool:
-    """Whether a gateway could resolve ``path`` above its first segment.
+def _escapes_prefix(target: str) -> bool:
+    """Whether a gateway could resolve ``target`` above its first segment.
 
-    Refuses dot segments (and Tomcat's ``..;``), backslashes, and slashes or
-    backslashes that are percent-encoded. Decodes once, in linear time, and
-    refuses any ``%`` left over, so a second decoding cannot change the path.
-    Ollama's API uses none of these.
+    Refuses a fragment (nginx ends the path at ``..#`` as at ``../``), dot
+    segments (and Tomcat's ``..;``), backslashes, and slashes or backslashes
+    that are percent-encoded. Decodes once, in linear time, and refuses any
+    ``%`` left over, so a second decoding cannot change the path. Ollama's
+    API uses none of these.
     """
+    if "#" in target:
+        return True
+    path = target.split("?", 1)[0]
     lowered = path.lower()
     if "%2f" in lowered or "%5c" in lowered:
         return True
@@ -936,7 +938,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
             return
         path = target.split("?", 1)[0]
-        if _escapes_prefix(path):
+        if _escapes_prefix(target):
             self._reply_local(
                 400, "the path must not hold dot segments or encoded slashes"
             )

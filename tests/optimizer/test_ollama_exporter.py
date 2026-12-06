@@ -366,6 +366,7 @@ def test_spellings_ollama_resolves_to_one_model_share_one_series(
         "registry.ollama.ai/library/llama3.2",
         "library/LLAMA3.2",
         "https://registry.ollama.ai/library/llama3.2",
+        "x/y://registry.ollama.ai/library/llama3.2",
     )
     for spelling in spellings:
         call(proxy, "POST", "/api/generate", json.dumps({"model": spelling}).encode())
@@ -377,7 +378,7 @@ def test_spellings_ollama_resolves_to_one_model_share_one_series(
         for (name, labels), count in found.items()
         if name == "llmtracefx_ollama_generations_total"
     }
-    assert generations == {"llama3.2:latest": 5, "someone/llama3.2:latest": 1}
+    assert generations == {"llama3.2:latest": 6, "someone/llama3.2:latest": 1}
 
 
 def test_model_labels_past_the_budget_are_counted_as_other() -> None:
@@ -581,6 +582,7 @@ def test_request_headers_and_bodies_are_forwarded_without_hop_by_hop_fields(
         (b"GET /api%2F..%2fadmin HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
         (b"GET /api\\..\\admin HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
         (b"GET /..;/admin HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
+        (b"GET /..# HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
         (b"GET /api/%zz HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
         (b"GET /api/%%32e%%32e/x HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),
         (b"GET /api/" + b"%25" * 21000 + b"41 HTTP/1.1\r\nHost: x\r\n\r\n", b"400"),

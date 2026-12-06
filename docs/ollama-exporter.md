@@ -221,9 +221,9 @@ any `Authorization`, except the connection-specific ones RFC 9110 lists and
 any named in `Connection`. It refuses an absolute-form request target, a
 request with both `Content-Length` and `Transfer-Encoding`, and a transfer
 coding other than `chunked`, so it cannot be used to reach another host or
-to smuggle a second request. It also refuses a path with a `.` or `..`
-segment, a `;`, a backslash, a percent-encoded slash or backslash, or a
-`%` left after decoding once, so a gateway behind `--upstream
+to smuggle a second request. It also refuses a `#`, and a path with a `.`
+or `..` segment, a `;`, a backslash, a percent-encoded slash or backslash,
+or a `%` left after decoding once, so a gateway behind `--upstream
 http://host/prefix` cannot resolve a request out of `prefix`, even by
 decoding twice. Ollama's API uses none of them. Plain `http` is allowed
 for `--upstream` and `--otlp-endpoint` on any host, because Ollama serves
