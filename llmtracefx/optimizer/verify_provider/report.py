@@ -891,11 +891,11 @@ def _rate(value: float | None) -> str:
 
 
 def _imported_check_lines(entries: Sequence[Mapping[str, Any]]) -> list[str]:
-    lines = [
-        "",
+    header = (
         "  imported vendor verifier results (not measured by LLMTraceFX; not "
-        "paired with these rows or tested):",
-    ]
+        "paired with these rows or tested):"
+    )
+    lines = ["", header]
     for entry in entries:
         check = entry["check"]
         counts = {name: item["value"] for name, item in check["counts"].items()}
