@@ -70,6 +70,7 @@ from .importers.guidellm import looks_like_guidellm_report
 from .importers.llama_bench import looks_like_llama_bench
 from .importers.sglang_bench import looks_like_sglang_bench
 from .importers.trtllm_bench import looks_like_trtllm_bench
+from .importers.vendor_verifier import is_imported_provider_check
 from .importers.vllm_bench import looks_like_vllm_bench
 from .load.artifact import find_sweep_artifact, sweep_refusal
 from .schema import ExperimentRecord, Measurement, SchemaValidationError
@@ -293,6 +294,13 @@ def _read_input(file: Path) -> GateInput:
         data = None  # Let the record parser report the error.
     if IMPORTED_BENCHMARK_KIND in text and is_imported_benchmark(data):
         return _imported_artifact(file, text)
+    if is_imported_provider_check(data):
+        raise GateInputError(
+            f"{file} is an imported provider check, which gate never compares: "
+            "LLMTraceFX did not measure it. Print it beside a report with "
+            "`llmtracefx-optimizer verify-provider report --imported "
+            f"{file}`"
+        )
     if data is None and looks_like_aiperf_records(text):
         raise GateInputError(
             f"{file} holds raw AIPerf per-request records; convert them first "

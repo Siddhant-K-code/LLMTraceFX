@@ -13,6 +13,8 @@ from typing import Any
 
 from ...extras import extra_install_hint
 from ..collectors._shared import atomic_write_text
+from ..importers.artifact import ImportedArtifactError
+from ..importers.vendor_verifier import read_imported_provider_check
 from ..replay.tokenizer import TokenizerError
 from ..workloads.matrix import (
     DECODE_MODE_AUTOREGRESSIVE,
@@ -241,6 +243,17 @@ def add_verify_provider_parser(subparsers: Any) -> argparse.ArgumentParser:
             "Seed for the random splits drawn when a private share has too "
             "many workloads to count every split; only to reproduce a report, "
             "which records the seed it used (default: a fresh one each time)"
+        ),
+    )
+    report.add_argument(
+        "--imported",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help=(
+            "An imported provider check (`import k2-vendor-verifier`) to print "
+            "beside the report; repeatable. It is not paired with the rows, "
+            "tested, or counted in a verdict or the exit code."
         ),
     )
     report.add_argument("--json", action="store_true", help="Print the report as JSON")
@@ -616,6 +629,18 @@ def _cmd_report(args: argparse.Namespace) -> int:
             tokenizer = load_chat_tokenizer(args.tokenizer, args.tokenizer_revision)
         except TokenizerError as exc:
             return _fail(str(exc))
+    imported: list[dict[str, Any]] = []
+    for name in args.imported:
+        try:
+            check, digest = read_imported_provider_check(name)
+        except ImportedArtifactError as exc:
+            return _fail(f"--imported {exc}")
+        imported.append(
+            {
+                "artifact": {"filename": Path(name).name, "sha256": digest},
+                "check": check.to_dict(),
+            }
+        )
     matrix_path = Path(args.matrix)
     output_dir = Path(args.output_dir)
     share: PrivateShare | None = None
@@ -644,6 +669,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
         return _fail(str(exc))
     if report["rows_selected"] == 0:
         return _fail("no autoregressive matrix rows matched the selection filters")
+    if imported:
+        report["imported_provider_checks"] = imported
     try:
         path = write_report(report, output_dir)
     except OSError as exc:

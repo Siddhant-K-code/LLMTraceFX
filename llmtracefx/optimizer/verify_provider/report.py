@@ -880,8 +880,52 @@ def render_text(report: Mapping[str, Any]) -> str:
         lines.extend(_category_lines(item["by_category"]))
     if "private_share" in report:
         lines.extend(_share_lines(report["private_share"]))
+    if report.get("imported_provider_checks"):
+        lines.extend(_imported_check_lines(report["imported_provider_checks"]))
     lines.extend(["", f"  * primary metric. {report['caveat']}"])
     return "\n".join(lines)
+
+
+def _rate(value: float | None) -> str:
+    return "n/a" if value is None else f"{value * 100:.1f}%"
+
+
+def _imported_check_lines(entries: Sequence[Mapping[str, Any]]) -> list[str]:
+    lines = [
+        "",
+        "  imported vendor verifier results (not measured by LLMTraceFX; not "
+        "paired with these rows or tested):",
+    ]
+    for entry in entries:
+        check = entry["check"]
+        counts = {name: item["value"] for name, item in check["counts"].items()}
+        lines.append(
+            f"    {_printable(check['provider'])}, {_printable(check['model'])} "
+            f"({check['source']['tool']}, "
+            f"{_printable(entry['artifact']['filename'])} "
+            f"{entry['artifact']['sha256'][:12]}): {counts['requests']} requests, "
+            f"{counts['failure_count']} failed; {counts['finish_tool_calls']} "
+            "tool-call answers, schema accuracy "
+            f"{_rate(check['metrics']['schema_accuracy']['value'])}; completeness "
+            f"{check['completeness']['status']}"
+        )
+        reference = check["reference"]
+        if reference is not None:
+            metrics = {
+                name: item["value"] for name, item in reference["metrics"].items()
+            }
+            excluded = sum(reference["no_finish_reason"].values())
+            lines.append(
+                f"      against {_printable(reference['model'])}: "
+                f"{reference['paired_rows']} rows paired, "
+                f"{reference['compared_pairs']} compared ({excluded} without a "
+                "finish reason); tool-call precision "
+                f"{_rate(metrics['tool_call_precision'])}, recall "
+                f"{_rate(metrics['tool_call_recall'])}, F1 "
+                f"{_rate(metrics['tool_call_f1'])}"
+            )
+        lines.extend(f"      note: {_printable(note)}" for note in check["notes"])
+    return lines
 
 
 def _share_side(side: Mapping[str, Any]) -> str:

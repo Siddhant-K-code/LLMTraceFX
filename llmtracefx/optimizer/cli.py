@@ -142,6 +142,11 @@ from .importers import (
     import_aiperf_records_file,
     import_benchmark_file,
     import_engine_otlp_file,
+    importer_version,
+)
+from .importers.vendor_verifier import (
+    ImportedProviderCheck,
+    import_k2_vendor_verifier,
 )
 from .instruments import (
     METAL_SYSTEM_TRACE_TEMPLATE,
@@ -1205,6 +1210,65 @@ def _cmd_import(args: argparse.Namespace) -> int:
         print(f"import: could not write {args.output}: {exc}", file=sys.stderr)
         return 1
     print(_import_summary(imported))
+    print(f"written to {args.output}")
+    return 0
+
+
+def _provider_check_summary(check: ImportedProviderCheck) -> str:
+    counts = check.counts
+    accuracy = check.schema_accuracy
+    lines = [
+        f"imported {check.tool} results for provider {check.provider}, model "
+        f"{check.model}: {counts['requests']} requests, "
+        f"{counts['failure_count']} failed, {counts['finish_tool_calls']} "
+        "tool-call answers, schema accuracy "
+        + ("n/a" if accuracy is None else f"{accuracy:.2%}"),
+        f"  completeness: {check.completeness}",
+    ]
+    if check.reference is not None:
+        f1 = check.reference.metrics["tool_call_f1"]
+        lines.append(
+            f"  against {check.reference.model}: "
+            f"{check.reference.compared_pairs} pairs compared, tool-call F1 "
+            + ("n/a" if f1 is None else f"{f1:.2%}")
+        )
+    return "\n".join(lines)
+
+
+def _cmd_import_vendor_verifier(args: argparse.Namespace) -> int:
+    inputs = [
+        Path(path)
+        for path in (args.source, args.summary, args.reference)
+        if path is not None
+    ]
+    try:
+        if args.output is not None and any(
+            Path(args.output).resolve() == path.resolve() for path in inputs
+        ):
+            raise BenchmarkImportError("--output must not overwrite an input file")
+        check = import_k2_vendor_verifier(
+            args.source,
+            provider=args.provider,
+            summary=args.summary,
+            reference=args.reference,
+            importer_version=importer_version(),
+        )
+    except BenchmarkImportError as exc:
+        print(f"import: {exc}", file=sys.stderr)
+        return 2
+    text = check.to_json()
+    if args.output is None:
+        sys.stdout.write(text)
+        print(_provider_check_summary(check), file=sys.stderr)
+        return 0
+    try:
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(output, text)
+    except OSError as exc:
+        print(f"import: could not write {args.output}: {exc}", file=sys.stderr)
+        return 1
+    print(_provider_check_summary(check))
     print(f"written to {args.output}")
     return 0
 
@@ -3871,7 +3935,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Convert a saved vLLM bench serve, AIPerf, GuideLLM, SGLang "
             "bench_serving, trtllm-bench or llama-bench result, or the request "
             "spans an engine wrote to its OTLP trace, into an imported "
-            "benchmark artifact that `gate` accepts. Values keep "
+            "benchmark artifact that `gate` accepts; or a vendor verifier's "
+            "results into an imported provider check. Values keep "
             "the source tool's provenance; nothing is measured or guessed."
         ),
     )
@@ -4016,6 +4081,45 @@ def build_parser() -> argparse.ArgumentParser:
                 ),
             )
         import_tool_parser.set_defaults(func=_cmd_import)
+    vendor_parser = import_subparsers.add_parser(
+        "k2-vendor-verifier",
+        help=(
+            "a MoonshotAI K2-Vendor-Verifier results.jsonl, into an imported "
+            "provider check that `verify-provider report --imported` prints "
+            "and `gate` refuses"
+        ),
+    )
+    vendor_parser.add_argument(
+        "source", help="results.jsonl from tool_calls_eval.py --output"
+    )
+    vendor_parser.add_argument(
+        "--provider",
+        required=True,
+        help=(
+            "Label for the provider the run tested (lowercase letters, digits, "
+            "'.', '_', '-'); K2VV does not record it"
+        ),
+    )
+    vendor_parser.add_argument(
+        "--summary",
+        default=None,
+        help=(
+            "The run's summary.json; every count must match the records, "
+            "which shows that no request is missing"
+        ),
+    )
+    vendor_parser.add_argument(
+        "--reference",
+        default=None,
+        help=(
+            "results.jsonl from a reference run of the same samples, usually "
+            "the vendor's own API; adds tool-call precision, recall and F1"
+        ),
+    )
+    vendor_parser.add_argument(
+        "--output", default=None, help="Write JSON here instead of stdout"
+    )
+    vendor_parser.set_defaults(func=_cmd_import_vendor_verifier)
 
     export_parser = subparsers.add_parser(
         "export",
