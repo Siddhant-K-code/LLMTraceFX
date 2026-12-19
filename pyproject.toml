@@ -258,6 +258,8 @@ module = [
     "streamlit.*",
     "zmq.*",
     "msgspec.*",
+    "aiohttp.*",
+    "requests.*",
 ]
 ignore_missing_imports = true
 
