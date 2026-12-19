@@ -350,35 +350,53 @@ def build_control_report(manifest: LabManifest, *, workspace: Path) -> dict[str,
         "not_executed_tiers": not_executed_tiers,
         "stop_reasons": stop_reasons,
         "limitations": [
-            "This is a self-converted Qwen3-8B positive control, not the "
-            "packaged Qwen3.8-27B lab; the two are different models, "
-            "different quantized checkpoints, and different memory/timing "
-            "envelopes, and are never directly comparable.",
-            "Results apply only to the pinned official source revision, "
-            "this repository's pinned mlx-lm converter revision, the "
-            "exact recorded quantization parameters, and this M5 Pro "
-            "configuration; they say nothing about any other conversion "
-            "of Qwen3-8B, including third-party ones.",
-            "This report only shows completion under the host state "
-            "actually observed during the run; it is not a claim about "
-            "peak achievable throughput or about any other machine.",
-            "The workload catalog's context tiers target an approximate, "
-            "model-independent token count; the checkpoint's own mlx-lm "
-            "chat template and tokenizer generally produce a different "
-            "*actual* input token count than that *requested* target -- "
-            "each tier reports both, never conflated.",
-            "Total, prefill, and decode durations are host wall-clock "
-            "boundaries measured by a fresh, isolated subprocess per row; "
-            "they are not kernel timings.",
-            "Peak memory is MLX allocator peak memory when available, "
-            "not whole-system resident memory.",
-            "Decode token rate is derived from measured generated tokens "
-            "and decode wall time.",
-            "The per-row timeout is a parent-enforced subprocess wall-"
-            "clock bound with TERM->KILL cleanup; it is not a claim about "
-            "any cooperative in-process timeout being sufficient alone.",
-            "No GPU utilization, bandwidth, power, energy, or kernel "
-            "timing is measured or inferred.",
+            (
+                "This is a self-converted Qwen3-8B positive control, not the "
+                "packaged Qwen3.8-27B lab; the two are different models, "
+                "different quantized checkpoints, and different memory/timing "
+                "envelopes, and are never directly comparable."
+            ),
+            (
+                "Results apply only to the pinned official source revision, "
+                "this repository's pinned mlx-lm converter revision, the "
+                "exact recorded quantization parameters, and this M5 Pro "
+                "configuration; they say nothing about any other conversion "
+                "of Qwen3-8B, including third-party ones."
+            ),
+            (
+                "This report only shows completion under the host state "
+                "actually observed during the run; it is not a claim about "
+                "peak achievable throughput or about any other machine."
+            ),
+            (
+                "The workload catalog's context tiers target an approximate, "
+                "model-independent token count; the checkpoint's own mlx-lm "
+                "chat template and tokenizer generally produce a different "
+                "*actual* input token count than that *requested* target -- "
+                "each tier reports both, never conflated."
+            ),
+            (
+                "Total, prefill, and decode durations are host wall-clock "
+                "boundaries measured by a fresh, isolated subprocess per row; "
+                "they are not kernel timings."
+            ),
+            (
+                "Peak memory is MLX allocator peak memory when available, "
+                "not whole-system resident memory."
+            ),
+            (
+                "Decode token rate is derived from measured generated tokens "
+                "and decode wall time."
+            ),
+            (
+                "The per-row timeout is a parent-enforced subprocess wall-"
+                "clock bound with TERM->KILL cleanup; it is not a claim about "
+                "any cooperative in-process timeout being sufficient alone."
+            ),
+            (
+                "No GPU utilization, bandwidth, power, energy, or kernel "
+                "timing is measured or inferred."
+            ),
         ],
     }
     assert_shareable(report)

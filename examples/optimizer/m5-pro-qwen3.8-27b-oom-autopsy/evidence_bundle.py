@@ -546,16 +546,22 @@ def render_chart(summary: dict[str, Any]) -> str:
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc">',
         '<title id="title">Qwen3.8-27B clean-boot OOM autopsy</title>',
-        '<desc id="desc">Stage checkpoints shown on three independent axes: '
-        "MLX allocator counters, host process RSS, and host system swap. "
-        "Missing values are omitted, never converted to zero.</desc>",
+        (
+            '<desc id="desc">Stage checkpoints shown on three independent axes: '
+            "MLX allocator counters, host process RSS, and host system swap. "
+            "Missing values are omitted, never converted to zero.</desc>"
+        ),
         f'<rect width="{width}" height="{height}" fill="#f7f3ea"/>',
-        '<text x="48" y="48" fill="#17202a" '
-        'font-family="-apple-system,BlinkMacSystemFont,sans-serif" '
-        'font-size="24" font-weight="700">Qwen3.8-27B clean-boot OOM autopsy</text>',
-        '<text x="48" y="76" fill="#5b6167" '
-        'font-family="ui-monospace,monospace" font-size="13">'
-        "Exact bytes are embedded per point; GiB labels are binary conversions.</text>",
+        (
+            '<text x="48" y="48" fill="#17202a" '
+            'font-family="-apple-system,BlinkMacSystemFont,sans-serif" '
+            'font-size="24" font-weight="700">Qwen3.8-27B clean-boot OOM autopsy</text>'
+        ),
+        (
+            '<text x="48" y="76" fill="#5b6167" '
+            'font-family="ui-monospace,monospace" font-size="13">'
+            "Exact bytes are embedded per point; GiB labels are binary conversions.</text>"
+        ),
     ]
     panel_specs = (
         (

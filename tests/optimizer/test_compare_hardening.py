@@ -2286,8 +2286,9 @@ def test_an_unwritable_compare_output_is_a_stated_reason(
     directory = tmp_path / "not-a-file"
     directory.mkdir()
 
-    try:
-        code = main(
+    # main() reports its status through SystemExit and never returns a value.
+    with pytest.raises(SystemExit) as excinfo:
+        main(
             [
                 "compare",
                 "--results",
@@ -2298,9 +2299,7 @@ def test_an_unwritable_compare_output_is_a_stated_reason(
                 str(directory),
             ]
         )
-    except SystemExit as exc:
-        code = int(exc.code or 0)
-    assert code == 1
+    assert excinfo.value.code == 1
     assert "Could not write compare report JSON" in capsys.readouterr().err
 
 

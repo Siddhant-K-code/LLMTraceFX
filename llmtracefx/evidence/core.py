@@ -369,6 +369,8 @@ def _artifact_set_hash(
             try:
                 _scan_privacy(name, data.decode("utf-8"))
             except UnicodeDecodeError:
+                # The text patterns only apply to text. A binary artifact has
+                # already passed the bounded read above and is hashed below.
                 pass
         if name.endswith(".json"):
             _scan_json_privacy(
@@ -1396,8 +1398,10 @@ def _dot(graph: Mapping[str, Any]) -> str:
     lines = [
         "digraph evidence {",
         '  graph [bgcolor="#fbfaf7", rankdir=LR];',
-        '  node [shape=box, style="rounded,filled", fillcolor="#f4f1ea", '
-        'fontname="Helvetica", color="#16181a"];',
+        (
+            '  node [shape=box, style="rounded,filled", fillcolor="#f4f1ea", '
+            'fontname="Helvetica", color="#16181a"];'
+        ),
         '  edge [fontname="Helvetica", color="#5b6167"];',
     ]
     for node in graph["nodes"]:
@@ -1444,8 +1448,10 @@ def _svg(graph: Mapping[str, Any]) -> str:
         f'<desc id="desc">{len(graph["nodes"])} verified public evidence bundles '
         f"and {len(graph['edges'])} typed metadata-backed lineage edges.</desc>",
         '<rect width="100%" height="100%" fill="#f4f1ea"/>',
-        '<text x="55" y="42" fill="#16181a" font-family="system-ui,sans-serif" '
-        'font-size="26" font-weight="700">Evidence lineage</text>',
+        (
+            '<text x="55" y="42" fill="#16181a" font-family="system-ui,sans-serif" '
+            'font-size="26" font-weight="700">Evidence lineage</text>'
+        ),
     ]
     for edge in graph["edges"]:
         sx, sy = positions[edge["source"]]

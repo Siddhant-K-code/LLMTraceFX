@@ -28,10 +28,10 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.metadata
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from importlib import metadata
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
@@ -127,8 +127,8 @@ def _import(module: str) -> Any:
 
 def _version(distribution: str) -> str | None:
     try:
-        return metadata.version(distribution)
-    except metadata.PackageNotFoundError:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
         return None
 
 

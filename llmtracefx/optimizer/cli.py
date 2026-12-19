@@ -2589,6 +2589,8 @@ def _paths_alias(left: Path, right: Path) -> bool:
             if left.samefile(right):
                 return True
         except OSError:
+            # A path that cannot be stat'ed here is not proof of distinctness;
+            # fall through to the case-insensitive comparison below.
             pass
     return str(left).casefold() == str(
         right

@@ -207,7 +207,7 @@ def test_workloads_run_cli_executes_autoregressive_rows(tmp_path, monkeypatch):
     model_path = tmp_path / "model"
     model_path.mkdir()
     results_dir = tmp_path / "results"
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     parser = cli.build_parser()
     args = parser.parse_args(
@@ -278,7 +278,7 @@ def test_relative_matrix_output_can_be_dry_run_and_executed(tmp_path, monkeypatc
     )
     assert dry_run_args.func(dry_run_args) == 0
 
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
     run_args = parser.parse_args(
         [
             "workloads",
@@ -305,7 +305,7 @@ def test_workloads_run_cli_rejects_native_mtp_rows_as_unsupported(
     model_path = tmp_path / "model"
     model_path.mkdir()
     results_dir = tmp_path / "results"
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     parser = cli.build_parser()
     args = parser.parse_args(
@@ -465,7 +465,7 @@ def test_workloads_summarize_cli_reports_pass_rate(tmp_path, monkeypatch):
     model_path = tmp_path / "model"
     model_path.mkdir()
     results_dir = tmp_path / "results"
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     run_parser = cli.build_parser()
     run_args = run_parser.parse_args(
@@ -496,7 +496,7 @@ def test_workloads_summarize_cli_writes_to_output_file(tmp_path, monkeypatch):
     model_path = tmp_path / "model"
     model_path.mkdir()
     results_dir = tmp_path / "results"
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     run_parser = cli.build_parser()
     run_args = run_parser.parse_args(

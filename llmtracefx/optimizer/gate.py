@@ -231,9 +231,11 @@ class GateReport:
         if self.metric in POWER_METRICS and self.input_kind == RECORDS_INPUT:
             lines += [
                 "",
-                "GPU energy and power come from `gpu-energy record` evidence. "
-                "They are device wide over the measured window, so they include "
-                "idle power and command start up.",
+                (
+                    "GPU energy and power come from `gpu-energy record` evidence. "
+                    "They are device wide over the measured window, so they include "
+                    "idle power and command start up."
+                ),
             ]
             if self.metric == ENERGY_PER_OUTPUT_TOKEN:
                 lines.append(

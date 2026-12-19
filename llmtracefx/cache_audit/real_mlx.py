@@ -4472,25 +4472,39 @@ def _experiment_contract(
             "one observation per cell per replicate",
             "descriptive medians and ranges only",
             "schedule, order, and thermal effects remain possible",
-            "allocator active/cache, process RSS, system swap, and system-memory "
-            "pressure are non-causal scoped levels",
-            "2-second monitoring and stage-observation subprocesses can perturb host "
-            "scheduling but are excluded from client clocks",
+            (
+                "allocator active/cache, process RSS, system swap, and system-memory "
+                "pressure are non-causal scoped levels"
+            ),
+            (
+                "2-second monitoring and stage-observation subprocesses can perturb host "
+                "scheduling but are excluded from client clocks"
+            ),
             "allocation step 256 is not block-cache behavior",
             "MLX cache reuse is token-granular",
-            "constant-target CACHE_OK identity cannot distinguish workload arrays, "
-            "provides no evidence against cross-prefix or cross-namespace contamination, "
-            "and confirms only that cached and fresh paths produced the same fixed answer",
-            "constant-target output identity is only a mechanical timing-comparability "
-            "gate, not independent corroboration of reuse",
-            "allocator peak is reset immediately before cache fetch and covers cache "
-            "lookup/copy/trim plus generation; intervening stage instrumentation remains "
-            "outside client clocks",
+            (
+                "constant-target CACHE_OK identity cannot distinguish workload arrays, "
+                "provides no evidence against cross-prefix or cross-namespace contamination, "
+                "and confirms only that cached and fresh paths produced the same fixed answer"
+            ),
+            (
+                "constant-target output identity is only a mechanical timing-comparability "
+                "gate, not independent corroboration of reuse"
+            ),
+            (
+                "allocator peak is reset immediately before cache fetch and covers cache "
+                "lookup/copy/trim plus generation; intervening stage instrumentation remains "
+                "outside client clocks"
+            ),
             "evidence is scoped to one host, model, and conversion",
-            "all six preregistered replicates must complete; failures are preserved "
-            "but invalidate the run and no replacements are allowed",
-            "within each pair the cold control always precedes the warm treatment, "
-            "so monotone drift can inflate apparent latency benefit",
+            (
+                "all six preregistered replicates must complete; failures are preserved "
+                "but invalidate the run and no replacements are allowed"
+            ),
+            (
+                "within each pair the cold control always precedes the warm treatment, "
+                "so monotone drift can inflate apparent latency benefit"
+            ),
             "paired timing deltas are descriptive and are not causal speedups",
             "no power, energy, kernel, or utilization claims",
             "namespace isolation is harness-enforced key separation, not native MLX tenancy",
@@ -7054,6 +7068,8 @@ def run_all_replicates(
                         f"{type(marker_error).__name__}: {marker_error}"
                     )
             except (AttributeError, TypeError, ValueError):
+                # The note is best effort. Failing to attach it must not mask
+                # the original error, which is re-raised below either way.
                 pass
         raise
     _finalize_canonical_attempt_marker(

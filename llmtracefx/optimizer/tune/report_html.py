@@ -171,9 +171,7 @@ mark and never by color alone.
 
 
 def _style() -> str:
-    return (
-        TOKENS_CSS
-        + """
+    return (TOKENS_CSS + """
     *, *::before, *::after { box-sizing: border-box; }
 
     html { -webkit-text-size-adjust: 100%; }
@@ -780,8 +778,7 @@ def _style() -> str:
       details::details-content { content-visibility: visible; }
       details:not([open]) > summary::after { content: " (collapsed on screen)"; }
     }
-    """
-    ).strip()
+    """).strip()
 
 
 def _render_constraints(constraints: TuneConstraints) -> str:
@@ -1327,11 +1324,13 @@ def render_tune_report_html(report: TuneReport, *, redact_paths: bool = True) ->
         _render_masthead(report, redact_paths=redact_paths),
         '<main id="report">',
         f"<h1>{_esc(title)}</h1>",
-        '<p class="lede">Every value below comes from completed runs that were '
-        "already recorded and validated. Nothing here is re-scored or estimated: "
-        "candidates are ranked only on evidence that satisfied the policy "
-        "constraints, and anything that failed is kept on the page with the "
-        "limit it breached.</p>",
+        (
+            '<p class="lede">Every value below comes from completed runs that were '
+            "already recorded and validated. Nothing here is re-scored or estimated: "
+            "candidates are ranked only on evidence that satisfied the policy "
+            "constraints, and anything that failed is kept on the page with the "
+            "limit it breached.</p>"
+        ),
         _render_transect(report),
         _render_summary(report),
     ]

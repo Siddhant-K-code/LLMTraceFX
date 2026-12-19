@@ -204,6 +204,8 @@ class PynvmlBackend:
         try:
             self._nvml.nvmlShutdown()
         except self._nvml.NVMLError:
+            # Shutdown is best effort: the handles are already dropped and
+            # there is no caller that could act on a failed release.
             pass
 
     def versions(self) -> dict[str, str | None]:

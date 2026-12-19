@@ -515,8 +515,8 @@ def _site_packages(root: Path) -> Path:
 def _record_digest(value: str) -> bytes:
     try:
         return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-    except (ValueError, TypeError):
-        _fail("wheel RECORD contains an invalid digest")
+    except (ValueError, TypeError) as exc:
+        raise BootstrapError("wheel RECORD contains an invalid digest") from exc
 
 
 def _verify_wheel_install(wheel_bytes: bytes, root: Path, interpreter: Path) -> None:

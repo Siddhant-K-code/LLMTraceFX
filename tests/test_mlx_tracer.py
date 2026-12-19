@@ -105,7 +105,7 @@ def test_optional_native_metal_capture_uses_same_region(tmp_path):
         clock_ns=clock,
     ) as trace:
         with trace.token(0):
-            trace.measure("softmax", lambda: object())
+            trace.measure("softmax", object)
 
     assert fake_mlx.metal.started == str(capture_path)
     assert fake_mlx.metal.stopped is True
@@ -149,7 +149,7 @@ def test_measure_can_skip_evaluation_for_already_eager_work(tmp_path):
         tmp_path / "trace.json", mlx_module=fake_mlx, clock_ns=clock
     ) as trace:
         with trace.token(0):
-            trace.measure("host_step", lambda: object(), evaluate=False)
+            trace.measure("host_step", object, evaluate=False)
 
     assert fake_mlx.eval_calls == []
 
@@ -158,7 +158,7 @@ def test_measure_requires_an_active_token(tmp_path):
     recorder = MLXTraceRecorder(tmp_path / "trace.json", mlx_module=FakeMLX())
 
     with pytest.raises(RuntimeError, match="Start a token trace"):
-        recorder.measure("matmul", lambda: object())
+        recorder.measure("matmul", object)
 
 
 def test_native_capture_refuses_to_overwrite_existing_trace(tmp_path):
@@ -213,7 +213,7 @@ def test_missing_synchronize_has_actionable_error(tmp_path):
 
     with recorder.token(0):
         with pytest.raises(RuntimeError, match="mx.synchronize"):
-            recorder.measure("matmul", lambda: object())
+            recorder.measure("matmul", object)
 
 
 def test_nested_tokens_are_rejected_without_corrupting_outer_token(tmp_path):

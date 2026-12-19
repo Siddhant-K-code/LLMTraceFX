@@ -94,9 +94,7 @@ def _admit_hypothetical_device_for_execution_unit_tests(
 ) -> None:
     """Exercise dormant post-feasibility code without a production bypass."""
 
-    monkeypatch.setattr(
-        execute_module, "_require_feasible", lambda: _feasible_verdict()
-    )
+    monkeypatch.setattr(execute_module, "_require_feasible", _feasible_verdict)
 
 
 def _passing_observation(mode: str) -> dict[str, Any]:
@@ -2979,7 +2977,6 @@ class TestCliPublicationStatus:
             lambda **kwargs: {"status": "complete", "published": True},
         )
         assert execute_module.main(args) == 0
-        del capsys
 
 
 class TestResultAnalysisFidelity:

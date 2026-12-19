@@ -133,6 +133,11 @@ _FAILURE_CATEGORIES = (
 def _failure_category(exc: BaseException) -> str:
     """Return one allowlisted, stable category for a failure."""
 
+    category = _classify_failure(exc)
+    return category if category in _FAILURE_CATEGORIES else "unexpected_error"
+
+
+def _classify_failure(exc: BaseException) -> str:
     if _is_out_of_memory(exc):
         return "out_of_memory"
     if isinstance(exc, (ModalL4ContractError, VLLMCompileContractError)):

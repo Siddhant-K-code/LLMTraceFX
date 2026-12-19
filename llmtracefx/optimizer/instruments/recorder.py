@@ -66,7 +66,7 @@ GROUP_POLL_INTERVAL_SECONDS = 0.05
 _CLASSIFY_TAIL_BYTES = 64 * 1024
 
 
-class RecordStatus(str, Enum):
+class RecordStatus(str, Enum):  # noqa: UP042 (str() must stay unchanged)
     """How a recording attempt ended."""
 
     COMPLETED = "completed"
@@ -321,6 +321,8 @@ def _stop_process_group(
         try:
             returncode = process.wait(grace_seconds)
         except subprocess.TimeoutExpired:
+            # The leader outlived the grace period. The group check below
+            # decides whether to escalate to the next signal.
             pass
 
         if _wait_for_group_exit(process, grace_seconds):

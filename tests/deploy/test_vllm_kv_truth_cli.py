@@ -245,7 +245,7 @@ class TestRunCommandRejectsBadInputs:
                     reason_code="preflight_missing_docker",
                 )
 
-        monkeypatch.setattr(cli_module, "SubprocessCommandRunner", lambda: object())
+        monkeypatch.setattr(cli_module, "SubprocessCommandRunner", object)
         monkeypatch.setattr(cli_module, "RemoteOrchestrator", RefusingOrchestrator)
         exit_code = bootstrap_dispatch(
             [
