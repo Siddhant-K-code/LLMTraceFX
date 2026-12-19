@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ...extras import extra_install_hint
+from .._scrub import _scrubbed_detail
 from ..collectors.openai_api import (
     APICollectionConfig,
     OpenAIStreamCollectorError,
@@ -735,9 +736,6 @@ def _base_config(args: argparse.Namespace) -> APICollectionConfig:
 
 
 def _detail(args: argparse.Namespace, exc: BaseException) -> str:
-    # Imported here because the main CLI imports this module at load time.
-    from ..cli import _scrubbed_detail
-
     return _scrubbed_detail(args.api_key_env, exc)
 
 

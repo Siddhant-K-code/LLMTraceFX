@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .._scrub import _scrubbed_detail
 from ._shared import atomic_write_text
 from .ollama import (
     API_CHAT,
@@ -158,8 +159,6 @@ def _config(args: argparse.Namespace) -> OllamaCollectionConfig:
 
 
 def cmd_collect_ollama(args: argparse.Namespace) -> int:
-    from ..cli import _scrubbed_detail
-
     def fail(prefix: str, exc: BaseException) -> int:
         print(f"{prefix}: {_scrubbed_detail(args.api_key_env, exc)}", file=sys.stderr)
         return 1

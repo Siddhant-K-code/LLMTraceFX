@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .._scrub import _scrubbed_detail
 from ..collectors._shared import atomic_write_text, sha256_text
 from ..collectors.openai_api import (
     DEFAULT_RETAINED_EVENT_LIMIT,
@@ -742,8 +743,6 @@ def _point_line(point: dict[str, Any]) -> str:
 
 
 def cmd_sweep_api(args: argparse.Namespace) -> int:
-    from ..cli import _scrubbed_detail
-
     def detail(exc: BaseException) -> str:
         return _scrubbed_detail(args.api_key_env, exc)
 
