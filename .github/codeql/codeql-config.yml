@@ -1,0 +1,25 @@
+# CodeQL configuration, loaded by .github/workflows/codeql.yml.
+#
+# The query suite is selected here rather than in the workflow so that the
+# suite and its exclusions are read in one place.
+
+name: LLMTraceFX CodeQL config
+
+queries:
+  - uses: security-and-quality
+
+query-filters:
+  # py/ineffectual-statement reports the `...` body of every typing.Protocol
+  # method and every @overload stub as "This statement has no effect". That
+  # body is the form PEP 484 and PEP 544 prescribe, and this repository
+  # defines its runtime seams (MLX, NVML, amdsmi, HTTP transports, process
+  # runners) as Protocols, so each new seam added alerts and none of them were
+  # real. Every one of the 110 open alerts was such a stub when this was added.
+  #
+  # The real defect the query exists for, an expression statement whose value
+  # is thrown away, is still caught: ruff's flake8-bugbear rules B018 (useless
+  # expression) and B015 (useless comparison) are enabled in pyproject.toml
+  # and run on every changed file through the CI quality ratchet. Both treat
+  # `...` as the stub body it is.
+  - exclude:
+      id: py/ineffectual-statement
