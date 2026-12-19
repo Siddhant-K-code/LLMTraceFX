@@ -2417,8 +2417,6 @@ def _validate_lane_result_payload(lane: str, value: Any) -> None:
 def verify_protocol_receipt(path: Path) -> ProtocolReceipt:
     """Load and verify a persisted receipt's seal, refusing on any mismatch."""
 
-    import json
-
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise KVTruthProtocolError(f"{path} is not a JSON object")

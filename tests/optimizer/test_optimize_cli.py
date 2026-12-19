@@ -176,7 +176,7 @@ def test_optimize_full_success_writes_json_html_and_summary(
     report_json = tmp_path / "report.json"
     report_html = tmp_path / "report.html"
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     exit_code = _run_optimize(
         _base_argv(
@@ -225,7 +225,7 @@ def test_optimize_default_redacts_paths_html_include_paths_opt_in(
     model_path = tmp_path / "model"
     model_path.mkdir()
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     redacted_results = tmp_path / "results-redacted"
     redacted_html = tmp_path / "redacted.html"
@@ -432,7 +432,7 @@ def test_optimize_all_rows_failed_exits_1(tmp_path, monkeypatch):
     model_path = tmp_path / "model"
     model_path.mkdir()
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FailingRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FailingRuntime)
 
     exit_code = _run_optimize(
         _base_argv(
@@ -568,7 +568,7 @@ def test_optimize_all_rows_inconclusive_exits_2(tmp_path, monkeypatch):
     import llmtracefx.optimizer.workloads.verify as verify_module
 
     monkeypatch.setattr(verify_module, "evaluate_workload", _raising_evaluate_workload)
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     exit_code = _run_optimize(
         _base_argv(
@@ -928,7 +928,7 @@ def test_optimize_report_json_write_failure_exits_1(tmp_path, monkeypatch):
     # an explicit OSError instead of silently succeeding.
     report_json = tmp_path / "report-json-is-a-dir"
     report_json.mkdir()
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     exit_code = _run_optimize(
         _base_argv(
@@ -954,7 +954,7 @@ def test_optimize_report_html_write_failure_exits_1(tmp_path, monkeypatch):
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
     report_html = tmp_path / "report-html-is-a-dir"
     report_html.mkdir()
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     exit_code = _run_optimize(
         _base_argv(
@@ -981,7 +981,7 @@ def test_optimize_summary_write_failure_forces_exit_1(tmp_path, monkeypatch):
     model_path.mkdir()
     results_dir = tmp_path / "results"
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     summary_path = tmp_path / "summary-is-a-dir"
     summary_path.mkdir()
@@ -1008,7 +1008,7 @@ def test_optimize_invalid_tuning_evidence_conflict_exits_1(tmp_path, monkeypatch
     model_path.mkdir()
     results_dir = tmp_path / "results"
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     # An --extra-results directory that conflicts (same run_id, different
     # content) with what this invocation is about to produce.
@@ -1051,7 +1051,7 @@ def test_optimize_only_tunes_primary_results_dir_by_default(tmp_path, monkeypatc
     model_path.mkdir()
     results_dir = tmp_path / "results"
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     # An unrelated historical results directory with a *different* run_id
     # so it never conflicts; only used to prove it's excluded by default.
@@ -1081,7 +1081,7 @@ def test_optimize_extra_results_opt_in_includes_additional_directory(
     model_path.mkdir()
     results_dir = tmp_path / "results"
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     extra_dir = tmp_path / "extra-history"
     write_run(extra_dir, "some-other-historical-run")
@@ -1115,7 +1115,7 @@ def test_optimize_resume_reuses_pr6_hash_matching_artifacts(tmp_path, monkeypatc
     model_path.mkdir()
     results_dir = tmp_path / "results"
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     first_argv = _base_argv(
         matrix_path=matrix_path,
@@ -1154,7 +1154,7 @@ def test_optimize_no_resume_forces_re_execution(tmp_path, monkeypatch):
     model_path.mkdir()
     results_dir = tmp_path / "results"
     policy_path = _write_policy(tmp_path, {"objective": "min_mean_total_latency_ms"})
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     argv = _base_argv(
         matrix_path=matrix_path,
@@ -1200,7 +1200,7 @@ def test_optimize_explain_flag_forwards_to_tune_explain(tmp_path, monkeypatch, c
             "constraints": {"max_total_latency_ms": 0.0001},
         },
     )
-    monkeypatch.setattr(cli, "MLXLMRuntime", lambda: _FakeMLXRuntime())
+    monkeypatch.setattr(cli, "MLXLMRuntime", _FakeMLXRuntime)
 
     exit_code = _run_optimize(
         _base_argv(

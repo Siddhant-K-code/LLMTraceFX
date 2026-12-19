@@ -485,6 +485,8 @@ class _DeadlineWatchdog:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
+                # Already disconnected or closed by its owner. close() below
+                # still releases the descriptor, which is what expiry needs.
                 pass
             sock.close()
 

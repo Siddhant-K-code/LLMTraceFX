@@ -3063,49 +3063,73 @@ class RemoteOrchestrator:
         script = "\n".join(
             [
                 "set -eu",
-                "command -v uname >/dev/null 2>&1 || "
-                "{ echo LLMTRACEFX_REASON=preflight_missing_linux >&2; exit 1; }",
-                'test "$(uname -s)" = Linux || '
-                "{ echo LLMTRACEFX_REASON=preflight_missing_linux >&2; exit 1; }",
-                "command -v nvidia-smi >/dev/null 2>&1 || "
-                "{ echo LLMTRACEFX_REASON=preflight_missing_nvidia_smi >&2; exit 1; }",
-                "command -v docker >/dev/null 2>&1 || "
-                "{ echo LLMTRACEFX_REASON=preflight_missing_docker >&2; exit 1; }",
-                "command -v sudo >/dev/null 2>&1 || "
-                "{ echo LLMTRACEFX_REASON=preflight_missing_sudo >&2; exit 1; }",
-                "command -v python3 >/dev/null 2>&1 || "
-                "{ echo LLMTRACEFX_REASON=preflight_missing_python3 >&2; exit 1; }",
-                "for tool in date uptime df free awk sed wc; do "
-                'command -v "$tool" >/dev/null 2>&1 || '
-                "{ echo LLMTRACEFX_REASON=preflight_probe_failed >&2; exit 1; }; "
-                "done",
+                (
+                    "command -v uname >/dev/null 2>&1 || "
+                    "{ echo LLMTRACEFX_REASON=preflight_missing_linux >&2; exit 1; }"
+                ),
+                (
+                    'test "$(uname -s)" = Linux || '
+                    "{ echo LLMTRACEFX_REASON=preflight_missing_linux >&2; exit 1; }"
+                ),
+                (
+                    "command -v nvidia-smi >/dev/null 2>&1 || "
+                    "{ echo LLMTRACEFX_REASON=preflight_missing_nvidia_smi >&2; exit 1; }"
+                ),
+                (
+                    "command -v docker >/dev/null 2>&1 || "
+                    "{ echo LLMTRACEFX_REASON=preflight_missing_docker >&2; exit 1; }"
+                ),
+                (
+                    "command -v sudo >/dev/null 2>&1 || "
+                    "{ echo LLMTRACEFX_REASON=preflight_missing_sudo >&2; exit 1; }"
+                ),
+                (
+                    "command -v python3 >/dev/null 2>&1 || "
+                    "{ echo LLMTRACEFX_REASON=preflight_missing_python3 >&2; exit 1; }"
+                ),
+                (
+                    "for tool in date uptime df free awk sed wc; do "
+                    'command -v "$tool" >/dev/null 2>&1 || '
+                    "{ echo LLMTRACEFX_REASON=preflight_probe_failed >&2; exit 1; }; "
+                    "done"
+                ),
                 'echo "OS_NAME=$(uname -s)"',
                 'echo "NOW_EPOCH=$(date -u +%s)"',
                 'echo "BOOT_EPOCH=$(date -u -d "$(uptime -s)" +%s)"',
                 'echo "GPU_COUNT=$(nvidia-smi --list-gpus | wc -l)"',
-                "nvidia-smi --query-gpu=name,driver_version,memory.total,"
-                "compute_cap --format=csv,noheader,nounits | "
-                "sed 's/^/GPU=/'",
-                "GPU_PROCESS_IDS=$(nvidia-smi "
-                "--query-compute-apps=pid --format=csv,noheader 2>/dev/null) || "
-                "{ echo LLMTRACEFX_REASON=preflight_probe_failed >&2; exit 1; }",
-                'echo "GPU_PROCESS_COUNT=$(printf \'%s\\n\' "$GPU_PROCESS_IDS" | '
-                'sed "/^[[:space:]]*$/d" | wc -l)"',
+                (
+                    "nvidia-smi --query-gpu=name,driver_version,memory.total,"
+                    "compute_cap --format=csv,noheader,nounits | "
+                    "sed 's/^/GPU=/'"
+                ),
+                (
+                    "GPU_PROCESS_IDS=$(nvidia-smi "
+                    "--query-compute-apps=pid --format=csv,noheader 2>/dev/null) || "
+                    "{ echo LLMTRACEFX_REASON=preflight_probe_failed >&2; exit 1; }"
+                ),
+                (
+                    'echo "GPU_PROCESS_COUNT=$(printf \'%s\\n\' "$GPU_PROCESS_IDS" | '
+                    'sed "/^[[:space:]]*$/d" | wc -l)"'
+                ),
                 f'echo "DOCKER_EXECUTION_MODE={self.docker.mode.value}"',
                 "echo DOCKER_EXECUTION_CONFIG_SHA256="
                 + self.authorization.docker_execution_config_sha256,
                 f"CONTAINER_IDS=$({docker_ps}) || {docker_failure}",
-                'echo "CONTAINER_COUNT=$(printf \'%s\\n\' "$CONTAINER_IDS" | '
-                'sed "/^[[:space:]]*$/d" | wc -l)"',
+                (
+                    'echo "CONTAINER_COUNT=$(printf \'%s\\n\' "$CONTAINER_IDS" | '
+                    'sed "/^[[:space:]]*$/d" | wc -l)"'
+                ),
                 f"{docker_info} >/dev/null || {docker_failure}",
                 "sudo -n true",
                 'echo "SUDO_NONINTERACTIVE=1"',
                 'echo "DISK_FREE_BYTES=$(df -PB1 "$HOME" | awk \'NR==2 {print $4}\')"',
                 "echo \"RAM_BYTES=$(free -b | awk '/^Mem:/ {print $2}')\"",
                 "echo \"SWAP_USED_BYTES=$(free -b | awk '/^Swap:/ {print $3}')\"",
-                'echo "PYTHON_VERSION=$(python3 -c '
-                "'import platform; print(platform.python_version())'"
-                ')"',
+                (
+                    'echo "PYTHON_VERSION=$(python3 -c '
+                    "'import platform; print(platform.python_version())'"
+                    ')"'
+                ),
                 f"DOCKER_VERSION=$({docker_version}) || {docker_failure}",
                 'echo "DOCKER_VERSION=$DOCKER_VERSION"',
             ]
@@ -3279,9 +3303,11 @@ class RemoteOrchestrator:
                 'AUTHORIZED_KEYS="$HOME/.ssh/authorized_keys"',
                 f"KEY_MARKER={_quote(self.config.authorized_key_marker)}",
                 'test -f "$AUTHORIZED_KEYS"',
-                'test "$(awk -v marker="$KEY_MARKER" '
-                "'$NF == marker { count++ } END { print count + 0 }' "
-                '"$AUTHORIZED_KEYS")" = "1"',
+                (
+                    'test "$(awk -v marker="$KEY_MARKER" '
+                    "'$NF == marker { count++ } END { print count + 0 }' "
+                    '"$AUTHORIZED_KEYS")" = "1"'
+                ),
             ]
         )
         self._checked(
@@ -3333,8 +3359,10 @@ class RemoteOrchestrator:
             [
                 "set -eu",
                 "reason=image_preparation_failed",
-                'trap \'status=$?; if [ "$status" -ne 0 ]; then '
-                'echo "LLMTRACEFX_REASON=$reason" >&2; fi\' EXIT',
+                (
+                    'trap \'status=$?; if [ "$status" -ne 0 ]; then '
+                    'echo "LLMTRACEFX_REASON=$reason" >&2; fi\' EXIT'
+                ),
                 self.docker.shell("pull", BASE_IMAGE_REFERENCE),
                 "echo BASE_REPODIGESTS=$("
                 + self.docker.shell(
@@ -4140,8 +4168,10 @@ class RemoteOrchestrator:
                 "      shutdown_failed=1",
                 "    fi",
                 "  fi",
-                '  if [ "$cleanup_failed" -ne 0 ] && '
-                '[ "$shutdown_failed" -ne 0 ]; then',
+                (
+                    '  if [ "$cleanup_failed" -ne 0 ] && '
+                    '[ "$shutdown_failed" -ne 0 ]; then'
+                ),
                 '    echo "LLMTRACEFX_REASON=teardown_cleanup_and_shutdown_failed" >&2',
                 "    exit 1",
                 "  fi",
@@ -4195,33 +4225,47 @@ class RemoteOrchestrator:
                 '  AUTHORIZED_KEYS="$HOME/.ssh/authorized_keys"',
                 f"  KEY_MARKER={_quote(self.config.authorized_key_marker)}",
                 '  test -f "$AUTHORIZED_KEYS" || return 1',
-                '  KEY_TMP=$(mktemp "$HOME/.ssh/authorized_keys.llmtracefx.XXXXXX") '
-                "|| return 1",
-                "  if ! awk -v marker=\"$KEY_MARKER\" '$NF != marker' "
-                '"$AUTHORIZED_KEYS" > "$KEY_TMP"; then',
+                (
+                    '  KEY_TMP=$(mktemp "$HOME/.ssh/authorized_keys.llmtracefx.XXXXXX") '
+                    "|| return 1"
+                ),
+                (
+                    "  if ! awk -v marker=\"$KEY_MARKER\" '$NF != marker' "
+                    '"$AUTHORIZED_KEYS" > "$KEY_TMP"; then'
+                ),
                 '    rm -f "$KEY_TMP"',
                 "    return 1",
                 "  fi",
-                '  chmod --reference="$AUTHORIZED_KEYS" "$KEY_TMP" || '
-                '{ rm -f "$KEY_TMP"; return 1; }',
+                (
+                    '  chmod --reference="$AUTHORIZED_KEYS" "$KEY_TMP" || '
+                    '{ rm -f "$KEY_TMP"; return 1; }'
+                ),
                 '  mv "$KEY_TMP" "$AUTHORIZED_KEYS" || { rm -f "$KEY_TMP"; return 1; }',
-                '  test "$(awk -v marker="$KEY_MARKER" '
-                "'$NF == marker { count++ } END { print count + 0 }' "
-                '"$AUTHORIZED_KEYS")" = "0"',
+                (
+                    '  test "$(awk -v marker="$KEY_MARKER" '
+                    "'$NF == marker { count++ } END { print count + 0 }' "
+                    '"$AUTHORIZED_KEYS")" = "0"'
+                ),
                 "}",
                 "remove_authorized_key || cleanup_failed=1",
                 f"if RESIDUAL_CONTAINER_IDS=$({residual_containers_command}); then",
-                "  echo \"RESIDUAL_CONTAINERS=$(printf '%s\\n' "
-                '"$RESIDUAL_CONTAINER_IDS" | '
-                'sed "/^[[:space:]]*$/d" | wc -l)"',
+                (
+                    "  echo \"RESIDUAL_CONTAINERS=$(printf '%s\\n' "
+                    '"$RESIDUAL_CONTAINER_IDS" | '
+                    'sed "/^[[:space:]]*$/d" | wc -l)"'
+                ),
                 "else",
                 "  cleanup_failed=1",
                 "fi",
-                "if RESIDUAL_GPU_PIDS=$(nvidia-smi "
-                "--query-compute-apps=pid --format=csv,noheader 2>/dev/null); then",
-                "  echo \"RESIDUAL_GPU_PROCESSES=$(printf '%s\\n' "
-                '"$RESIDUAL_GPU_PIDS" | '
-                'sed "/^[[:space:]]*$/d" | wc -l)"',
+                (
+                    "if RESIDUAL_GPU_PIDS=$(nvidia-smi "
+                    "--query-compute-apps=pid --format=csv,noheader 2>/dev/null); then"
+                ),
+                (
+                    "  echo \"RESIDUAL_GPU_PROCESSES=$(printf '%s\\n' "
+                    '"$RESIDUAL_GPU_PIDS" | '
+                    'sed "/^[[:space:]]*$/d" | wc -l)"'
+                ),
                 "else",
                 "  cleanup_failed=1",
                 "fi",

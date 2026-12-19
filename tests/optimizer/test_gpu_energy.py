@@ -1382,10 +1382,14 @@ def test_hw_energy_drops_overlapping_windows_on_one_gpu() -> None:
     kept = [(p.hw_id, p.exemplar.run_id) for p in collector.hw_energy[()]]
     assert kept == [("gpu-a", "a"), ("gpu-b", "c")]
     assert notes == [
-        "b: hw.energy omitted for GPU gpu-a: its window overlaps the window of c "
-        "on the same GPU",
-        "c: hw.energy omitted for GPU gpu-a: its window overlaps the window of b "
-        "on the same GPU",
+        (
+            "b: hw.energy omitted for GPU gpu-a: its window overlaps the window of c "
+            "on the same GPU"
+        ),
+        (
+            "c: hw.energy omitted for GPU gpu-a: its window overlaps the window of b "
+            "on the same GPU"
+        ),
     ]
 
 

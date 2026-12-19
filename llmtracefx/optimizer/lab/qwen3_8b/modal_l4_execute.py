@@ -53,7 +53,6 @@ from .modal_l4_crossover import (
     HEADROOM_RECEIPT_SCHEMA_VERSION,
     LIFECYCLE_BY_ID,
     MAX_HEADROOM_RECEIPT_WINDOW_SECONDS,
-    PROFILE_AUTHENTICATION_FIELDS,
     PROFILE_AUTHENTICATION_GATE,
     PROFILE_AUTHENTICATION_MECHANISM,
     PROFILE_AUTHENTICATION_SCHEMA_VERSION,
@@ -768,20 +767,6 @@ PROFILE_VALIDATION_TIMEOUT_SECONDS = (
 # recorded verdict schema (version, mechanism, fields) is the shared closed
 # schema in modal_l4_crossover, validated identically on both sides.
 PROFILE_PROBE_MODULE_ARGS = ("-m", "modal", "token", "info")
-# Environment variables that would redirect which profile, config file, or
-# account the probe reads. None of these may be forwarded into the probe, or a
-# routing override could make an unauthenticated run look authenticated.
-_PROFILE_CONFIG_OVERRIDE_ENV = (
-    "MODAL_PROFILE",
-    "MODAL_CONFIG_PATH",
-    "MODAL_TOKEN_ID",
-    "MODAL_TOKEN_SECRET",
-    "MODAL_TOKEN",
-    "MODAL_SERVER_URL",
-    "MODAL_ENVIRONMENT",
-    "MODAL_WORKSPACE",
-)
-_PROFILE_RESULT_KEYS = frozenset(PROFILE_AUTHENTICATION_FIELDS)
 
 
 class LocalProfileValidator(Protocol):

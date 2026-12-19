@@ -169,6 +169,8 @@ class AmdsmiModuleBackend:
         try:
             self._smi.amdsmi_shut_down()
         except self._smi.AmdSmiException:
+            # Shutdown is best effort: the handles are already dropped and
+            # there is no caller that could act on a failed release.
             pass
 
     def versions(self) -> dict[str, str | None]:
