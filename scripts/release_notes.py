@@ -90,7 +90,9 @@ SCORED_AREAS: dict[str, tuple[str, ...]] = {
 }
 AREA_ORDER = (*SCORED_AREAS, TOOLING, OTHER)
 # Shared entry points every feature touches a little; they never score.
-UNSCORED_SOURCE = (f"{OPT}cli.py", f"{OPT}__init__.py")
+# _scrub.py is the caller-value scrubbing split out of cli.py so that every
+# subcommand can import it without importing cli.
+UNSCORED_SOURCE = (f"{OPT}cli.py", f"{OPT}_scrub.py", f"{OPT}__init__.py")
 
 TOOLING_PREFIXES = (".github/", "scripts/", "tests/", "Makefile")
 DEPENDENCY_FILES = ("pyproject.toml", "uv.lock", "llmtracefx/requirements.txt")

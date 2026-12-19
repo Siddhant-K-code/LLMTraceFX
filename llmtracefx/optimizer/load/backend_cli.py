@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .._scrub import _scrubbed_detail
 from ..collectors.mlx import MLXCollectorError, MLXLMRuntime
 from ..collectors.ollama import (
     API_CHAT,
@@ -85,8 +86,6 @@ Detail = Callable[[BaseException], str]
 
 
 def _fail_with(env_var: str | None) -> tuple[Detail, Fail]:
-    from ..cli import _scrubbed_detail
-
     def detail(exc: BaseException) -> str:
         return _scrubbed_detail(env_var, exc)
 
