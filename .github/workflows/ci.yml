@@ -484,3 +484,37 @@ jobs:
           test "$FEW" = inconclusive
           test "$IMPORTED_OK" = pass
           test "$IMPORTED_REGRESSED" = regression
+
+  # Verifies the committed evidence catalog the way a reader of the repository
+  # would: a full clone with only the base dependencies installed.
+  #
+  # Cache-audit evidence is bound to the commit that generated it, and the
+  # verifier checks the bundle's package digest against that commit's tree. A
+  # squash merge leaves the generating commit on no branch, so each bound commit
+  # is kept by an `evidence/<evidence_id>` tag, and a full clone fetches every
+  # tag. A bound commit that no branch or tag keeps fails this job (on main at
+  # the latest, since the pull request's own history still contains it) instead
+  # of failing in a reader's clone. See #313.
+  evidence-catalog:
+    name: evidence catalog (full clone)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch and tag, so the bound generator commits are present.
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Verify the committed catalog and every public bundle
+        run: uv run --no-sync llmtracefx-evidence verify
