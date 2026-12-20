@@ -260,17 +260,21 @@ module = [
     "msgspec.*",
     "aiohttp.*",
     "requests.*",
+    "fastapi.*",
+    "pydantic.*",
 ]
 ignore_missing_imports = true
 
-# The Modal entrypoint is decorated by an optional dependency. When the
-# `modal` extra is not installed the decorators resolve to Any, which
-# `disallow_untyped_decorators` reports on every decorated function. That
-# check cannot say anything useful about a module whose decorators come
-# from a package the type checker was not given, and the rest of the
-# strict settings still apply here.
+# These modules are decorated by an optional dependency: the Modal
+# entrypoints by `modal`, and the legacy API's routes by FastAPI from the
+# `legacy` extra. When that extra is not installed the decorators resolve to
+# Any, which `disallow_untyped_decorators` reports on every decorated
+# function. That check cannot say anything useful about a module whose
+# decorators come from a package the type checker was not given, and the rest
+# of the strict settings still apply here.
 [[tool.mypy.overrides]]
 module = [
+    "llmtracefx.api.serve",
     "llmtracefx.deploy.modal_glm_app",
     "llmtracefx.modal_app",
     "llmtracefx.optimizer.lab.qwen3_8b.modal_l4_app",

@@ -5,6 +5,7 @@ FastAPI server for LLMTraceFX web endpoints
 import json
 import os
 import tempfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -92,6 +93,27 @@ analysis_states: dict[str, AnalysisState] = {}
 explanations_store: dict[str, dict[int, str]] = {}
 # Raw Modal results, used to serve the GPU-rendered dashboard and export
 gpu_results_store: dict[str, dict[str, Any]] = {}
+
+# The Modal GPU analysis, as an awaitable call taking trace_data, gpu_type and
+# enable_claude. llmtracefx.modal_app registers it when this API runs inside
+# the Modal deployment. Nothing is registered anywhere else, so every analysis
+# runs on the CPU.
+GPUAnalyze = Callable[..., Awaitable[Any]]
+_gpu_analyze: GPUAnalyze | None = None
+
+
+def register_gpu_analyzer(analyze: GPUAnalyze | None) -> None:
+    """Route /analyze-trace through ``analyze`` before the CPU fallback.
+
+    The Modal entrypoint passes its own function's ``remote.aio``. That has to
+    come from the module the container loaded, because only that module's
+    function objects are hydrated: importing ``llmtracefx.modal_app`` from here
+    can load a second, unhydrated copy when the app is deployed from its file
+    path. ``None`` removes the backend.
+    """
+    global _gpu_analyze
+    _gpu_analyze = analyze
+
 
 # Initialize components
 parser = TraceParser()
@@ -347,17 +369,12 @@ async def analyze_trace(
     """Analyze trace data directly - uses GPU when available"""
     try:
         gpu_type = _validate_hardware(request.gpu_type)
-        # Check if we should use Modal GPU functions
-        try:
-            # Try to import Modal and get the GPU function
-            import modal  # noqa: F401
-
-            # Try to get Modal app and function
+        gpu_analyze = _gpu_analyze
+        if gpu_analyze is None:
+            print("No Modal GPU backend registered, using CPU processing")
+        else:
             try:
-                from llmtracefx.modal_app import app as modal_app
-
-                # Call the GPU function remotely
-                gpu_result = modal_app.analyze_trace_modal.remote(
+                gpu_result = await gpu_analyze(
                     trace_data=request.trace_data,
                     gpu_type=gpu_type,
                     enable_claude=request.enable_claude,
@@ -400,10 +417,6 @@ async def analyze_trace(
             except Exception as gpu_error:
                 # Log GPU error but continue with CPU fallback
                 print(f"GPU analysis failed: {gpu_error}, using CPU fallback")
-
-        except ImportError:
-            # Modal not available, use local processing
-            print("Modal not available, using CPU processing")
 
         # CPU fallback processing
         tokens = parser.parse_trace_data(request.trace_data)

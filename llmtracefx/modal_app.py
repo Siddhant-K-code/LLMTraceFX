@@ -218,7 +218,11 @@ def web_app() -> Any:
     Modal web endpoint for the FastAPI app
     """
     from llmtracefx.api.serve import app as fastapi_app
+    from llmtracefx.api.serve import register_gpu_analyzer
 
+    # This module's own function object, which is the one the container
+    # hydrated. See register_gpu_analyzer.
+    register_gpu_analyzer(analyze_trace_modal.remote.aio)
     return fastapi_app
 
 
@@ -235,7 +239,11 @@ def run_server() -> None:
     import uvicorn
 
     from llmtracefx.api.serve import app as fastapi_app
+    from llmtracefx.api.serve import register_gpu_analyzer
 
+    # This module's own function object, which is the one the container
+    # hydrated. See register_gpu_analyzer.
+    register_gpu_analyzer(analyze_trace_modal.remote.aio)
     # Run the FastAPI server
     uvicorn.run(fastapi_app, host="0.0.0.0", port=8000)
 
