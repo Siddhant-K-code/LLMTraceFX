@@ -342,6 +342,20 @@ worktree on that different-package path. Git
 corroboration disables replacement objects and lazy network fetching, and only
 an explicitly configured promisor remote can establish a partial checkout.
 
+In a full clone, a missing generator commit is a failure, not `unavailable`.
+Evidence is usually generated on a pull request branch, and a squash merge
+leaves that commit on no branch. A generator commit that is not on `main` must
+be kept by a tag named `evidence/<evidence_id>`, which a full clone fetches.
+Push the tag when the evidence lands:
+
+```console
+git tag -a evidence/<evidence_id> <generator-commit> -m "Generator commit of <evidence_id>"
+git push origin refs/tags/evidence/<evidence_id>
+```
+
+The `evidence catalog (full clone)` CI job runs `llmtracefx-evidence verify`
+on a full clone and fails when a bound commit is not reachable.
+
 The report's primary sentence is:
 
 > The engine reported X cached tokens/blocks. Given the exact input and cache
