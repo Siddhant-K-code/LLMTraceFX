@@ -1,8 +1,6 @@
 """Regression tests for the explicit analysis status in llmtracefx.api.serve."""
 
 import asyncio
-import sys
-import types
 from typing import Any
 
 import pytest
@@ -60,7 +58,7 @@ class CancelledExplainer:
 
 @pytest.fixture
 def cpu_only(monkeypatch):
-    monkeypatch.setitem(sys.modules, "modal", None)
+    monkeypatch.setattr(serve, "_gpu_analyze", None)
 
 
 def _post(client: TestClient, enable_claude: bool) -> dict[str, Any]:
@@ -154,16 +152,18 @@ def test_status_values_are_constrained():
         )
 
 
-def _install_fake_modal(monkeypatch, result: dict[str, Any]) -> None:
-    def remote(**kwargs: Any) -> dict[str, Any]:
+def _register_fake_gpu(monkeypatch, result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Register a GPU backend the way modal_app does, returning its calls."""
+    calls: list[dict[str, Any]] = []
+
+    async def analyze(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
         return result
 
-    modal_app = types.ModuleType("llmtracefx.modal_app")
-    modal_app.app = types.SimpleNamespace(  # type: ignore[attr-defined]
-        analyze_trace_modal=types.SimpleNamespace(remote=remote)
-    )
-    monkeypatch.setitem(sys.modules, "modal", types.ModuleType("modal"))
-    monkeypatch.setitem(sys.modules, "llmtracefx.modal_app", modal_app)
+    # Recorded first so the registration is undone after the test.
+    monkeypatch.setattr(serve, "_gpu_analyze", None)
+    serve.register_gpu_analyzer(analyze)
+    return calls
 
 
 def _gpu_result() -> dict[str, Any]:
@@ -191,12 +191,13 @@ def _gpu_result() -> dict[str, Any]:
 
 def test_gpu_path_serves_real_results(monkeypatch):
     gpu_result = _gpu_result()
-    _install_fake_modal(monkeypatch, gpu_result)
+    calls = _register_fake_gpu(monkeypatch, gpu_result)
     client = TestClient(app)
 
     created = _post(client, enable_claude=True)
     analysis_id = created["analysis_id"]
     assert created["status"] == "completed"
+    assert calls == [{"trace_data": TRACE, "gpu_type": "A10G", "enable_claude": True}]
 
     summary = client.get(f"/analysis/{analysis_id}").json()
     assert summary["status"] == "completed"
@@ -220,10 +221,25 @@ def test_gpu_path_serves_real_results(monkeypatch):
     assert [record["token_id"] for record in exported] == [1, 2]
 
 
+def test_gpu_backend_failure_falls_back_to_cpu(monkeypatch):
+    async def unavailable(**kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("Function has not been hydrated")
+
+    monkeypatch.setattr(serve, "_gpu_analyze", None)
+    serve.register_gpu_analyzer(unavailable)
+    client = TestClient(app)
+
+    created = _post(client, enable_claude=False)
+    summary = client.get(f"/analysis/{created['analysis_id']}").json()
+    assert summary["status"] == "completed"
+    assert summary["total_tokens"] == 2
+    assert client.get(f"/dashboard/{created['analysis_id']}").status_code == 200
+
+
 def test_gpu_result_without_export_falls_back_to_cpu(monkeypatch):
     gpu_result = _gpu_result()
     del gpu_result["export_json"]
-    _install_fake_modal(monkeypatch, gpu_result)
+    _register_fake_gpu(monkeypatch, gpu_result)
     client = TestClient(app)
 
     created = _post(client, enable_claude=False)
@@ -238,7 +254,7 @@ def _post_gpu(
 ) -> tuple[TestClient, dict[str, Any]]:
     gpu_result = _gpu_result()
     gpu_result["explanations"] = explanations
-    _install_fake_modal(monkeypatch, gpu_result)
+    _register_fake_gpu(monkeypatch, gpu_result)
     client = TestClient(app)
     return client, _post(client, enable_claude=enable_claude)
 
