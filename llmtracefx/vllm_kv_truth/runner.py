@@ -1099,9 +1099,9 @@ def _assert_engine_matches_protocol(engine: Any, *, cache_enabled: bool) -> None
     elif kv_events_config is None:
         reasons.append("engine_kv_events_config_missing")
     else:
-        for field, expected in expected_kv_events.items():
-            if getattr(kv_events_config, field, None) != expected:
-                reasons.append(f"engine_kv_events_{field}_mismatch")
+        for attr, expected in expected_kv_events.items():
+            if getattr(kv_events_config, attr, None) != expected:
+                reasons.append(f"engine_kv_events_{attr}_mismatch")
     if reasons:
         raise KVTruthProtocolError(
             "constructed engine's real resolved configuration does not "
