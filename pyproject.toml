@@ -2,7 +2,7 @@
 requires = [
     "setuptools==84.2.1",
     "wheel==0.48.0",
-    "packaging==26.3",
+    "packaging==26.4",
 ]
 build-backend = "setuptools.build_meta"
 
@@ -60,7 +60,7 @@ yaml = [
 build = [
     "setuptools==84.2.1",
     "wheel==0.48.0",
-    "packaging==26.3",
+    "packaging==26.4",
 ]
 
 # Modal is an optional extra, not a runtime dependency. Nothing in the
