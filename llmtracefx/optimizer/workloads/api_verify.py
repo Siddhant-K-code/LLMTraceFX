@@ -536,6 +536,7 @@ class APIBinding:
     top_logprobs: int | None = None
     """Ask each row for per-token logprobs with this many alternatives.
     Part of the request, so it joins the plan and the binding hash."""
+    stream_include_usage: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -581,6 +582,7 @@ class APIBinding:
             model_revision=self.model_revision,
             tools=tools,
             top_logprobs=self.top_logprobs,
+            stream_include_usage=self.stream_include_usage,
         )
 
     def validate(self) -> None:
@@ -615,6 +617,7 @@ class APIBinding:
                 finish_reasons=self.finish_reasons,
                 model_revision=self.model_revision,
                 top_logprobs=self.top_logprobs,
+                stream_include_usage=self.stream_include_usage,
             )
         except OpenAIStreamCollectorError as exc:
             raise APIVerifyError(str(exc)) from exc
@@ -715,6 +718,8 @@ def _command_argv(
     ):
         if value is not None:
             argv.extend((flag, str(value)))
+    if binding.stream_include_usage:
+        argv.append("--stream-include-usage")
     if binding.extensions.clear_thinking is not None:
         argv.extend(
             (

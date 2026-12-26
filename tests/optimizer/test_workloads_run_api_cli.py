@@ -1671,6 +1671,49 @@ def self_hosted_argv(tmp_path: Path, *extra: str) -> list[str]:
     )
 
 
+@pytest.mark.parametrize("probe", ["vllm", "sglang"])
+def test_usage_is_opt_in_even_when_probing_a_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: str
+) -> None:
+    monkeypatch.setenv(ENV_VAR, API_KEY)
+    argv = self_hosted_argv(tmp_path, "--engine-probe", probe, "--dry-run")
+    code, out, err = run_main(argv)
+    assert code == 0
+    default = json.loads(out)["rows"][0]["request_plan"]
+    assert "stream_options" not in default["request_parameters"]
+    assert "--stream-include-usage" in err
+
+    code, out, err = run_main([*argv, "--stream-include-usage"])
+    assert code == 0
+    opted_in = json.loads(out)["rows"][0]["request_plan"]
+    assert opted_in["request_parameters"]["stream_options"] == {"include_usage": True}
+    assert opted_in["config_hash"] != default["config_hash"]
+    assert "--stream-include-usage" not in err
+
+
+def test_stream_usage_reaches_the_request_and_invalidates_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(ENV_VAR, API_KEY)
+    monkeypatch.setattr(cli, "UrllibStreamingTransport", FakeTransport)
+    argv = self_hosted_argv(tmp_path)
+    assert invoke(argv) == 0
+    assert "stream_options" not in json.loads(FakeTransport.requests[0].body)
+
+    argv.append("--stream-include-usage")
+    assert invoke(argv) == 0
+    assert len(FakeTransport.requests) == 2
+    body = json.loads(FakeTransport.requests[-1].body)
+    assert body["stream_options"] == {"include_usage": True}
+    (path,) = (tmp_path / "results" / "runs").glob("*/final_record.json")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert "--stream-include-usage" in record["command"]["argv"]
+    assert record["tokens"]["generated_tokens"] == 1
+
+    assert invoke(argv) == 0
+    assert len(FakeTransport.requests) == 2, "an unchanged request should resume"
+
+
 def test_dry_run_plan_names_the_engine_capture_without_a_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
