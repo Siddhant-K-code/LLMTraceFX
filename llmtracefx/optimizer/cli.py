@@ -1964,6 +1964,7 @@ def _api_binding_from_args(args: argparse.Namespace) -> APIBinding:
         request_timeout_seconds=args.request_timeout,
         max_stream_events=args.max_stream_events,
         top_logprobs=args.top_logprobs,
+        stream_include_usage=args.stream_include_usage,
         extensions=ProviderExtensions(
             reasoning_effort=args.reasoning_effort,
             thinking_type=args.thinking,
@@ -2102,6 +2103,14 @@ def _cmd_workloads_run_api(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+
+    if args.engine_probe is not None and not binding.stream_include_usage:
+        print(
+            f"With --engine-probe {args.engine_probe}, add --stream-include-usage "
+            "to request token counts. Without reported usage, token counts "
+            "and token rates will be missing.",
+            file=sys.stderr,
+        )
 
     selection = _row_selection_from_args(args)
     output_dir = Path(args.output_dir)
@@ -4677,6 +4686,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=120.0,
         help="Per-request timeout in seconds; no retries are performed",
+    )
+    run_api_parser.add_argument(
+        "--stream-include-usage",
+        action="store_true",
+        help=(
+            "Send stream_options.include_usage so servers such as vLLM and "
+            "SGLang report token counts in the stream. Changing this setting "
+            "reissues rows instead of resuming them."
+        ),
     )
     run_api_parser.add_argument(
         "--top-logprobs",
