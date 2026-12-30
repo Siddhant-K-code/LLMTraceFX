@@ -1669,6 +1669,7 @@ llmtracefx-optimizer workloads run-api --matrix MATRIX --output-dir OUTPUT_DIR -
 | `--top-p` | `TOP_P` |  |  |
 | `--seed` | `SEED` |  |  |
 | `--request-timeout` | `REQUEST_TIMEOUT` | `120.0` | Per-request timeout in seconds; no retries are performed |
+| `--stream-include-usage` |  |  | Send stream_options.include_usage so servers such as vLLM and SGLang report token counts in the stream. Changing this setting reissues rows instead of resuming them. |
 | `--top-logprobs` | `K` |  | Ask for each generated token's logprob and its top K alternatives (1 to 20) and record them in each row's api_evidence.json, for compare-ab's logprob agreement. Part of the request, so rows collected without it are sent again rather than resumed. |
 | `--engine-probe` | `{vllm,sglang}` |  | Record the serving engine's settings in each row's record by reading the engine's own endpoints beside --endpoint: vLLM's vllm:cache_config_info metric and /version, or SGLang's /server_info. Read just before each request; if the first read fails, the run stops before sending anything. compare-ab then treats a difference there as a confound. |
 | `--engine-config` | `FILE` |  | JSON object of engine settings to record in each row's record, for an engine without a probe or a setting the probe does not read. Nested objects become dotted keys. With --engine-probe, a declared value that disagrees with the probed one makes that row's capture fail. |
