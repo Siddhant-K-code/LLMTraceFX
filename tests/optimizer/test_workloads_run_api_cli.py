@@ -1694,21 +1694,47 @@ def test_usage_is_opt_in_even_when_probing_a_server(
 def test_stream_usage_reaches_the_request_and_invalidates_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    class UsageTransport(FakeTransport):
+        def open_stream(self, request: HTTPRequest) -> FakeResponse:
+            FakeTransport.requests.append(request)
+            chunks = answer_stream(GOOD_JSON_ANSWER)[:1]
+            chunks.append(
+                sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+            )
+            if json.loads(request.body).get("stream_options", {}).get("include_usage"):
+                chunks.append(
+                    sse(
+                        {
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 37,
+                                "completion_tokens": 9,
+                                "total_tokens": 46,
+                            },
+                        }
+                    )
+                )
+            return FakeResponse([*chunks, b"data: [DONE]\n\n"])
+
     monkeypatch.setenv(ENV_VAR, API_KEY)
-    monkeypatch.setattr(cli, "UrllibStreamingTransport", FakeTransport)
+    monkeypatch.setattr(cli, "UrllibStreamingTransport", UsageTransport)
     argv = self_hosted_argv(tmp_path)
     assert invoke(argv) == 0
     assert "stream_options" not in json.loads(FakeTransport.requests[0].body)
+
+    (path,) = (tmp_path / "results" / "runs").glob("*/final_record.json")
+    counts = ("input_tokens", "context_tokens", "generated_tokens")
+    default = json.loads(path.read_text(encoding="utf-8"))
+    assert [default["tokens"][key] for key in counts] == [None, None, None]
 
     argv.append("--stream-include-usage")
     assert invoke(argv) == 0
     assert len(FakeTransport.requests) == 2
     body = json.loads(FakeTransport.requests[-1].body)
     assert body["stream_options"] == {"include_usage": True}
-    (path,) = (tmp_path / "results" / "runs").glob("*/final_record.json")
     record = json.loads(path.read_text(encoding="utf-8"))
     assert "--stream-include-usage" in record["command"]["argv"]
-    assert record["tokens"]["generated_tokens"] == 1
+    assert [record["tokens"][key] for key in counts] == [37, 37, 9]
 
     assert invoke(argv) == 0
     assert len(FakeTransport.requests) == 2, "an unchanged request should resume"

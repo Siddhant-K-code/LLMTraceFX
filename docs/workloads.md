@@ -135,7 +135,9 @@ For vLLM or SGLang, add `--stream-include-usage` to request token counts in
 the stream (`stream_options.include_usage`). Without provider-reported usage,
 the record has no token counts or token rates. The option is off by default.
 Changing it changes the request plan, so a previous run with a different
-setting will be sent again. Check the plan with `--dry-run` first.
+setting will be sent again and replace the row’s `final_record.json` and
+collected evidence. Use a separate `--output-dir` to keep both runs.
+Check the plan with `--dry-run` first.
 
 `--engine-probe vllm|sglang` and `--engine-config FILE` record the serving
 engine's own settings in each row, for `compare-ab` to check; see
